@@ -11,4 +11,4 @@
 - [x] Document auto-recovery ordering dependency for Agent #4 integration.
 - [x] Run focused/full qualification (607 tests across 34 files), Ruff, and diff checks.
 - [x] Review task-only changes and commit the feature branch.
-- [ ] Push the feature branch after GitHub authentication is restored.
+- [x] Publish the qualified feature branch without merging or deploying.
