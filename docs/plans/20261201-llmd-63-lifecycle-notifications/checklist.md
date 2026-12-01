@@ -22,5 +22,5 @@
 - [x] Run the complete notifications suite and focused module checks; fix failures.
 - [x] Run the complete Agent Continuity suite after correcting two stale assertions.
 - [x] Review task-only diff and final repository status.
-- [ ] Commit the main reconciliation and task changes, then push this feature branch only; do not merge or install.
+- [x] Commit the main reconciliation and task changes, then push this feature branch only; do not merge or install.
 - [ ] Provide activation and interactive acceptance requirements, including WSL2 forwarding qualification.

@@ -2,7 +2,7 @@
 
 **Branch:** `feature/llmd-63-lifecycle-notifications`
 **Base:** `origin/main` at `db576324b3587fa9045ed256121dc5db6dd676c9` (LLMD v2.5.4 release).
-**State:** Reconciled and qualified candidate; main's post-exit lifecycle corrections and Procwatch changes are retained. Feature-branch publication is next. No provider hooks or live notification infrastructure are activated.
+**State:** Reconciled, qualified, committed, and pushed at `140241ca`; main's post-exit lifecycle corrections and Procwatch changes are retained. No provider hooks or live notification infrastructure are activated.
 
 ## Implemented
 
@@ -30,4 +30,4 @@
 
 ## Next action
 
-Review task-only changes, commit the main reconciliation and notification feature separately, then push `feature/llmd-63-lifecycle-notifications`. Activation and interactive acceptance remain separately authorized work.
+The feature branch is published at `140241ca`. Next project work is to coordinate an existing broker host or add one through its owning integration, then seek separate authorization for activation and interactive Windows/WSL2 acceptance. Do not merge to main or install hooks from this branch.
