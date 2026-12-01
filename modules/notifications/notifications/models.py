@@ -286,6 +286,11 @@ class RenderedNotification:
     body: str
     deep_link: Optional[str] = None
     created_at: str = ""
+    group: Optional[str] = None
+    tag: Optional[str] = None
+    lifecycle: str = "open"
+    suppress_popup: bool = False
+    sound_enabled: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

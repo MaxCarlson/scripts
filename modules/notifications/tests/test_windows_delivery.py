@@ -9,12 +9,11 @@ Covers:
 
 from __future__ import annotations
 
-import asyncio
 import json
 import uuid
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -50,6 +49,11 @@ def _make_notification(
         body=body,
         deep_link=deep_link,
         created_at="2026-11-11T12:00:00Z",
+        group="llmd",
+        tag="agent-slot-42",
+        lifecycle="open",
+        suppress_popup=True,
+        sound_enabled=False,
     )
 
 
@@ -80,6 +84,10 @@ async def test_windows_provider_success(tmp_path: Path):
         payload = json.loads(request.content.decode("utf-8"))
         assert payload["title"] == "Host Storage Alert"
         assert payload["severity"] == "critical"
+        assert payload["group"] == "llmd"
+        assert payload["tag"] == "agent-slot-42"
+        assert payload["suppress_popup"] is True
+        assert payload["sound_enabled"] is False
         return httpx.Response(200, json={"ok": True, "status": "display_requested", "toast_id": "toast-abc12345"})
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
@@ -91,6 +99,26 @@ async def test_windows_provider_success(tmp_path: Path):
     assert receipt.status == "provider_accepted"
     assert receipt.provider_message_id == "toast-abc12345"
     assert receipt.error_category is None
+
+
+@pytest.mark.asyncio
+async def test_windows_provider_targets_only_the_agent_entry_on_resume(tmp_path: Path):
+    token_file = tmp_path / "token"
+    token_file.write_text("secret_test_token_12345", encoding="utf-8")
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/remove"
+        payload = json.loads(request.content.decode("utf-8"))
+        assert payload["tag"] == "agent-slot-42"
+        assert payload["group"] == "llmd"
+        return httpx.Response(200, json={"ok": True, "status": "removed", "toast_id": payload["tag"]})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
+    provider = WindowsDeliveryProvider(token_path=token_file, client=client)
+    receipt = await provider.send(replace(_make_notification(), lifecycle="clear"))
+
+    assert receipt.status == "provider_accepted"
+    assert receipt.provider_message_id == "agent-slot-42"
 
 
 @pytest.mark.asyncio

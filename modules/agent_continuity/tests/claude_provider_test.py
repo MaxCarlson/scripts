@@ -44,7 +44,32 @@ def test_claude_is_registered_as_a_first_class_provider():
     hooks_parser = legacy_parser._subparsers._group_actions[0].choices["hooks"]
     hooks_status = hooks_parser._subparsers._group_actions[0].choices["status"]
     hook_provider = next(action for action in hooks_status._actions if action.dest == "provider")
-    assert hook_provider.choices == ["codex", "agy"]
+    assert hook_provider.choices == ["codex", "agy", "claude"]
+
+
+def test_claude_lifecycle_adapter_normalizes_metadata_without_transcript_contents():
+    adapter = ClaudeAdapter()
+    normalized = adapter.normalize_hook_event(
+        {
+            "hook_event_name": "Stop",
+            "session_id": "session-safe-id",
+            "cwd": "C:/repo",
+            "transcript_path": "C:/private/transcript.jsonl",
+            "last_assistant_message": "private output",
+            "background_tasks": [{"type": "shell", "command": "private command"}],
+            "session_crons": [],
+        },
+        environment_id="env-win",
+        observed_timestamp="2026-12-01T12:00:00Z",
+    )
+    assert normalized.native_session_id == "session-safe-id"
+    assert normalized.normalized_event_type == "turn.completed"
+    assert normalized.transcript_path is None
+    assert normalized.metadata == {
+        "stop_hook_active": False,
+        "background_task_count": 1,
+        "session_cron_count": 0,
+    }
 
 
 def test_claude_exact_attachment_is_visible_in_dispatcher_history(tmp_path: Path):

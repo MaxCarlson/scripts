@@ -10,8 +10,11 @@ import subprocess
 import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 from ..errors import ContinuityError, ErrorCode
+from ..hooks import NormalizedHookEvent, NormalizedHookType
+from ..identifiers import generate_id, now_utc_iso
 from ..models import Provider
 from .base import ProviderAdapter, ProviderCapabilities, ProviderInstallation, ResumePlan
 
@@ -66,18 +69,84 @@ class ClaudeAdapter(ProviderAdapter):
     def get_capabilities(self) -> ProviderCapabilities:
         return ProviderCapabilities(
             provider=self.provider_name,
-            phase="phase1_cli",
+            phase="phase2_lifecycle_notifications",
             install_detection=True,
             resume_command_generation=True,
-            hook_event_normalization=False,
-            hook_installation=False,
+            hook_event_normalization=True,
+            hook_installation=True,
             session_discovery=False,
             history_scan=False,
             notes=[
                 "Claude Code supports --session-id <UUID> for new interactive sessions and --resume <ID> for exact resumption.",
                 "Transcript presence is local evidence only; no provider invocation verifies resumability.",
-                "Hook installation and normalization are deferred.",
+                "Native hooks normalize session start, prompt submit, stop, stop failure, permission request, notification, and session end.",
+                "Transcript contents are not parsed by lifecycle notifications.",
             ],
+        )
+
+    def normalize_hook_event(
+        self,
+        raw_event: dict[str, Any],
+        *,
+        environment_id: str,
+        observed_timestamp: str | None = None,
+        event_name_hint: str | None = None,
+    ) -> NormalizedHookEvent:
+        """Normalize Claude Code hook identity and lifecycle fields without prompt text."""
+        session_id = str(raw_event.get("session_id") or "").strip()
+        if not session_id:
+            raise ContinuityError(ErrorCode.HOOK_SCHEMA_MISMATCH, "Claude hook payload missing 'session_id'.")
+        native_event = str(raw_event.get("hook_event_name") or event_name_hint or "").strip()
+        if not native_event:
+            raise ContinuityError(ErrorCode.HOOK_SCHEMA_MISMATCH, "Claude hook payload missing 'hook_event_name'.")
+
+        if native_event == "SessionStart":
+            normalized = NormalizedHookType.SESSION_CREATED.value
+        elif native_event == "UserPromptSubmit":
+            normalized = NormalizedHookType.TURN_SUBMITTED.value
+        elif native_event in {"Stop", "StopFailure"}:
+            normalized = NormalizedHookType.TURN_COMPLETED.value
+        elif native_event == "SessionEnd":
+            normalized = NormalizedHookType.SESSION_ENDED.value
+        else:
+            normalized = NormalizedHookType.SESSION_OBSERVED.value
+
+        metadata: dict[str, Any] = {}
+        if native_event == "Notification":
+            kind = raw_event.get("notification_type")
+            if isinstance(kind, str) and len(kind) <= 64:
+                metadata["notification_type"] = kind
+        if native_event == "SessionEnd":
+            reason = raw_event.get("reason")
+            if isinstance(reason, str) and len(reason) <= 64:
+                metadata["session_end_reason"] = reason
+        if native_event == "Stop":
+            metadata["stop_hook_active"] = raw_event.get("stop_hook_active") is True
+            metadata["background_task_count"] = len(raw_event.get("background_tasks", [])) if isinstance(
+                raw_event.get("background_tasks"), list
+            ) else 0
+            metadata["session_cron_count"] = len(raw_event.get("session_crons", [])) if isinstance(
+                raw_event.get("session_crons"), list
+            ) else 0
+        if native_event == "StopFailure":
+            metadata["failure"] = True
+
+        cwd = raw_event.get("cwd")
+        return NormalizedHookEvent(
+            provider=self.provider_name,
+            environment_id=environment_id,
+            native_session_id=session_id,
+            native_event_type=native_event,
+            normalized_event_type=normalized,
+            event_id=generate_id("evt"),
+            event_schema_version=1,
+            source_timestamp=None,
+            observed_timestamp=observed_timestamp or now_utc_iso(),
+            source_adapter_version="0.3.0",
+            cwd=cwd.strip() if isinstance(cwd, str) and cwd.strip() else None,
+            source="claude_code_hook",
+            lifecycle_status="failed" if native_event == "StopFailure" else "active",
+            metadata=metadata,
         )
 
     def discover_sessions(self, *, limit: int = 50) -> list[dict[str, str]]:

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hmac
 import logging
+import os
 from typing import Any, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 
+from notifications.agent_lifecycle import AgentLifecycleEvent, render_agent_lifecycle
 from notifications.exceptions import (
     IncidentNotFoundError,
     InvalidTransitionError,
@@ -23,6 +25,13 @@ from notifications.storage import StorageEngine
 logger = logging.getLogger(__name__)
 
 
+def _environment_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
 class AckRequest(BaseModel):
     reason: Optional[str] = Field(default=None, max_length=256)
     actor: Optional[str] = Field(default="api_client", max_length=64)
@@ -34,6 +43,7 @@ def create_ingest_app(
     auth_token: Optional[str] = None,
     default_providers: Optional[list[str]] = None,
     engine: Optional[IncidentLifecycleEngine] = None,
+    agent_lifecycle_delivery: Any = None,
 ) -> FastAPI:
     """Create an authenticated FastAPI ASGI application for local notification ingestion."""
     if not auth_token:
@@ -41,6 +51,7 @@ def create_ingest_app(
 
     engine = engine or lifecycle or IncidentLifecycleEngine(storage)
     providers = default_providers or ["fake_provider"]
+    lifecycle_delivery = agent_lifecycle_delivery
 
     app = FastAPI(title="Notifications Ingestion", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -108,6 +119,49 @@ def create_ingest_app(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 media_type="application/json",
             )
+
+    @app.post("/api/v1/agent-lifecycle", status_code=status.HTTP_202_ACCEPTED)
+    async def publish_agent_lifecycle(
+        request: Request,
+        _auth: None = Depends(verify_auth),
+    ) -> Any:
+        """Deliver a bounded, exact-slot LLMD status to the Windows notification helper."""
+        nonlocal lifecycle_delivery
+        try:
+            body = await request.json()
+            event = AgentLifecycleEvent.model_validate(body)
+        except Exception:
+            return Response(
+                content='{"ok":false,"error":"invalid_agent_lifecycle"}',
+                status_code=status.HTTP_400_BAD_REQUEST,
+                media_type="application/json",
+            )
+
+        if lifecycle_delivery is None:
+            from notifications.delivery.windows import WindowsDeliveryProvider
+
+            lifecycle_delivery = WindowsDeliveryProvider()
+        try:
+            notification = render_agent_lifecycle(
+                event,
+                suppress_popup=_environment_bool("LLMD_NOTIFICATION_SUPPRESS_BANNER", False),
+                sound_enabled=_environment_bool("LLMD_NOTIFICATION_SOUND", True),
+            )
+            receipt = await lifecycle_delivery.send(notification)
+        except Exception as exc:
+            logger.info("LLMD lifecycle notification delivery failed: %s", type(exc).__name__)
+            return Response(
+                content='{"ok":false,"error":"delivery_unavailable"}',
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                media_type="application/json",
+            )
+        if receipt.status != "provider_accepted":
+            return Response(
+                content='{"ok":false,"error":"delivery_unavailable"}',
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                media_type="application/json",
+            )
+        return {"ok": True, "notification_id": notification.notification_id, "status": event.status}
 
     @app.get("/api/v1/incidents")
     async def list_incidents(

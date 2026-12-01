@@ -11,6 +11,7 @@ from typing import Any
 from . import __version__
 from .errors import ContinuityError, ErrorCode
 from .installer import inspect_hooks_status, install_hooks, rollback_hooks, uninstall_hooks
+from .lifecycle_notifications import run_notification_shim
 from .service import ContinuityService, MutationPreview
 from .shim import run_hook_shim
 
@@ -228,11 +229,11 @@ def build_parser() -> argparse.ArgumentParser:
     hooks_sub = hooks_p.add_subparsers(dest="hooks_command", metavar="<hooks-command>")
 
     h_status = hooks_sub.add_parser("status", parents=[common], help="Inspect hook configuration status.")
-    h_status.add_argument("-p", "--provider", choices=["codex", "agy"], help="Filter by provider.")
+    h_status.add_argument("-p", "--provider", choices=["codex", "agy", "claude"], help="Filter by provider.")
     h_status.add_argument("-c", "--config-dir", help="Override provider config directory.")
 
     h_install = hooks_sub.add_parser("install", parents=[common], help="Install module-owned hooks (dry-run by default).")
-    h_install.add_argument("-p", "--provider", required=True, choices=["codex", "agy"], help="Target provider.")
+    h_install.add_argument("-p", "--provider", required=True, choices=["codex", "agy", "claude"], help="Target provider.")
     h_install.add_argument("-c", "--config-dir", help="Override provider config directory.")
     h_install.add_argument("-C", "--command", dest="shim_command", help="Override shim command string.")
     h_install.add_argument(
@@ -241,15 +242,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Omit SessionStart for older AGY 1.2.x installations.",
     )
-    h_install.add_argument("-a", "--apply", action="store_true", help="Write hooks.json (default: dry-run).")
+    h_install.add_argument("-a", "--apply", action="store_true", help="Write provider hook settings (default: dry-run).")
 
     h_uninst = hooks_sub.add_parser("uninstall", parents=[common], help="Remove module-owned hooks (dry-run by default).")
-    h_uninst.add_argument("-p", "--provider", required=True, choices=["codex", "agy"], help="Target provider.")
+    h_uninst.add_argument("-p", "--provider", required=True, choices=["codex", "agy", "claude"], help="Target provider.")
     h_uninst.add_argument("-c", "--config-dir", help="Override provider config directory.")
-    h_uninst.add_argument("-a", "--apply", action="store_true", help="Write hooks.json (default: dry-run).")
+    h_uninst.add_argument("-a", "--apply", action="store_true", help="Write provider hook settings (default: dry-run).")
 
     h_roll = hooks_sub.add_parser("rollback", parents=[common], help="Restore hooks.json from backup (dry-run by default).")
-    h_roll.add_argument("-p", "--provider", required=True, choices=["codex", "agy"], help="Target provider.")
+    h_roll.add_argument("-p", "--provider", required=True, choices=["codex", "agy", "claude"], help="Target provider.")
     h_roll.add_argument("-c", "--config-dir", help="Override provider config directory.")
     h_roll.add_argument("-b", "--backup", help="Specific backup file path.")
     h_roll.add_argument("-f", "--force", action="store_true", help="Overwrite even if unrelated hooks changed since backup.")
@@ -265,6 +266,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     shim_p.add_argument("-p", "--provider", required=True, choices=["codex", "agy"], help="Provider emitting the hook.")
     shim_p.add_argument("-E", "--event", help="Optional native event name hint if omitted by provider payload.")
+
+    notify_p = sub.add_parser(
+        "hook-notify",
+        parents=[common],
+        help="Fail-open, privacy-safe LLMD notification hook for managed provider sessions.",
+    )
+    notify_p.add_argument("-p", "--provider", required=True, choices=["codex", "agy", "claude"])
+    notify_p.add_argument("-E", "--event", help="Optional native event name hint if omitted by provider payload.")
 
     return parser
 
@@ -447,6 +456,13 @@ def dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             event_name_hint=args.event,
         )
 
+    if args.command == "hook-notify":
+        return run_notification_shim(
+            args.provider,
+            home_dir=home,
+            event_name_hint=args.event,
+        )
+
     svc = ContinuityService(home_dir=home)
 
     if args.command == "wf":
@@ -620,7 +636,7 @@ def dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         if not args.hooks_command:
             raise ContinuityError(ErrorCode.INVALID_INPUT, "Missing `hooks` subcommand. Try `agents hooks --help`.")
         if args.hooks_command == "status":
-            targets = [args.provider] if args.provider else ["codex", "agy"]
+            targets = [args.provider] if args.provider else ["codex", "agy", "claude"]
             statuses = [inspect_hooks_status(p, config_dir=args.config_dir) for p in targets]
             if json_mode:
                 _print_json({"ok": True, "hooks": statuses})
@@ -641,7 +657,7 @@ def dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             else:
                 print(res["summary"])
                 if not res["applied"]:
-                    print("Pass -a / --apply to write hooks.json.")
+                    print("Pass -a / --apply to write provider hook settings.")
             return 0
         if args.hooks_command == "uninstall":
             res = uninstall_hooks(

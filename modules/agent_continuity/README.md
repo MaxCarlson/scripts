@@ -1,5 +1,7 @@
 # agent_continuity
 
+See [LLMD agent lifecycle notifications](./docs/agent-lifecycle-notifications.md) for the privacy boundary, per-provider evidence limits, and reversible hook configuration previews.
+
 Local-first GUI–Agent Session Continuity Module with the backward-compatible `agents` CLI and the named-session dispatcher (`llmd` / `llm-dispatcher`) for native OpenAI Codex CLI, Google Antigravity CLI (`agy`), and Claude Code sessions.
 
 See [docs/agent-session-continuity-master-plan.md](./docs/agent-session-continuity-master-plan.md) for the governing Master Implementation Plan (v3.0) and [docs/adr/ADR-001-phase0-architecture-decisions.md](./docs/adr/ADR-001-phase0-architecture-decisions.md) for Phase 0 architecture decisions.

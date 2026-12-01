@@ -1,5 +1,5 @@
 # Notifications Module (`modules/notifications`)
-<!-- version: 0.1.0 -->
+<!-- version: 0.3.0 -->
 
 Durable, provider-neutral notification broker and incident lifecycle management system for the `scripts` repository.
 
@@ -12,6 +12,12 @@ Durable, provider-neutral notification broker and incident lifecycle management 
 - **Secure Local Ingestion**: Python in-process publisher API and token-authenticated loopback HTTP service (`127.0.0.1:<port>`) with bounded timeouts ensuring zero blocking of safety-critical producers.
 - **Telegram Android Delivery**: First-class Telegram Bot API adapter delivering alerts to Android over regular internet connectivity without VPN dependency. Enforces strict token redaction in URLs, traces, and error logs.
 - **CLI (`scripts-notify`)**: Full-featured diagnostic and management interface supporting structured JSON output (`-j/--json`), file inputs (`-f/--file`), explicit mutation controls (`-a/--apply`), and Telegram enrollment commands.
+
+## LLMD agent lifecycle notifications
+
+The authenticated `POST /api/v1/agent-lifecycle` route accepts only the active LLMD slot identity, provider, bounded status, and timestamp. It renders a persistent per-slot Windows toast using group `llmd` and a deterministic tag; updates replace the prior entry and a `resumed` event removes only that slot's entry. Provider payloads and transcript text are rejected.
+
+Set `LLMD_NOTIFICATION_SOUND=false` to silence lifecycle toasts or `LLMD_NOTIFICATION_SUPPRESS_BANNER=true` to add the entry without a desktop banner. Windows retention and user notification settings still apply. The helper uses AppUserModelID `MaxCarlson.LLMD.AgentNotifications`; interactive activation requires a Start Menu shortcut registered with the same ID and a running user-session helper.
 
 ## Command Line Usage
 

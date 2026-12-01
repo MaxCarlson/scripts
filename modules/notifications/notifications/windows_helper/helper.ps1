@@ -23,7 +23,7 @@ param (
     [string]$ShutdownToken = "",
 
     [Parameter()]
-    [string]$AppId = "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe",
+    [string]$AppId = "MaxCarlson.LLMD.AgentNotifications",
 
     [Parameter()]
     [switch]$SingleRequest
@@ -196,7 +196,7 @@ try {
         }
 
         # 4. Notify route
-        if ($urlPath -in @("/notify", "/toast") -and $method -eq "POST") {
+        if ($urlPath -in @("/notify", "/toast", "/remove") -and $method -eq "POST") {
             $maxBytes = 32768
             # Pre-check declared Content-Length
             if ($request.ContentLength64 -gt $maxBytes) {
@@ -262,14 +262,40 @@ try {
                 continue
             }
 
+            if ($urlPath -eq "/remove") {
+                $removeTag = [string]$payload.tag
+                $removeGroup = [string]$payload.group
+                if (-not $removeTag -or $removeTag.Length -gt 64 -or -not $removeGroup -or $removeGroup.Length -gt 64) {
+                    Send-JsonResponse $response 400 @{ ok = $false; error = "invalid_notification_identity" }
+                    continue
+                }
+                try {
+                    $history = [Windows.UI.Notifications.ToastNotificationManager]::History
+                    $history.Remove($removeTag, $removeGroup)
+                    Send-JsonResponse $response 200 @{ ok = $true; status = "removed"; toast_id = $removeTag }
+                } catch {
+                    Send-JsonResponse $response 200 @{ ok = $false; status = "remove_failed"; error = "notification_remove_failed" }
+                }
+                if ($SingleRequest) { break }
+                continue
+            }
+
             $title = [string]$payload.title
             $body = [string]$payload.body
             $severity = if ($payload.severity) { [string]$payload.severity } else { "info" }
             $incidentId = [string]$payload.incident_id
             $dashboardUrl = [string]$payload.dashboard_url
+            $notificationGroup = [string]$payload.group
+            $notificationTag = [string]$payload.tag
+            $suppressPopup = [bool]$payload.suppress_popup
+            $soundEnabled = $payload.sound_enabled -ne $false
 
             if (-not $title -or -not $body) {
                 Send-JsonResponse $response 400 @{ ok = $false; error = "missing_required_fields" }
+                continue
+            }
+            if (-not $notificationGroup -or $notificationGroup.Length -gt 64 -or -not $notificationTag -or $notificationTag.Length -gt 64) {
+                Send-JsonResponse $response 400 @{ ok = $false; error = "invalid_notification_identity" }
                 continue
             }
 
@@ -296,20 +322,22 @@ try {
 "@
             }
 
+            $audioXml = if ($soundEnabled) { "" } else { '<audio silent="true"/>' }
             $toastXmlString = @"
 <toast scenario="$scenario">
     <visual>
         <binding template="ToastGeneric">
             <text>[$escSeverity] $escTitle</text>
             <text>$escBody</text>
-            <text placement="attribution">Scripts Notifications</text>
+            <text placement="attribution">LLMD Agent Notifications</text>
         </binding>
     </visual>
+$audioXml
 $actionXml
 </toast>
 "@
 
-            $toastId = "toast-" + [Guid]::NewGuid().ToString("N").Substring(0, 12)
+            $toastId = $notificationTag
 
             try {
                 if ($CurrentSession -eq 0) {
@@ -328,7 +356,8 @@ $actionXml
                 $xmlDoc.LoadXml($toastXmlString)
                 $toast = [Windows.UI.Notifications.ToastNotification]::new($xmlDoc)
                 $toast.Tag = $toastId
-                $toast.Group = "scripts_notifications"
+                $toast.Group = $notificationGroup
+                $toast.SuppressPopup = $suppressPopup
 
                 $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($AppId)
                 $notifier.Show($toast)

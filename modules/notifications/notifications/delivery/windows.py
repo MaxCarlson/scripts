@@ -79,6 +79,10 @@ class WindowsDeliveryProvider(DeliveryProvider):
             "severity": notification.severity,
             "incident_id": notification.incident_id,
             "dashboard_url": notification.deep_link,
+            "group": (notification.group or "scripts_notifications")[:64],
+            "tag": (notification.tag or notification.incident_id)[:64],
+            "suppress_popup": notification.suppress_popup,
+            "sound_enabled": notification.sound_enabled,
         }
 
         headers = {
@@ -86,7 +90,8 @@ class WindowsDeliveryProvider(DeliveryProvider):
             "Content-Type": "application/json",
         }
 
-        url = f"{self.helper_url}/notify"
+        clear_entry = notification.lifecycle in {"resolve", "clear"}
+        url = f"{self.helper_url}/remove" if clear_entry else f"{self.helper_url}/notify"
         client = self._client or httpx.AsyncClient(timeout=self.timeout)
         should_close = self._client is None
 
