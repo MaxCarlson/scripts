@@ -291,6 +291,7 @@ class RenderedNotification:
     lifecycle: str = "open"
     suppress_popup: bool = False
     sound_enabled: bool = True
+    app_id: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

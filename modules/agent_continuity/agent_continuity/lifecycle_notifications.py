@@ -31,6 +31,10 @@ class AgentLifecycleNotice:
     provider: str
     status: str
     occurred_at: str
+    environment_id: str
+    native_session_id: str
+    activation_id: str
+    activation_sequence: int
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -41,6 +45,10 @@ class AgentLifecycleNotice:
             "provider": self.provider,
             "status": self.status,
             "occurred_at": self.occurred_at,
+            "environment_id": self.environment_id,
+            "native_session_id": self.native_session_id,
+            "activation_id": self.activation_id,
+            "activation_sequence": self.activation_sequence,
         }
 
 
@@ -68,7 +76,14 @@ def classify_hook_status(provider: str, payload: dict[str, Any]) -> str | None:
             if payload.get("continuationActive") is True or payload.get("fullyIdle") is not True:
                 return None
             reason = str(payload.get("terminationReason") or "").lower()
-            if reason in {"error", "failed", "execution_error", "max_invocations", "max_forced_invocations", "max_token_budget_exceeded"}:
+            if reason in {
+                "error",
+                "failed",
+                "execution_error",
+                "max_invocations",
+                "max_forced_invocations",
+                "max_token_budget_exceeded",
+            }:
                 return "execution_failure"
             if reason == "user_canceled":
                 return None
@@ -80,8 +95,10 @@ def classify_hook_status(provider: str, payload: dict[str, Any]) -> str | None:
             return "approval_required"
         if native_event == "Notification":
             kind = str(payload.get("notification_type") or "").lower()
-            return "approval_required" if kind == "permission_prompt" else (
-                "awaiting_input" if kind in {"idle_prompt", "agent_needs_input"} else None
+            return (
+                "approval_required"
+                if kind == "permission_prompt"
+                else ("awaiting_input" if kind in {"idle_prompt", "agent_needs_input"} else None)
             )
         if native_event == "StopFailure":
             return "execution_failure"
@@ -92,7 +109,12 @@ def classify_hook_status(provider: str, payload: dict[str, Any]) -> str | None:
                 return None
             return "response_finished"
         if native_event == "SessionEnd":
-            return "session_exit"
+            reason = str(payload.get("reason") or "").lower()
+            if reason in {"clear", "resume"}:
+                return "resumed"
+            if reason in {"logout", "prompt_input_exit", "other"}:
+                return "session_exit"
+            return None
         if native_event == "UserPromptSubmit":
             return "resumed"
     return None
@@ -116,7 +138,7 @@ def resolve_slot_for_native_session(
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
             """SELECT s.slot_id, s.name AS agent_name, s.agent_number, g.alias AS gui_alias,
-                      a.provider, a.environment_id, a.native_session_id
+                      a.provider, a.environment_id, a.native_session_id, a.activation_id, a.sequence AS activation_sequence
                FROM agent_slots s
                JOIN dispatcher_gui_conversations g ON g.gui_id = s.gui_id
                JOIN agent_slot_activations a ON a.activation_id = (
@@ -163,6 +185,10 @@ def build_lifecycle_notice(
         provider=provider,
         status=status,
         occurred_at=timestamp,
+        environment_id=environment_id,
+        native_session_id=native_session_id,
+        activation_id=str(slot["activation_id"]),
+        activation_sequence=int(slot["activation_sequence"]),
     )
 
 
@@ -171,7 +197,9 @@ def publish_lifecycle_notice(notice: AgentLifecycleNotice) -> bool:
     payload = json.dumps(notice.to_dict(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if len(payload) > MAX_NOTIFICATION_PAYLOAD_BYTES:
         return False
-    token_path = Path(os.environ.get("NOTIFICATIONS_TOKEN_FILE", "~/.scripts/notifications/secrets/broker-token")).expanduser()
+    token_path = Path(
+        os.environ.get("NOTIFICATIONS_TOKEN_FILE", "~/.scripts/notifications/secrets/broker-token")
+    ).expanduser()
     token = os.environ.get("NOTIFICATIONS_TOKEN", "").strip()
     if not token and token_path.is_file():
         try:

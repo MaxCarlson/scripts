@@ -29,6 +29,7 @@ from notifications.windows_helper.service import (
     get_helper_script_path,
     get_helper_status,
     install_scheduled_task,
+    manage_llmd_shortcut,
     send_test_toast,
     uninstall_scheduled_task,
 )
@@ -71,6 +72,28 @@ def _make_event(summary: str = "Test event", severity: str = "critical") -> Even
     )
 
 
+def test_llmd_app_identity_setup_defaults_to_reversible_preview(monkeypatch):
+    calls = []
+
+    class Result:
+        returncode = 0
+        stdout = '{"action":"register","applied":false,"app_id":"MaxCarlson.LLMD.AgentNotifications"}'
+        stderr = ""
+
+    monkeypatch.setattr("notifications.windows_helper.service.shutil.which", lambda _: "powershell.exe")
+    monkeypatch.setattr(
+        "notifications.windows_helper.service.subprocess.run",
+        lambda command, **kwargs: (calls.append(command) or Result()),
+    )
+
+    result = manage_llmd_shortcut()
+
+    assert result["ok"] is True
+    assert result["applied"] is False
+    assert "-Apply" not in calls[0]
+    assert "-Json" in calls[0]
+
+
 # ── 1. N10: Windows Provider HTTP Transport & Security ──────────────────────────
 
 
@@ -88,6 +111,7 @@ async def test_windows_provider_success(tmp_path: Path):
         assert payload["tag"] == "agent-slot-42"
         assert payload["suppress_popup"] is True
         assert payload["sound_enabled"] is False
+        assert "app_id" not in payload
         return httpx.Response(200, json={"ok": True, "status": "display_requested", "toast_id": "toast-abc12345"})
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
@@ -99,6 +123,23 @@ async def test_windows_provider_success(tmp_path: Path):
     assert receipt.status == "provider_accepted"
     assert receipt.provider_message_id == "toast-abc12345"
     assert receipt.error_category is None
+
+
+@pytest.mark.asyncio
+async def test_windows_provider_forwards_explicit_app_user_model_id(tmp_path: Path):
+    token_file = tmp_path / "token"
+    token_file.write_text("secret_test_token_12345", encoding="utf-8")
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        assert payload["app_id"] == "MaxCarlson.LLMD.AgentNotifications"
+        return httpx.Response(200, json={"ok": True, "status": "display_requested"})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
+    provider = WindowsDeliveryProvider(token_path=token_file, client=client)
+    receipt = await provider.send(replace(_make_notification(), app_id="MaxCarlson.LLMD.AgentNotifications"))
+
+    assert receipt.status == "provider_accepted"
 
 
 @pytest.mark.asyncio

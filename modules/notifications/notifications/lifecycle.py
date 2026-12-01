@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from typing import Optional
 
 from notifications.exceptions import IncidentNotFoundError, InvalidTransitionError
@@ -125,7 +125,7 @@ class IncidentLifecycleEngine:
                 self.storage.record_transition(transition, conn=conn)
 
                 outbox_queued = False
-                if status == "open":
+                if status == "open" or event.source == "llmd":
                     for pid in target_providers:
                         self.storage.enqueue_outbox(event.event_id, incident.incident_id, pid, conn=conn)
                     outbox_queued = True
@@ -381,6 +381,13 @@ class IncidentLifecycleEngine:
                 details={"summary": event.summary, "severity": event.severity},
             )
             self.storage.record_transition(transition, conn=conn)
+
+            # LLMD lifecycle notices are state replacements/clears, so every distinct
+            # accepted event must reach the slot-keyed Windows notification entry.
+            if event.source == "llmd" and not outbox_queued:
+                for pid in target_providers:
+                    self.storage.enqueue_outbox(event.event_id, incident.incident_id, pid, conn=conn)
+                outbox_queued = bool(target_providers)
 
             return PublishResult(
                 accepted=True,

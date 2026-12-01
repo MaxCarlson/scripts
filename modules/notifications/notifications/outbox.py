@@ -192,17 +192,63 @@ class OutboxWorker:
                 processed_count += 1
                 continue
 
-            # Render notification
-            rendered = RenderedNotification(
-                notification_id=str(item.outbox_id),
-                event_id=event.event_id,
-                incident_id=item.incident_id,
-                severity=event.severity,
-                title=f"[{event.severity.upper()}] {event.summary}",
-                body=f"Source: {event.source}\nKind: {event.kind}\nTime: {event.occurred_at}",
-                deep_link=None,
-                created_at=item.created_at,
-            )
+            # Superseded LLMD slot states must not be replayed after a newer turn or provider switch.
+            if event.source == "llmd" and event.kind == "agent.lifecycle":
+                with self.storage.connect() as conn:
+                    latest = conn.execute(
+                        "SELECT event_id FROM events WHERE source = 'llmd' AND incident_key = ? "
+                        "ORDER BY CAST(json_extract(labels_json, '$.activation_sequence') AS INTEGER) DESC, "
+                        "occurred_at DESC, received_at DESC, event_id DESC LIMIT 1",
+                        (event.incident_key,),
+                    ).fetchone()
+                if not latest or latest["event_id"] != event.event_id:
+                    self.storage.record_delivery_attempt(
+                        outbox_id=item.outbox_id,
+                        status="terminal_error",
+                        error_category="superseded_lifecycle_state",
+                        error_message="A newer LLMD lifecycle state superseded this notification.",
+                    )
+                    processed_count += 1
+                    continue
+                try:
+                    from notifications.agent_lifecycle import AgentLifecycleEvent, render_agent_lifecycle
+
+                    notification_event = AgentLifecycleEvent.model_validate(
+                        {
+                            "slot_id": event.labels["slot_id"],
+                            "gui_alias": event.labels["gui_alias"],
+                            "agent_number": int(event.labels["agent_number"]),
+                            "agent_name": event.labels["agent_name"],
+                            "provider": event.labels["provider"],
+                            "status": event.labels["status"],
+                            "occurred_at": event.occurred_at,
+                            "environment_id": event.labels.get("environment_id") or None,
+                            "native_session_id": event.labels.get("native_session_id") or None,
+                            "activation_id": event.labels.get("activation_id") or None,
+                            "activation_sequence": int(event.labels.get("activation_sequence", "0")) or None,
+                        }
+                    )
+                    rendered = render_agent_lifecycle(notification_event)
+                except (KeyError, TypeError, ValueError):
+                    self.storage.record_delivery_attempt(
+                        outbox_id=item.outbox_id,
+                        status="terminal_error",
+                        error_category="invalid_lifecycle_event",
+                        error_message="The persisted LLMD lifecycle event could not be rendered.",
+                    )
+                    processed_count += 1
+                    continue
+            else:
+                rendered = RenderedNotification(
+                    notification_id=str(item.outbox_id),
+                    event_id=event.event_id,
+                    incident_id=item.incident_id,
+                    severity=event.severity,
+                    title=f"[{event.severity.upper()}] {event.summary}",
+                    body=f"Source: {event.source}\nKind: {event.kind}\nTime: {event.occurred_at}",
+                    deep_link=None,
+                    created_at=item.created_at,
+                )
 
             start_time = time.time()
             try:

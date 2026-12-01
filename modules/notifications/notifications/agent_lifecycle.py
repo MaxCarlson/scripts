@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import uuid
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from notifications.models import RenderedNotification
+from notifications.models import EventEnvelopeV1
 
 
 class AgentLifecycleEvent(BaseModel):
@@ -21,9 +23,18 @@ class AgentLifecycleEvent(BaseModel):
     agent_name: str = Field(min_length=1, max_length=96)
     provider: Literal["codex", "agy", "claude"]
     status: Literal[
-        "awaiting_input", "approval_required", "execution_failure", "response_finished", "session_exit", "resumed"
+        "awaiting_input",
+        "approval_required",
+        "execution_failure",
+        "response_finished",
+        "session_exit",
+        "resumed",
     ]
     occurred_at: str = Field(min_length=20, max_length=40)
+    environment_id: str | None = Field(default=None, max_length=128)
+    native_session_id: str | None = Field(default=None, max_length=128)
+    activation_id: str | None = Field(default=None, max_length=128)
+    activation_sequence: int | None = Field(default=None, ge=1)
 
     @field_validator("slot_id", "gui_alias", "agent_name")
     @classmethod
@@ -55,6 +66,56 @@ _STATUS_TEXT = {
     "resumed": ("Work resumed", "info"),
 }
 _PROVIDER_TEXT = {"codex": "Codex", "agy": "AGY", "claude": "Claude Code"}
+LLMD_APP_USER_MODEL_ID = "MaxCarlson.LLMD.AgentNotifications"
+
+
+def lifecycle_event_envelope(event: AgentLifecycleEvent) -> EventEnvelopeV1:
+    """Map LLMD state into the notifications journal/outbox without exporting provenance."""
+    identity = hashlib.sha256(event.slot_id.encode("utf-8")).hexdigest()
+    stable_event_key = "\0".join(
+        (
+            event.slot_id,
+            event.activation_id or "unknown-activation",
+            str(event.activation_sequence or 0),
+            event.provider,
+            event.native_session_id or "unknown-session",
+            event.status,
+            event.occurred_at,
+        )
+    )
+    severity = (
+        "critical"
+        if event.status == "execution_failure"
+        else (
+            "warning"
+            if event.status in {"approval_required", "session_exit"}
+            else "info"
+        )
+    )
+    labels = {
+        "slot_id": event.slot_id,
+        "gui_alias": event.gui_alias,
+        "agent_number": str(event.agent_number),
+        "agent_name": event.agent_name,
+        "provider": event.provider,
+        "status": event.status,
+        "environment_id": event.environment_id or "",
+        "native_session_id": event.native_session_id or "",
+        "activation_id": event.activation_id or "",
+        "activation_sequence": str(event.activation_sequence or 0),
+    }
+    return EventEnvelopeV1(
+        schema_version=1,
+        event_id=str(uuid.uuid5(uuid.NAMESPACE_URL, stable_event_key)),
+        source="llmd",
+        kind="agent.lifecycle",
+        incident_key=identity,
+        severity=severity,
+        occurred_at=event.occurred_at,
+        summary="LLMD agent lifecycle update",
+        labels=labels,
+        lifecycle="resolve" if event.status == "resumed" else "open",
+    )
 
 
 def render_agent_lifecycle(
@@ -83,4 +144,5 @@ def render_agent_lifecycle(
         lifecycle="clear" if event.status == "resumed" else "open",
         suppress_popup=suppress_popup,
         sound_enabled=sound_enabled,
+        app_id=LLMD_APP_USER_MODEL_ID,
     )

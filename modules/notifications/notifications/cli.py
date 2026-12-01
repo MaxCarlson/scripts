@@ -12,15 +12,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Sequence
 
-from notifications.config import BrokerConfig, default_db_path
-from notifications.delivery.fake import FakeProvider
+from notifications.config import default_db_path
 from notifications.exceptions import (
     IncidentNotFoundError,
     InvalidTransitionError,
     NotificationError,
 )
 from notifications.lifecycle import IncidentLifecycleEngine
-from notifications.models import EventEnvelopeV1, Incident, OutboxItem, RenderedNotification
+from notifications.models import EventEnvelopeV1, RenderedNotification
 from notifications.integrations.resource_coordinator import (
     DEFAULT_COORDINATOR_STATUS_URL,
     LockContentionError,
@@ -30,8 +29,6 @@ from notifications.integrations.resource_coordinator import (
     install_coordinator_task,
     uninstall_coordinator_task,
 )
-from notifications.outbox import OutboxWorker
-from notifications.publisher import Publisher
 from notifications.storage import StorageEngine
 
 
@@ -198,6 +195,15 @@ def build_parser() -> argparse.ArgumentParser:
     win_uninstall.add_argument("-p", "--port", type=int, default=1238, help="Helper loopback port (default: 1238).")
     win_uninstall.add_argument("-a", "--apply", action="store_true", help="Apply modification (required to remove Scheduled Task).")
     win_uninstall.add_argument("-j", "--json", action="store_true", help="Output machine-readable JSON.")
+
+    # windows app-identity
+    win_identity = win_sub.add_parser(
+        "app-identity",
+        help="Preview or manage the dedicated LLMD toast AppUserModelID shortcut.",
+    )
+    win_identity.add_argument("-r", "--remove", action="store_true", help="Preview or remove the LLMD Start Menu shortcut.")
+    win_identity.add_argument("-a", "--apply", action="store_true", help="Apply the shortcut change (default is preview).")
+    win_identity.add_argument("-j", "--json", action="store_true", help="Output machine-readable JSON.")
 
     # windows test
     win_test = win_sub.add_parser("test", help="Send a test toast notification via the Windows helper.")
@@ -736,6 +742,7 @@ def handle_windows(args: argparse.Namespace) -> int:
         get_helper_script_path,
         get_helper_status,
         install_scheduled_task,
+        manage_llmd_shortcut,
         send_test_toast,
         uninstall_scheduled_task,
     )
@@ -777,6 +784,14 @@ def handle_windows(args: argparse.Namespace) -> int:
                 print(res.get("warning", "Dry-run"))
             else:
                 print(res.get("message", "Uninstallation complete."))
+        return 0 if res.get("ok") else 1
+
+    elif args.windows_command == "app-identity":
+        res = manage_llmd_shortcut(apply=args.apply, remove=args.remove)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
 
     elif args.windows_command == "test":
@@ -1044,8 +1059,6 @@ def handle_health(args: argparse.Namespace) -> int:
 def handle_coordinator(args: argparse.Namespace) -> int:
     db_path = getattr(args, "db", None)
     storage = _get_storage(db_path)
-    publisher = Publisher(storage)
-
     if args.coordinator_command == "status":
         latest = storage.get_latest_rc_observation()
         incidents = storage.list_incidents(limit=20)

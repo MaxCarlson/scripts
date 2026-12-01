@@ -28,11 +28,18 @@ from agent_continuity.lifecycle_notifications import (
         ("claude", {"hook_event_name": "Notification", "notification_type": "agent_needs_input"}, "awaiting_input"),
         ("claude", {"hook_event_name": "Stop", "background_tasks": [], "session_crons": []}, "response_finished"),
         ("claude", {"hook_event_name": "StopFailure"}, "execution_failure"),
-        ("claude", {"hook_event_name": "SessionEnd"}, "session_exit"),
+        ("claude", {"hook_event_name": "SessionEnd", "reason": "logout"}, "session_exit"),
+        ("claude", {"hook_event_name": "SessionEnd", "reason": "clear"}, "resumed"),
+        ("claude", {"hook_event_name": "SessionEnd", "reason": "resume"}, "resumed"),
     ],
 )
 def test_classifies_native_lifecycle_events(provider: str, payload: dict, expected: str):
     assert classify_hook_status(provider, payload) == expected
+
+
+def test_claude_unknown_session_end_reason_is_not_falsely_reported_as_exit():
+    assert classify_hook_status("claude", {"hook_event_name": "SessionEnd"}) is None
+    assert classify_hook_status("claude", {"hook_event_name": "SessionEnd", "reason": "unknown"}) is None
 
 
 @pytest.mark.parametrize(
@@ -117,4 +124,8 @@ def test_notice_contains_no_provider_prompt_or_transcript_fields(tmp_path: Path)
         "provider": "codex",
         "status": "response_finished",
         "occurred_at": "2026-12-01T12:34:56Z",
+        "environment_id": "env-win",
+        "native_session_id": "session-1",
+        "activation_id": "act-1",
+        "activation_sequence": 1,
     }

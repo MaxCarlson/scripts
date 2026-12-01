@@ -5,10 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import shutil
 import subprocess
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -38,6 +36,41 @@ def get_helper_script_path() -> Path:
         return top_path
 
     return local_path
+
+
+def manage_llmd_shortcut(*, apply: bool = False, remove: bool = False) -> dict[str, Any]:
+    """Preview or reversibly register/remove the per-user LLMD AppUserModelID shortcut."""
+    script_path = Path(__file__).resolve().parent / "register_llmd_shortcut.ps1"
+    if not script_path.is_file():
+        return {"ok": False, "error": f"LLMD shortcut setup script not found: {script_path}"}
+    shell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
+    if not shell:
+        return {"ok": False, "error": "PowerShell was not found on PATH."}
+    command = [
+        shell,
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        str(script_path),
+        "-Json",
+    ]
+    if remove:
+        command.append("-Remove")
+    if apply:
+        command.append("-Apply")
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=15, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"ok": False, "error": f"LLMD shortcut operation failed: {type(exc).__name__}"}
+    try:
+        payload = json.loads(result.stdout.strip().splitlines()[-1])
+    except (json.JSONDecodeError, IndexError):
+        payload = {"output": result.stdout[-2048:]}
+    payload["ok"] = result.returncode == 0
+    payload["error"] = result.stderr[-1024:] if result.returncode else None
+    return payload
 
 
 def get_helper_status(

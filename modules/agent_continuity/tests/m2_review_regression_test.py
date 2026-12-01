@@ -180,15 +180,22 @@ def test_concurrent_hook_shim_writers(tmp_path: Path) -> None:
 def test_rollback_protects_post_backup_unrelated_changes_and_custom_command(tmp_path: Path) -> None:
     codex_dir = tmp_path / ".codex"
     codex_dir.mkdir(parents=True)
-    (codex_dir / "hooks.json").write_text(json.dumps({"Stop": [{"type": "command", "command": "old"}]}), encoding="utf-8")
+    (codex_dir / "hooks.json").write_text(
+        json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "old"}]}]}}),
+        encoding="utf-8",
+    )
 
     # Verify custom -C/--command option works in install_hooks
     res = install_hooks("codex", config_dir=codex_dir, shim_command="custom-agents hook-shim -p codex", apply=True)
     installed = json.loads((codex_dir / "hooks.json").read_text(encoding="utf-8"))
-    assert any(h.get("command") == "custom-agents hook-shim -p codex" for h in installed["UserPromptSubmit"])
+    assert any(
+        handler.get("command") == "custom-agents hook-shim -p codex"
+        for entry in installed["hooks"]["UserPromptSubmit"]
+        for handler in entry["hooks"]
+    )
 
     # Simulate user adding a newer unrelated hook after backup creation
-    installed["Stop"].append({"type": "command", "command": "newer-user-hook"})
+    installed["hooks"]["Stop"][0]["hooks"].append({"type": "command", "command": "newer-user-hook"})
     (codex_dir / "hooks.json").write_text(json.dumps(installed), encoding="utf-8")
 
     with pytest.raises(ContinuityError) as exc_info:

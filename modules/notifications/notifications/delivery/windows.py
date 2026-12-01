@@ -84,6 +84,8 @@ class WindowsDeliveryProvider(DeliveryProvider):
             "suppress_popup": notification.suppress_popup,
             "sound_enabled": notification.sound_enabled,
         }
+        if notification.app_id is not None:
+            payload["app_id"] = notification.app_id
 
         headers = {
             "Authorization": f"Bearer {token}",

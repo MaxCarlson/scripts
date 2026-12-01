@@ -33,6 +33,9 @@ package-dir = {"" = "."}
 where = ["."]
 include = ["notifications*"]
 
+[tool.setuptools.package-data]
+notifications = ["windows_helper/*.ps1"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"

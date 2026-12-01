@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import asyncio
 import logging
 import os
 from typing import Any, Optional
@@ -10,7 +11,7 @@ from typing import Any, Optional
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 
-from notifications.agent_lifecycle import AgentLifecycleEvent, render_agent_lifecycle
+from notifications.agent_lifecycle import AgentLifecycleEvent, lifecycle_event_envelope, render_agent_lifecycle
 from notifications.exceptions import (
     IncidentNotFoundError,
     InvalidTransitionError,
@@ -44,6 +45,7 @@ def create_ingest_app(
     default_providers: Optional[list[str]] = None,
     engine: Optional[IncidentLifecycleEngine] = None,
     agent_lifecycle_delivery: Any = None,
+    agent_lifecycle_validator: Any = None,
 ) -> FastAPI:
     """Create an authenticated FastAPI ASGI application for local notification ingestion."""
     if not auth_token:
@@ -52,6 +54,7 @@ def create_ingest_app(
     engine = engine or lifecycle or IncidentLifecycleEngine(storage)
     providers = default_providers or ["fake_provider"]
     lifecycle_delivery = agent_lifecycle_delivery
+    lifecycle_lock = asyncio.Lock()
 
     app = FastAPI(title="Notifications Ingestion", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -138,9 +141,60 @@ def create_ingest_app(
             )
 
         if lifecycle_delivery is None:
-            from notifications.delivery.windows import WindowsDeliveryProvider
+            if not all(
+                (
+                    event.environment_id,
+                    event.native_session_id,
+                    event.activation_id,
+                    event.activation_sequence,
+                )
+            ):
+                return Response(
+                    content='{"ok":false,"error":"missing_session_provenance"}',
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    media_type="application/json",
+                )
+            try:
+                validator = agent_lifecycle_validator or _current_activation_matches
+                if not validator(event):
+                    return Response(
+                        content='{"ok":false,"error":"stale_session_activation"}',
+                        status_code=status.HTTP_409_CONFLICT,
+                        media_type="application/json",
+                    )
+                outbox_event = lifecycle_event_envelope(event)
+                async with lifecycle_lock:
+                    with storage.connect() as conn:
+                        previous = conn.execute(
+                            "SELECT occurred_at, labels_json FROM events "
+                            "WHERE source = 'llmd' AND incident_key = ? "
+                            "ORDER BY received_at DESC, event_id DESC LIMIT 1",
+                            (outbox_event.incident_key,),
+                        ).fetchone()
+                    if previous:
+                        import json
 
-            lifecycle_delivery = WindowsDeliveryProvider()
+                        previous_labels = json.loads(previous["labels_json"])
+                        previous_sequence = int(previous_labels.get("activation_sequence", "0"))
+                        if event.activation_sequence < previous_sequence or (
+                            event.activation_sequence == previous_sequence
+                            and event.occurred_at <= previous["occurred_at"]
+                        ):
+                            return {"ok": True, "status": "superseded", "queued": False}
+                    result = engine.process_event(outbox_event, providers=["windows"])
+                return {
+                    "ok": True,
+                    "event_id": result.event_id,
+                    "status": event.status,
+                    "queued": result.outbox_queued,
+                }
+            except Exception as exc:
+                logger.info("LLMD lifecycle event persistence failed: %s", type(exc).__name__)
+                return Response(
+                    content='{"ok":false,"error":"lifecycle_persistence_unavailable"}',
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    media_type="application/json",
+                )
         try:
             notification = render_agent_lifecycle(
                 event,
@@ -199,3 +253,23 @@ def create_ingest_app(
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
 
     return app
+
+
+def _current_activation_matches(event: AgentLifecycleEvent) -> bool:
+    """Ask LLMD's read-only projection whether this exact native session is still current."""
+    try:
+        from agent_continuity.lifecycle_notifications import resolve_slot_for_native_session
+
+        current = resolve_slot_for_native_session(
+            event.provider,
+            event.environment_id or "",
+            event.native_session_id or "",
+        )
+    except Exception:
+        return False
+    return bool(
+        current
+        and current.get("slot_id") == event.slot_id
+        and current.get("activation_id") == event.activation_id
+        and current.get("activation_sequence") == event.activation_sequence
+    )

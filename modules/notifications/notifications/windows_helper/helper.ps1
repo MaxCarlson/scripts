@@ -23,7 +23,7 @@ param (
     [string]$ShutdownToken = "",
 
     [Parameter()]
-    [string]$AppId = "MaxCarlson.LLMD.AgentNotifications",
+    [string]$AppId = "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe",
 
     [Parameter()]
     [switch]$SingleRequest
@@ -271,7 +271,8 @@ try {
                 }
                 try {
                     $history = [Windows.UI.Notifications.ToastNotificationManager]::History
-                    $history.Remove($removeTag, $removeGroup)
+                    $removeAppId = if ($payload.app_id -eq "MaxCarlson.LLMD.AgentNotifications") { [string]$payload.app_id } else { $AppId }
+                    $history.Remove($removeTag, $removeGroup, $removeAppId)
                     Send-JsonResponse $response 200 @{ ok = $true; status = "removed"; toast_id = $removeTag }
                 } catch {
                     Send-JsonResponse $response 200 @{ ok = $false; status = "remove_failed"; error = "notification_remove_failed" }
@@ -289,6 +290,15 @@ try {
             $notificationTag = [string]$payload.tag
             $suppressPopup = [bool]$payload.suppress_popup
             $soundEnabled = $payload.sound_enabled -ne $false
+            $notificationAppId = $AppId
+            if ($payload.app_id) {
+                if ([string]$payload.app_id -ne "MaxCarlson.LLMD.AgentNotifications") {
+                    Send-JsonResponse $response 400 @{ ok = $false; error = "invalid_app_id" }
+                    continue
+                }
+                $notificationAppId = [string]$payload.app_id
+            }
+            $attribution = if ($notificationAppId -eq "MaxCarlson.LLMD.AgentNotifications") { "LLMD Agent Notifications" } else { "Scripts Notifications" }
 
             if (-not $title -or -not $body) {
                 Send-JsonResponse $response 400 @{ ok = $false; error = "missing_required_fields" }
@@ -329,7 +339,7 @@ try {
         <binding template="ToastGeneric">
             <text>[$escSeverity] $escTitle</text>
             <text>$escBody</text>
-            <text placement="attribution">LLMD Agent Notifications</text>
+            <text placement="attribution">$attribution</text>
         </binding>
     </visual>
 $audioXml
@@ -359,7 +369,7 @@ $actionXml
                 $toast.Group = $notificationGroup
                 $toast.SuppressPopup = $suppressPopup
 
-                $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($AppId)
+                $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($notificationAppId)
                 $notifier.Show($toast)
 
                 Send-JsonResponse $response 200 @{

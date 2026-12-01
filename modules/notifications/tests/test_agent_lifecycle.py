@@ -8,6 +8,8 @@ from fastapi.testclient import TestClient
 from notifications.agent_lifecycle import AgentLifecycleEvent, render_agent_lifecycle
 from notifications.ingest import create_ingest_app
 from notifications.models import DeliveryReceipt
+from notifications.models import RenderedNotification
+from notifications.outbox import OutboxWorker
 from notifications.storage import StorageEngine
 
 
@@ -107,3 +109,125 @@ def test_authenticated_agent_lifecycle_route_uses_guarded_sink_and_rejects_extra
         assert response.status_code == 202
         assert sink.items[0].tag == hashlib.sha256(b"slot-42").hexdigest()[:32]
         assert sink.items[0].body.startswith("Agent #2")
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_route_persists_replaces_and_clears_only_the_latest_slot_state(tmp_path):
+    class GuardedSink:
+        provider_id = "windows"
+
+        def __init__(self):
+            self.items: list[RenderedNotification] = []
+
+        async def send(self, item):
+            self.items.append(item)
+            return DeliveryReceipt(provider_id=self.provider_id, status="provider_accepted")
+
+    storage = StorageEngine(tmp_path / "events.db")
+    storage.migrate()
+    sink = GuardedSink()
+    app = create_ingest_app(
+        storage,
+        auth_token="local-test-token",
+        agent_lifecycle_validator=lambda event: True,
+    )
+    headers = {"Authorization": "Bearer local-test-token"}
+    provenance = {
+        "environment_id": "env-1",
+        "native_session_id": "native-1",
+        "activation_id": "activation-1",
+        "activation_sequence": 1,
+    }
+    with TestClient(app) as client:
+        first = _event("awaiting_input").model_dump() | provenance
+        resumed = _event("resumed").model_dump() | provenance | {"occurred_at": "2026-12-01T12:34:57Z"}
+        assert client.post("/api/v1/agent-lifecycle", json=first, headers=headers).json()["queued"] is True
+        assert client.post("/api/v1/agent-lifecycle", json=resumed, headers=headers).json()["queued"] is True
+
+    processed = await OutboxWorker(storage, {"windows": sink}).process_pending_once()
+    assert processed == 2
+    assert len(sink.items) == 1
+    assert sink.items[0].lifecycle == "clear"
+    assert sink.items[0].app_id == "MaxCarlson.LLMD.AgentNotifications"
+    assert sink.items[0].body.startswith("Agent #2")
+    assert "native-1" not in sink.items[0].body
+
+
+@pytest.mark.asyncio
+async def test_newer_activation_wins_outbox_supersession_when_wall_clock_goes_backwards(tmp_path):
+    class GuardedSink:
+        provider_id = "windows"
+
+        def __init__(self):
+            self.items: list[RenderedNotification] = []
+
+        async def send(self, item):
+            self.items.append(item)
+            return DeliveryReceipt(provider_id=self.provider_id, status="provider_accepted")
+
+    storage = StorageEngine(tmp_path / "events.db")
+    storage.migrate()
+    sink = GuardedSink()
+    app = create_ingest_app(
+        storage,
+        auth_token="local-test-token",
+        agent_lifecycle_validator=lambda event: True,
+    )
+    headers = {"Authorization": "Bearer local-test-token"}
+    first_activation = {
+        "environment_id": "env-1",
+        "native_session_id": "native-agy",
+        "activation_id": "activation-1",
+        "activation_sequence": 1,
+    }
+    next_activation = {
+        "environment_id": "env-1",
+        "native_session_id": "native-codex",
+        "activation_id": "activation-2",
+        "activation_sequence": 2,
+    }
+    with TestClient(app) as client:
+        old_status = _event("awaiting_input").model_dump() | first_activation
+        new_status = (
+            _event("execution_failure")
+            .model_copy(update={"provider": "codex"})
+            .model_dump()
+            | next_activation
+            | {"occurred_at": "2026-12-01T12:30:00Z"}
+        )
+        assert client.post("/api/v1/agent-lifecycle", json=old_status, headers=headers).json()["queued"]
+        assert client.post("/api/v1/agent-lifecycle", json=new_status, headers=headers).json()["queued"]
+
+    await OutboxWorker(storage, {"windows": sink}).process_pending_once()
+    assert len(sink.items) == 1
+    assert "Codex · Execution failed" in sink.items[0].body
+
+
+def test_lifecycle_route_rejects_switched_and_out_of_order_activations(tmp_path):
+    storage = StorageEngine(tmp_path / "events.db")
+    storage.migrate()
+    app = create_ingest_app(
+        storage,
+        auth_token="local-test-token",
+        agent_lifecycle_validator=lambda event: event.activation_id == "activation-2",
+    )
+    headers = {"Authorization": "Bearer local-test-token"}
+    with TestClient(app) as client:
+        old_provider = _event().model_dump() | {
+            "environment_id": "env-1",
+            "native_session_id": "native-old",
+            "activation_id": "activation-1",
+            "activation_sequence": 1,
+        }
+        assert client.post("/api/v1/agent-lifecycle", json=old_provider, headers=headers).status_code == 409
+
+        current = old_provider | {
+            "native_session_id": "native-new",
+            "activation_id": "activation-2",
+            "activation_sequence": 2,
+            "occurred_at": "2026-12-01T12:35:00Z",
+        }
+        assert client.post("/api/v1/agent-lifecycle", json=current, headers=headers).json()["queued"] is True
+
+        delayed = current | {"occurred_at": "2026-12-01T12:34:59Z", "status": "resumed"}
+        assert client.post("/api/v1/agent-lifecycle", json=delayed, headers=headers).json()["status"] == "superseded"
