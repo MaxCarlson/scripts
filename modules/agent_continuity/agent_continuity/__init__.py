@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "2.5.3"
+__version__ = "2.5.4"
 
 from .dispatcher import DispatcherService
 from .errors import ContinuityError, ErrorCode
