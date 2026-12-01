@@ -1640,27 +1640,66 @@ def _new_launch_preview(dispatcher: DispatcherService, provider: str, environmen
 
 
 def _add_instruction_preview(
-    preview: dict[str, Any], *, provider: str, workflow_selection: str | None,
+    dispatcher: DispatcherService, preview: dict[str, Any], *, provider: str, workflow_selection: str | None,
     instruction_paths: Sequence[str], replacement_authorized: bool,
 ) -> None:
     if not workflow_selection and not instruction_paths:
         return
-    from .workflows import preview_custom_instruction_paths
-
-    runtime = str((preview.get("environment") or {}).get("runtime_kind", "unknown"))
-    files = preview_custom_instruction_paths(
-        instruction_paths, effective_cwd=preview.get("cwd"), runtime=runtime,
+    prepared = dispatcher.preview_new_session_workflow(
+        provider=provider,
+        environment_id=str((preview.get("environment") or {}).get("id", "local")),
+        runtime_kind=str((preview.get("environment") or {}).get("runtime_kind", "unknown")),
+        workflow_selection=workflow_selection,
+        custom_instruction_paths=instruction_paths,
+        effective_cwd=preview.get("cwd"),
+        allow_replacement=replacement_authorized,
     )
     supported = provider in {"codex", "agy"}
-    blocked = any(item["status"] != "available" for item in files)
+    resources = prepared.get("resource_diagnostics", [])
+    files = [item for item in resources if str(item.get("id", "")).startswith("custom:")]
+    limitations = [
+        f"{item.get('resource_id', '<unknown>')}: {item.get('detail') or item.get('status', 'unavailable')}"
+        for item in prepared.get("limitations", []) if isinstance(item, dict)
+    ]
+    status = prepared.get("status", "unavailable")
+    if not supported:
+        status = "unsupported"
+    elif status != "ready" and status != "untyped_legacy":
+        status = "unavailable" if status == "degraded" else status
     preview["session_instructions"] = {
         "workflow_selection": workflow_selection,
         "custom_files": files,
         "destination_supported": supported,
-        "status": "unsupported" if not supported else ("conflicting" if blocked else "ready"),
+        "workflow_resources": resources,
+        "status": status,
+        "limitations": limitations,
         "delivery": "new-session-only; not submitted by preview",
         "replacement_authorized": replacement_authorized,
     }
+
+
+def _require_instruction_preview_ready(preview: Mapping[str, Any]) -> None:
+    instructions = preview.get("session_instructions")
+    if not isinstance(instructions, Mapping) or instructions.get("status") in {"ready", "untyped_legacy"}:
+        return
+    resources = [
+        str(item.get("id", "<unknown>")) for item in instructions.get("workflow_resources", [])
+        if isinstance(item, Mapping) and item.get("status") != "available"
+    ]
+    details = list(instructions.get("limitations", []))
+    diagnostic_ids = sorted(set(resources) | {
+        text.split(":", 1)[0] for text in details if isinstance(text, str) and ":" in text
+    })
+    message = "Requested instruction resources are unavailable or unsupported; no launch reservation was created."
+    if diagnostic_ids:
+        message += " Resources: " + ", ".join(diagnostic_ids) + "."
+    if details:
+        message += " " + "; ".join(str(item) for item in details)
+    raise ContinuityError(
+        ErrorCode.INVALID_INPUT,
+        message,
+        {"resource_ids": resources, "limitations": details},
+    )
 
 
 def _portable_source_slot(
@@ -3632,10 +3671,12 @@ def _review(dispatcher: DispatcherService, args: argparse.Namespace,
                                       allow_native_unknown=allow_native_unknown,
                                       source_slot_id=original["slot_id"])
         _add_instruction_preview(
-            preview, provider=args.provider, workflow_selection=original.get("workflow_type"),
+            dispatcher, preview, provider=args.provider, workflow_selection=original.get("workflow_type"),
             instruction_paths=getattr(args, "instruction_files", ()),
             replacement_authorized=getattr(args, "replace_instructions", False),
         )
+        if args.apply:
+            _require_instruction_preview_ready(preview)
         if not args.apply:
             if getattr(args, "json_output", False):
                 print(json.dumps({"action": "review", "applied": False, "launch_preview": preview}, indent=2), file=output_stream)
@@ -5268,19 +5309,20 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
                 environment = _resolve_environment(dispatcher, environment_selector, persist_local=True)
             environment_id = environment.environment_id
             launch_environment_selector = environment_id if args.apply else environment_selector
+            new_preview = _new_launch_preview(
+                dispatcher, args.provider, environment_id if args.apply else environment_selector,
+                args.cwd or _current_native_cwd(dispatcher, current), native_args,
+                allow_native_unknown=allow_native_unknown,
+                source_slot_id=current_slot["slot_id"],
+            )
+            _add_instruction_preview(
+                dispatcher, new_preview, provider=args.provider,
+                workflow_selection=getattr(args, "workflow", None) or current_slot.get("workflow_type"),
+                instruction_paths=getattr(args, "instruction_files", ()),
+                replacement_authorized=getattr(args, "replace_instructions", False),
+            )
             if args.apply:
-                new_preview = _new_launch_preview(
-                    dispatcher, args.provider, environment_id,
-                    args.cwd or _current_native_cwd(dispatcher, current), native_args,
-                    allow_native_unknown=allow_native_unknown,
-                    source_slot_id=current_slot["slot_id"],
-                )
-                _add_instruction_preview(
-                    new_preview, provider=args.provider,
-                    workflow_selection=getattr(args, "workflow", None) or current_slot.get("workflow_type"),
-                    instruction_paths=getattr(args, "instruction_files", ()),
-                    replacement_authorized=getattr(args, "replace_instructions", False),
-                )
+                _require_instruction_preview_ready(new_preview)
                 if native_args or "session_instructions" in new_preview:
                     _render_launch_preview(new_preview, output_stream)
                 _startup_progress("reserving new-provider launch under the registry lock")
@@ -5298,12 +5340,8 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
                                  custom_instruction_paths=getattr(args, "instruction_files", ()),
                                  allow_instruction_replacement=getattr(args, "replace_instructions", False))
             else:
-                result["launch_preview"] = _new_launch_preview(
-                    dispatcher, args.provider, environment_selector,
-                    args.cwd or _current_native_cwd(dispatcher, current), native_args,
-                    allow_native_unknown=allow_native_unknown,
-                    source_slot_id=current_slot["slot_id"])
-                preview_environment_id = result["launch_preview"]["environment"]["id"]
+                result["launch_preview"] = new_preview
+                preview_environment_id = new_preview["environment"]["id"]
                 result["details"]["environment_id"] = preview_environment_id
                 for event in result["events"]:
                     event["environment_id"] = preview_environment_id
@@ -5655,11 +5693,13 @@ def _start(
                                       allow_native_unknown=getattr(args, "allow_native_unknown", False),
                                       source_slot_id=slot["slot_id"] if slot and args.new else None)
     _add_instruction_preview(
-        new_preview, provider=args.provider,
+        dispatcher, new_preview, provider=args.provider,
         workflow_selection=getattr(args, "workflow", None) or (slot.get("workflow_type") if slot else None),
         instruction_paths=getattr(args, "instruction_files", ()),
         replacement_authorized=getattr(args, "replace_instructions", False),
     )
+    if args.apply:
+        _require_instruction_preview_ready(new_preview)
     _startup_progress("environment and provider executable discovery completed")
     if args.apply and (getattr(args, "native_args", []) or "session_instructions" in new_preview):
         _render_launch_preview(new_preview, output_stream)

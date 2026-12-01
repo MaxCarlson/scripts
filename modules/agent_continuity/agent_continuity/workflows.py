@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
+import json
 import os
 import re
+import subprocess
+import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,31 +27,85 @@ class WorkflowResourceBridge(Protocol):
     ) -> Mapping[str, Any] | None: ...
 
 
-class LocalAgentBridgeWorkflowAdapter:
-    """Lazy read-only adapter to ``local_agent_bridge.workflow_resources``."""
+_WORKFLOW_SELECTIONS = {
+    "standard": ("workflow.common",),
+    "handoff": ("workflow.common", "workflow.handoff"),
+    "goal": ("workflow.common", "workflow.goal"),
+    "hybrid": ("workflow.common", "workflow.handoff", "workflow.goal"),
+}
 
-    def __init__(self, *, supported_providers: frozenset[str] = frozenset({"codex", "agy"})) -> None:
+
+class LocalAgentBridgeWorkflowAdapter:
+    """Read-only adapter to the canonical local_agent_bridge workflow resolver."""
+
+    _RESOURCE_PATHS = {
+        "workflow.common": "instructions/workflow-common.snippet.md",
+        "workflow.handoff": "workflows/handoff.md",
+        "workflow.goal": "workflows/goal.md",
+    }
+    _SELECTIONS = _WORKFLOW_SELECTIONS
+
+    def __init__(
+        self,
+        *,
+        supported_providers: frozenset[str] = frozenset({"codex", "agy"}),
+        bridge_python: str | None = None,
+    ) -> None:
         self.supported_providers = supported_providers
+        self.bridge_python = bridge_python
 
     def list_resources(
         self, provider: str, runtime: str, *, selection: str = "standard"
     ) -> list[dict[str, Any]]:
-        from local_agent_bridge.workflow_resources import resolve_workflow_resources
-
-        payload = resolve_workflow_resources(selection)
+        if selection not in self._SELECTIONS:
+            raise ValueError(f"Unsupported workflow resource selection: {selection!r}.")
+        configured_python = self.bridge_python or os.environ.get("LLMD_WORKFLOW_BRIDGE_PYTHON")
+        if configured_python:
+            bridge_python = _validated_bridge_python(configured_python, explicit=True)
+            payload = _resolve_workflow_bundle_with_python(bridge_python, selection)
+        else:
+            try:
+                resolver = importlib.import_module("local_agent_bridge.workflow_resources")
+            except ModuleNotFoundError as exc:
+                if exc.name not in {"local_agent_bridge", "local_agent_bridge.workflow_resources"}:
+                    raise
+                bridge_python = _managed_toolkit_python()
+                if bridge_python is None:
+                    raise RuntimeError(
+                        f"{sys.executable} cannot import local_agent_bridge.workflow_resources and no Toolkit-managed "
+                        "local_agent launcher was found on PATH. Install the compatible bridge in this interpreter "
+                        "or set LLMD_WORKFLOW_BRIDGE_PYTHON to its Python executable."
+                    ) from exc
+                payload = _resolve_workflow_bundle_with_python(bridge_python, selection)
+            else:
+                bridge_python = str(Path(sys.executable).resolve())
+                payload = resolver.resolve_workflow_resources(selection)
         if payload.get("schema_version") != 1 or payload.get("selection") != selection:
             raise ValueError("local_agent_bridge returned an unsupported workflow resource schema or selection")
         entries = payload.get("resources")
         if not isinstance(entries, list):
             raise ValueError("local_agent_bridge schema-v1 resources must be an ordered list")
+        expected_ids = self._SELECTIONS[selection]
+        observed_ids = tuple(entry.get("id") if isinstance(entry, Mapping) else None for entry in entries)
+        if observed_ids != expected_ids:
+            raise ValueError(
+                f"Workflow selection {selection!r} requires resources in exact order {expected_ids}; "
+                f"the resolver returned {observed_ids}."
+            )
         supported = provider in self.supported_providers and runtime in {"windows", "wsl", "linux", "macos"}
         items: list[dict[str, Any]] = []
-        for entry in entries:
+        for entry, resource_id in zip(entries, expected_ids, strict=True):
             if not isinstance(entry, Mapping):
                 raise ValueError("local_agent_bridge schema-v1 resource must be an object")
             resource_id, content, digest = entry.get("id"), entry.get("content"), entry.get("sha256")
             if not all(isinstance(value, str) for value in (resource_id, content, digest)):
                 raise ValueError("local_agent_bridge schema-v1 resource requires string id, content, and sha256")
+            expected_path = self._RESOURCE_PATHS[resource_id]
+            if entry.get("path") != expected_path:
+                raise ValueError(
+                    f"Workflow resource {resource_id!r} must use packaged path {expected_path!r}; "
+                    f"the resolver returned {entry.get('path')!r}."
+                )
             actual_digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
             digest_ok = bool(digest) and actual_digest == digest
             items.append(
@@ -64,6 +122,7 @@ class LocalAgentBridgeWorkflowAdapter:
                     # Resolver integrity and provider runtime loading are distinct evidence.
                     "runtime_verified": False,
                     "supported": supported,
+                    "resolver_interpreter": bridge_python,
                     "detail": None if digest_ok else "resource digest mismatch",
                 }
             )
@@ -76,6 +135,76 @@ class LocalAgentBridgeWorkflowAdapter:
             if item["resource_id"] == resource_id and (revision is None or item["revision"] == revision):
                 return item
         return None
+
+
+def _validated_bridge_python(value: str, *, explicit: bool) -> str:
+    candidate = Path(value).expanduser()
+    if not candidate.is_file():
+        source = "LLMD_WORKFLOW_BRIDGE_PYTHON" if explicit else "Toolkit launcher"
+        raise FileNotFoundError(f"{source} does not identify a Python executable file: {value!r}.")
+    return str(candidate.resolve())
+
+
+def _managed_toolkit_python() -> str | None:
+    """Resolve only the interpreter named by a recognized Toolkit-managed launcher."""
+    path_entries = os.environ.get("PATH", "").split(os.pathsep)
+    for directory in path_entries:
+        if not directory:
+            continue
+        for name in ("local_agent.cmd", "local-agent.cmd", "local_agent.bat", "local-agent.bat"):
+            launcher = Path(directory) / name
+            try:
+                if not launcher.is_file():
+                    continue
+                text = launcher.read_text(encoding="utf-8-sig")
+            except OSError:
+                continue
+            folded = text.casefold()
+            if ("llm-agent-toolkit-managed-launcher-v1" not in folded
+                    or 'set "root=%~dp0.."' not in folded
+                    or "%root%\\.venv\\scripts\\python.exe" not in folded):
+                continue
+            root = launcher.parent.parent
+            for relative in (Path(".venv/Scripts/python.exe"), Path(".venv/bin/python")):
+                candidate = root / relative
+                if candidate.is_file():
+                    return str(candidate.resolve())
+    return None
+
+
+def _resolve_workflow_bundle_with_python(interpreter: str, selection: str) -> dict[str, Any]:
+    argv = [interpreter, "-I", "-m", "local_agent_bridge.workflow_resources", selection, "--json"]
+    try:
+        completed = subprocess.run(
+            argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=15, check=False, shell=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(
+            f"Workflow resolver could not run with bridge interpreter {interpreter!r}: {type(exc).__name__}: {exc}."
+        ) from exc
+    if completed.returncode != 0:
+        raise RuntimeError(
+            f"Workflow resolver exited {completed.returncode} under bridge interpreter {interpreter!r}. "
+            "Check that interpreter's local_agent_bridge package and workflow resource installation."
+        )
+    try:
+        payload = json.loads(completed.stdout)
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise RuntimeError(
+            f"Workflow resolver returned invalid JSON under bridge interpreter {interpreter!r}."
+        ) from exc
+    if not isinstance(payload, dict):
+        raise RuntimeError("Workflow resolver must return a schema-v1 JSON object.")
+    return payload
+
+
+def workflow_resource_ids(selection: str) -> tuple[str, ...]:
+    """Return the stable resource IDs required by the schema-v1 bridge contract."""
+    try:
+        return _WORKFLOW_SELECTIONS[selection]
+    except KeyError as exc:
+        raise ValueError(f"Unsupported workflow resource selection: {selection!r}.") from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +221,7 @@ class ResourceStatus:
     detail: str | None = None
     content: str | None = None
     path: str | None = None
+    resolver_interpreter: str | None = None
 
 
 def discover_workflow_resources(
@@ -104,9 +234,13 @@ def discover_workflow_resources(
 ) -> list[ResourceStatus]:
     """LLMD-50: Discover workflow instruction resources without mutating global config or installing hooks."""
     if bridge is None:
+        try:
+            required_ids = workflow_resource_ids(selection)
+        except ValueError:
+            required_ids = ("<workflow-selection>",)
         return [
             ResourceStatus(
-                resource_id="<bridge>",
+                resource_id=resource_id,
                 revision="",
                 digest="",
                 provider=provider,
@@ -115,15 +249,34 @@ def discover_workflow_resources(
                 installed=False,
                 callable=False,
                 runtime_verified=False,
-                detail="workflow-instructions/v1 bridge is unavailable",
+                detail="workflow-instructions/v1 bridge is unavailable; install it in the LLMD interpreter, "
+                "or configure LLMD_WORKFLOW_BRIDGE_PYTHON to a compatible Toolkit interpreter",
             )
+            for resource_id in required_ids
         ]
     try:
         descriptors = list(bridge.list_resources(provider, runtime, selection=selection))
     except Exception as exc:
+        try:
+            required_ids = workflow_resource_ids(selection)
+        except ValueError:
+            required_ids = ("<workflow-selection>",)
+        if isinstance(exc, ModuleNotFoundError):
+            detail = (
+                "local_agent_bridge.workflow_resources is unavailable; install the compatible bridge in LLMD's "
+                "interpreter or set LLMD_WORKFLOW_BRIDGE_PYTHON to the Toolkit interpreter"
+            )
+        elif isinstance(exc, FileNotFoundError):
+            detail = "the configured bridge interpreter or managed Toolkit launcher path is unavailable"
+        elif isinstance(exc, ValueError):
+            detail = "the workflow resolver rejected the schema-v1 selection or resource manifest"
+        elif isinstance(exc, RuntimeError):
+            detail = "the workflow resolver could not produce a verified resource bundle"
+        else:
+            detail = f"workflow bridge failed ({type(exc).__name__})"
         return [
             ResourceStatus(
-                resource_id="<bridge>",
+                resource_id=resource_id,
                 revision="",
                 digest="",
                 provider=provider,
@@ -132,8 +285,9 @@ def discover_workflow_resources(
                 installed=False,
                 callable=False,
                 runtime_verified=False,
-                detail=f"bridge error: {type(exc).__name__}",
+                detail=f"Workflow resource discovery failed ({type(exc).__name__}): {detail}",
             )
+            for resource_id in required_ids
         ]
     results: list[ResourceStatus] = []
     for item in descriptors:
@@ -185,6 +339,9 @@ def discover_workflow_resources(
                 detail=item.get("detail"),
                 content=str(content) if content is not None else None,
                 path=str(item.get("path")) if item.get("path") is not None else None,
+                resolver_interpreter=(
+                    str(item.get("resolver_interpreter")) if item.get("resolver_interpreter") is not None else None
+                ),
             )
         )
     return results
@@ -391,6 +548,77 @@ def prepare_additive_workflow_init(
         "limitations": blocked,
         "delivery_prompt": delivery_prompt,
     }
+
+
+def resolve_new_session_workflow(
+    bridge: WorkflowResourceBridge | None,
+    *,
+    provider: str,
+    runtime: str,
+    selection: str | None,
+    custom_instruction_paths: Sequence[str] = (),
+    effective_cwd: str | None = None,
+    expected_digests: Mapping[str, str] | None = None,
+    allow_replacement: bool = False,
+) -> dict[str, Any]:
+    """Resolve workflow and file resources once for both previews and launch application."""
+    if selection is None and not custom_instruction_paths:
+        prepared = prepare_additive_workflow_init(
+            provider=provider, runtime=runtime, is_new_session=True, resources=(), selection=None,
+        )
+        prepared["resource_diagnostics"] = []
+        return prepared
+    effective_selection = selection or "standard"
+    resources = discover_workflow_resources(
+        bridge, provider=provider, runtime=runtime, selection=effective_selection,
+        expected_digests=expected_digests,
+    )
+    prepared = prepare_additive_workflow_init(
+        provider=provider,
+        runtime=runtime,
+        is_new_session=True,
+        resources=resources,
+        selection=selection,
+        custom_instruction_paths=custom_instruction_paths,
+        effective_cwd=effective_cwd,
+        expected_digests=expected_digests,
+        allow_replacement=allow_replacement,
+    )
+    diagnostics = [
+        {
+            "id": item.resource_id,
+            "status": item.status,
+            **({"sha256": item.digest} if item.digest else {}),
+            **({"path": item.path} if item.path else {}),
+            **({"detail": item.detail} if item.detail else {}),
+            **({"resolver_interpreter": item.resolver_interpreter} if item.resolver_interpreter else {}),
+        }
+        for item in resources
+    ]
+    known = {item["id"] for item in diagnostics}
+    diagnostics.extend(
+        {
+            "id": str(item.get("resource_id", "<unknown>")),
+            "status": str(item.get("status", "unavailable")),
+            **({"path": str(item["path"])} if item.get("path") else {}),
+            **({"detail": str(item["detail"])} if item.get("detail") else {}),
+        }
+        for item in prepared.get("limitations", ())
+        if isinstance(item, Mapping) and str(item.get("resource_id", "<unknown>")) not in known
+    )
+    known.update(item["id"] for item in diagnostics)
+    diagnostics.extend(
+        {
+            "id": str(item["resource_id"]),
+            "status": str(item.get("status", "available")),
+            **({"sha256": str(item["digest"])} if item.get("digest") else {}),
+            **({"path": str(item["path"])} if item.get("path") else {}),
+        }
+        for item in prepared.get("provenance", ())
+        if isinstance(item, Mapping) and str(item.get("resource_id", "")) not in known
+    )
+    prepared["resource_diagnostics"] = diagnostics
+    return prepared
 
 
 def preview_custom_instruction_paths(

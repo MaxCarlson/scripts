@@ -1136,42 +1136,20 @@ class DispatcherService:
         allow_replacement: bool = False,
     ) -> dict[str, Any]:
         """LLMD-50/51: Discover resources and record prepared workflow provenance once for a new launch."""
-        from .workflows import discover_workflow_resources, prepare_additive_workflow_init
-
-        self._sync()
-        slot = self.get_slot_by_id(slot_id)
-        selection = workflow_selection if workflow_selection is not None else slot.get("workflow_type")
-        env = next((e for e in self.materializer.list_environments() if e.environment_id == environment_id), None)
-        runtime_kind = env.runtime_kind if env else "unknown"
-        if selection is None and not custom_instruction_path and not custom_instruction_paths:
-            return prepare_additive_workflow_init(
-                provider=provider,
-                runtime=runtime_kind,
-                is_new_session=True,
-                resources=(),
-                selection=None,
-                custom_instruction_path=None,
-            )
-        active_bridge = bridge if bridge is not None else self.workflow_bridge
-        resources = discover_workflow_resources(
-            active_bridge,
+        prepared = self.preview_new_session_workflow(
+            slot_id=slot_id,
             provider=provider,
-            runtime=runtime_kind,
-            selection=selection or "standard",
+            environment_id=environment_id,
+            bridge=bridge,
+            workflow_selection=workflow_selection,
             expected_digests=expected_digests,
-        )
-        prepared = prepare_additive_workflow_init(
-            provider=provider,
-            runtime=runtime_kind,
-            is_new_session=True,
-            resources=resources,
-            selection=selection,
             custom_instruction_path=custom_instruction_path,
             custom_instruction_paths=custom_instruction_paths,
             effective_cwd=effective_cwd,
-            expected_digests=expected_digests,
             allow_replacement=allow_replacement,
         )
+        if prepared.get("status") == "untyped_legacy":
+            return prepared
         with _mutation_lock(self.home_dir):
             self._sync()
             event = self._event(
@@ -1197,6 +1175,44 @@ class DispatcherService:
             )
             self.continuity._emit_and_materialize([event])
         return prepared
+
+    def preview_new_session_workflow(
+        self,
+        *,
+        slot_id: str | None = None,
+        provider: str,
+        environment_id: str,
+        runtime_kind: str | None = None,
+        bridge: Any = None,
+        workflow_selection: str | None = None,
+        expected_digests: Mapping[str, str] | None = None,
+        custom_instruction_path: str | None = None,
+        custom_instruction_paths: Sequence[str] = (),
+        effective_cwd: str | None = None,
+        allow_replacement: bool = False,
+    ) -> dict[str, Any]:
+        """Resolve the identical all-or-nothing resource payload without persisting it."""
+        from .workflows import resolve_new_session_workflow
+
+        if workflow_selection is None and slot_id is not None:
+            slot = self.get_slot_by_id(slot_id)
+            workflow_selection = slot.get("workflow_type")
+        env = next((e for e in self.materializer.list_environments() if e.environment_id == environment_id), None)
+        resolved_runtime = runtime_kind if runtime_kind is not None else (env.runtime_kind if env else "unknown")
+        paths = list(custom_instruction_paths)
+        if custom_instruction_path and custom_instruction_path not in paths:
+            paths.append(custom_instruction_path)
+        active_bridge = bridge if bridge is not None else self.workflow_bridge
+        return resolve_new_session_workflow(
+            active_bridge,
+            provider=provider,
+            runtime=resolved_runtime,
+            selection=workflow_selection,
+            custom_instruction_paths=paths,
+            effective_cwd=effective_cwd,
+            expected_digests=expected_digests,
+            allow_replacement=allow_replacement,
+        )
 
     def confirm_workflow_init_delivered(
         self,

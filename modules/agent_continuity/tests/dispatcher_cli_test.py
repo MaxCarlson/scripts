@@ -1067,7 +1067,7 @@ def test_guarded_new_start_keeps_registry_syncs_below_previous_27_call_path(tmp_
     )
 
     assert result == 0
-    assert sync_calls == 21
+    assert sync_calls == 20
     current = DispatcherService(home_dir=home).get_slot(gui="GUI", name="Agent")["current"]
     assert current["native_session_id"] == "guarded-codex-session"
 

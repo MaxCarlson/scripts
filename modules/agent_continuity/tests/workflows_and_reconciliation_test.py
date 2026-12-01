@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 import sys
 from io import StringIO
 from pathlib import Path
@@ -160,8 +161,14 @@ def test_local_agent_bridge_adapter_consumes_schema_v1_bundle_without_claiming_r
     payload = {
         "schema_version": 1,
         "selection": "hybrid",
-        "resources": [{"id": "workflow.common", "path": "instructions/common.md",
-                       "sha256": digest, "content": content}],
+        "resources": [
+            {"id": "workflow.common", "path": "instructions/workflow-common.snippet.md",
+             "sha256": digest, "content": content},
+            {"id": "workflow.handoff", "path": "workflows/handoff.md",
+             "sha256": digest, "content": content},
+            {"id": "workflow.goal", "path": "workflows/goal.md",
+             "sha256": digest, "content": content},
+        ],
     }
     package = ModuleType("local_agent_bridge")
     package.__path__ = []
@@ -172,12 +179,251 @@ def test_local_agent_bridge_adapter_consumes_schema_v1_bundle_without_claiming_r
 
     items = LocalAgentBridgeWorkflowAdapter().list_resources("codex", "windows", selection="hybrid")
 
-    assert len(items) == 1
+    assert len(items) == 3
     assert items[0]["schema_version"] == 1
     assert items[0]["content"] == content
     assert items[0]["digest"] == digest
     assert items[0]["supported"] is True
     assert items[0]["runtime_verified"] is False
+
+
+def test_local_agent_bridge_adapter_uses_configured_interpreter_and_validates_exact_bundle(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    common = "common instructions\n"
+    handoff = "handoff instructions\n"
+    payload = {
+        "schema_version": 1,
+        "selection": "handoff",
+        "resources": [
+            {"id": "workflow.common", "path": "instructions/workflow-common.snippet.md",
+             "sha256": hashlib.sha256(common.encode()).hexdigest(), "content": common},
+            {"id": "workflow.handoff", "path": "workflows/handoff.md",
+             "sha256": hashlib.sha256(handoff.encode()).hexdigest(), "content": handoff},
+        ],
+    }
+    interpreter = tmp_path / "bridge-python.exe"
+    interpreter.write_bytes(b"guarded resolver placeholder")
+    monkeypatch.setenv("LLMD_WORKFLOW_BRIDGE_PYTHON", str(interpreter))
+    invocations = []
+
+    def resolve_with_bridge(argv, **kwargs):
+        invocations.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", resolve_with_bridge)
+
+    items = LocalAgentBridgeWorkflowAdapter().list_resources("agy", "windows", selection="handoff")
+
+    assert [item["resource_id"] for item in items] == ["workflow.common", "workflow.handoff"]
+    assert [item["path"] for item in items] == [
+        "instructions/workflow-common.snippet.md", "workflows/handoff.md",
+    ]
+    assert [item["content"] for item in items] == [common, handoff]
+    assert all(item["installed"] and item["callable"] and item["supported"] for item in items)
+    argv, kwargs = invocations[0]
+    assert argv == [str(interpreter.resolve()), "-I", "-m",
+                    "local_agent_bridge.workflow_resources", "handoff", "--json"]
+    assert kwargs["shell"] is False
+    assert kwargs["check"] is False
+
+
+def test_local_agent_bridge_adapter_uses_only_recognized_toolkit_launcher(monkeypatch, tmp_path: Path) -> None:
+    toolkit = tmp_path / "toolkit"
+    launcher_dir = toolkit / "bin"
+    launcher_dir.mkdir(parents=True)
+    interpreter = toolkit / ".venv" / "Scripts" / "python.exe"
+    interpreter.parent.mkdir(parents=True)
+    interpreter.write_bytes(b"guarded resolver placeholder")
+    (launcher_dir / "local_agent.cmd").write_text(
+        '@rem llm-agent-toolkit-managed-launcher-v1\n'
+        'set "ROOT=%~dp0.."\n'
+        '"%ROOT%\\.venv\\Scripts\\python.exe" -I -m toolkit_cli.dispatch %*\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PATH", str(launcher_dir))
+    monkeypatch.delenv("LLMD_WORKFLOW_BRIDGE_PYTHON", raising=False)
+    payload = {
+        "schema_version": 1,
+        "selection": "standard",
+        "resources": [{
+            "id": "workflow.common", "path": "instructions/workflow-common.snippet.md",
+            "sha256": hashlib.sha256(b"common").hexdigest(), "content": "common",
+        }],
+    }
+    invocation = []
+
+    def resolve_with_bridge(argv, **kwargs):
+        invocation.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", resolve_with_bridge)
+    items = LocalAgentBridgeWorkflowAdapter().list_resources("codex", "windows")
+
+    assert items[0]["resolver_interpreter"] == str(interpreter.resolve())
+    assert invocation[0][0][0] == str(interpreter.resolve())
+    assert invocation[0][1]["shell"] is False
+
+
+def test_local_agent_bridge_adapter_rejects_partial_or_reordered_workflow_bundle(monkeypatch) -> None:
+    content = "common only\n"
+    digest = hashlib.sha256(content.encode()).hexdigest()
+    payload = {
+        "schema_version": 1,
+        "selection": "handoff",
+        "resources": [{"id": "workflow.common", "path": "instructions/workflow-common.snippet.md",
+                       "sha256": digest, "content": content}],
+    }
+    package = ModuleType("local_agent_bridge")
+    package.__path__ = []
+    resolver = ModuleType("local_agent_bridge.workflow_resources")
+    resolver.resolve_workflow_resources = lambda _selection: payload
+    monkeypatch.setitem(sys.modules, "local_agent_bridge", package)
+    monkeypatch.setitem(sys.modules, "local_agent_bridge.workflow_resources", resolver)
+    monkeypatch.delenv("LLMD_WORKFLOW_BRIDGE_PYTHON", raising=False)
+
+    with pytest.raises(ValueError, match="workflow.handoff"):
+        LocalAgentBridgeWorkflowAdapter().list_resources("codex", "windows", selection="handoff")
+
+
+def test_workflow_discovery_errors_do_not_echo_instruction_text() -> None:
+    secret_text = "private instruction body must not appear in diagnostics"
+
+    def fail_with_content(*_args, **_kwargs):
+        raise RuntimeError(secret_text)
+
+    resources = discover_workflow_resources(
+        SimpleNamespace(list_resources=fail_with_content),
+        provider="codex", runtime="windows", selection="handoff",
+    )
+
+    assert [item.resource_id for item in resources] == ["workflow.common", "workflow.handoff"]
+    assert all(item.status == "unavailable" for item in resources)
+    assert secret_text not in " ".join(item.detail or "" for item in resources)
+
+
+def test_start_preview_reports_unavailable_workflow_resources_and_apply_does_not_reserve(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    class MissingBridge:
+        def list_resources(self, *_args, **_kwargs):
+            raise ModuleNotFoundError("No module named 'local_agent_bridge'")
+
+    monkeypatch.setattr("agent_continuity.workflows.LocalAgentBridgeWorkflowAdapter", MissingBridge)
+    monkeypatch.setattr(
+        "agent_continuity.dispatcher_cli._new_launch_preview",
+        lambda _dispatcher, _provider, environment_id, cwd, _args, **_kwargs: {
+            "cwd": str(cwd or tmp_path),
+            "environment": {"id": environment_id, "runtime_kind": "windows"},
+        },
+    )
+    created = []
+    original_init = DispatcherService.__init__
+
+    def capture_dispatcher(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        created.append(self)
+
+    monkeypatch.setattr(DispatcherService, "__init__", capture_dispatcher)
+    original_prepare_start = DispatcherService.prepare_start
+
+    def reject_applying_prepare_start(self, *args, **kwargs):
+        if kwargs.get("apply"):
+            pytest.fail("unavailable instructions must be rejected before reservation")
+        return original_prepare_start(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        DispatcherService, "prepare_start",
+        reject_applying_prepare_start,
+    )
+    parser = build_parser()
+    preview_output = StringIO()
+    preview_code = dispatch(
+        parser.parse_args(["-H", str(tmp_path / "registry"), "start", "GUI", "Agent",
+                           "-p", "codex", "-W", "handoff", "-d", "-j"]),
+        parser, input_stream=StringIO(), output_stream=preview_output,
+    )
+    preview = json.loads(preview_output.getvalue())["launch_preview"]["session_instructions"]
+
+    assert preview_code == 0
+    assert preview["status"] == "unavailable"
+    assert [(item["id"], item["status"]) for item in preview["workflow_resources"]] == [
+        ("workflow.common", "unavailable"), ("workflow.handoff", "unavailable"),
+    ]
+    assert "local_agent_bridge" in " ".join(preview["limitations"])
+    assert "common instructions" not in preview_output.getvalue()
+    assert created[-1].list_pending_launches() == []
+
+    apply_output = StringIO()
+    with pytest.raises(ContinuityError) as raised:
+        dispatch(
+            parser.parse_args(["-H", str(tmp_path / "apply-registry"), "start", "GUI", "Agent",
+                               "-p", "codex", "-W", "handoff", "-a"]),
+            parser, input_stream=StringIO(), output_stream=apply_output,
+        )
+    assert "workflow.common" in str(raised.value)
+    assert "workflow.handoff" in str(raised.value)
+    assert "no launch reservation" in str(raised.value)
+    assert created[-1].list_pending_launches() == []
+
+
+def test_switch_dry_run_reports_unavailable_inherited_workflow(tmp_path: Path, monkeypatch) -> None:
+    class MissingBridge:
+        def list_resources(self, *_args, **_kwargs):
+            raise ModuleNotFoundError("No module named 'local_agent_bridge'")
+
+    monkeypatch.setattr("agent_continuity.workflows.LocalAgentBridgeWorkflowAdapter", MissingBridge)
+    monkeypatch.setattr(
+        "agent_continuity.dispatcher_cli._new_launch_preview",
+        lambda _dispatcher, _provider, environment_id, cwd, _args, **_kwargs: {
+            "cwd": str(cwd or tmp_path),
+            "environment": {"id": environment_id, "runtime_kind": "windows"},
+        },
+    )
+    home = tmp_path / "switch-registry"
+    dispatcher = DispatcherService(home_dir=home)
+    dispatcher.create_gui("GUI", apply=True)
+    dispatcher.create_slot(gui="GUI", name="Agent", apply=True)
+    dispatcher.set_workflow_type(gui="GUI", agent="Agent", workflow_type="handoff", apply=True)
+
+    parser = build_parser()
+    output = StringIO()
+    result = dispatch(
+        parser.parse_args(["-H", str(home), "switch", "-g", "GUI", "-n", "Agent",
+                           "-p", "agy", "-d", "-j"]),
+        parser, input_stream=StringIO(), output_stream=output,
+    )
+
+    preview = json.loads(output.getvalue())["launch_preview"]["session_instructions"]
+    assert result == 0
+    assert preview["status"] == "unavailable"
+    assert [item["id"] for item in preview["workflow_resources"]] == [
+        "workflow.common", "workflow.handoff",
+    ]
+
+
+def test_workflow_preview_uses_runtime_from_launch_preview_without_persisted_environment(tmp_path: Path) -> None:
+    dispatcher = DispatcherService(home_dir=tmp_path / "runtime-preview-registry")
+    observed = []
+    digest = hashlib.sha256(b"common").hexdigest()
+    bridge = SimpleNamespace(
+        list_resources=lambda _provider, runtime, *, selection="standard": observed.append(
+            (runtime, selection)
+        ) or [{
+            "resource_id": "workflow.common", "revision": digest[:12], "digest": digest,
+            "content": "common", "installed": True, "callable": True,
+            "runtime_verified": False, "supported": runtime == "windows",
+        }],
+    )
+
+    prepared = dispatcher.preview_new_session_workflow(
+        provider="codex", environment_id="local", runtime_kind="windows",
+        bridge=bridge, workflow_selection="standard", effective_cwd=str(tmp_path),
+    )
+
+    assert observed == [("windows", "standard")]
+    assert prepared["status"] == "ready"
+    assert prepared["delivery_prompt"] is not None
 
 
 def test_llmd_list_orders_groups_and_agents_by_actual_activity_and_empty_last(tmp_path: Path) -> None:
@@ -453,7 +699,7 @@ def test_end_to_end_workflow_delivery_transfer_handoff_and_reconcile_cli(tmp_pat
         "-W", "hybrid", "--instruction-file", str(first_instruction), "--instructions-file", str(second_instruction),
     ]), parser, input_stream=StringIO(), output_stream=StringIO()) == 0
     assert len(captured_argvs) == 2
-    assert selections == ["hybrid"]
+    assert selections == ["hybrid", "hybrid", "hybrid"]
     assert resource_content in captured_argvs[0][-1]
     assert first_content in captured_argvs[0][-1]
     assert second_content in captured_argvs[0][-1]
@@ -533,7 +779,7 @@ def test_end_to_end_workflow_delivery_transfer_handoff_and_reconcile_cli(tmp_pat
     except ContinuityError as exc:
         pytest.fail(f"cross-provider workflow restore failed: {exc}; detail={exc.detail}")
     assert run_result == 0
-    assert selections == ["hybrid", "hybrid"]
+    assert selections == ["hybrid"] * 4
     assert resource_content in " ".join(captured_argvs[-2])
     assert first_content in " ".join(captured_argvs[-2])
     assert second_content in " ".join(captured_argvs[-2])
