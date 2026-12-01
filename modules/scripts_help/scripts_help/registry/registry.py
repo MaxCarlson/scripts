@@ -548,7 +548,7 @@ REGISTRY: dict = {
                 "path": "modules/procwatch",
                 "desc": "Windows 11 console popup guard, flight recorder, static/task auditor, pattern analyzer, and headless supervisor",
                 "help_cmd": ["python", "-m", "procwatch", "--help"],
-                "version": "0.4.0",
+                "version": "0.4.2",
             },
             {
                 "name": "system_manager (module)",

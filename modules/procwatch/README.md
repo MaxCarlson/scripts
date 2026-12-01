@@ -1,4 +1,4 @@
-# `procwatch` (v0.4.1)
+# `procwatch` (v0.4.2)
 
 Windows 11 live console/terminal popup guard, SQLite WAL flight recorder, causal attribution engine, static/system auditor, periodicity analyzer, and Windows Job Object headless supervisor.
 

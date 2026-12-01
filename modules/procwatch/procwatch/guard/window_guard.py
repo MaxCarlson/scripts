@@ -44,6 +44,7 @@ SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
 SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
 SWP_HIDEWINDOW = 0x0080
 
 LSFW_LOCK = 1
@@ -304,8 +305,14 @@ class Win32WindowBackend:
         ctypes.set_last_error(0)
         prev = _user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style)
         err = ctypes.get_last_error()
-        ok = prev != 0 or err == 0
-        return ApiAttempt(api="SetWindowLongW", success=ok, error_code=err)
+        if prev == 0 and err != 0:
+            return ApiAttempt(api="SetWindowLongW", success=False, error_code=err)
+
+        flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+        ctypes.set_last_error(0)
+        refreshed = bool(_user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, flags))
+        refresh_error = ctypes.get_last_error()
+        return ApiAttempt(api="SetWindowPos(SWP_FRAMECHANGED)", success=refreshed, error_code=refresh_error)
 
     def get_window_placement(self, hwnd: int) -> WINDOWPLACEMENT | None:
         wp = WINDOWPLACEMENT()
@@ -331,7 +338,7 @@ class Win32WindowBackend:
     def hide_window_noactivate(self, hwnd: int) -> ApiAttempt:
         """Hide the window synchronously without activating it."""
         ctypes.set_last_error(0)
-        flags = SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+        flags = SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
         ok = bool(_user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, flags))
         err = ctypes.get_last_error()
         return ApiAttempt(api="SetWindowPos(SWP_HIDEWINDOW)", success=ok, error_code=err)
@@ -474,7 +481,12 @@ class NeutralizeEngine:
         if instance.original_placement is None:
             instance.original_placement = self.backend.get_window_placement(instance.hwnd)
 
-    def _neutralize_window(self, instance: WindowInstance, *, restore_exstyle: bool) -> list[ApiAttempt]:
+    def _neutralize_window(
+        self,
+        instance: WindowInstance,
+        *,
+        was_foreground: bool,
+    ) -> list[ApiAttempt]:
         """Execute the proven NeutralizeEngine suppression sequence with full instrumentation."""
         attempts: list[ApiAttempt] = []
         if self.config.mode == GuardMode.OBSERVE:
@@ -502,12 +514,6 @@ class NeutralizeEngine:
             attempts.append(self.backend.set_window_pos_offscreen(hwnd, -32000, -32000))
             instance.modified_by_guard = True
 
-            if restore_exstyle and not (orig_ex & WS_EX_NOACTIVATE) and not instance.ex_style_restored:
-                ex_restore = self.backend.set_ex_style(hwnd, orig_ex)
-                attempts.append(ex_restore)
-                if ex_restore.success:
-                    instance.ex_style_restored = True
-
         finally:
             if self._fg_locked_by_us:
                 unlock_attempt = self.backend.lock_set_foreground_window(LSFW_UNLOCK)
@@ -515,13 +521,13 @@ class NeutralizeEngine:
                 if unlock_attempt.success:
                     self._fg_locked_by_us = False
 
-        # Only restore when this popup actually owns the foreground, and unlock first:
-        # LSFW_LOCK disables SetForegroundWindow, including our own restoration call.
+        # Hiding can itself change the foreground window. Preserve the pre-hide state
+        # and restore it after unlocking, because LSFW_LOCK disables SetForegroundWindow.
         if (
             self.config.restore_focus
             and self.last_valid_fg
             and self.last_valid_fg != hwnd
-            and self.backend.get_foreground_window() == hwnd
+            and was_foreground
         ):
             attempts.extend(self.backend.restore_focus(self.last_valid_fg))
 
@@ -639,7 +645,11 @@ class NeutralizeEngine:
         # Existing window already in suppress window
         if inst is not None and inst.state == WindowState.SUPPRESSED:
             if arrival_ns < inst.suppress_until_ns:
-                attempts = self._neutralize_window(inst, restore_exstyle=(event == EVENT_OBJECT_SHOW))
+                was_foreground = self.backend.get_foreground_window() == hwnd_int
+                attempts = self._neutralize_window(
+                    inst,
+                    was_foreground=was_foreground,
+                )
                 if event == EVENT_OBJECT_SHOW:
                     inst.became_visible = True
                 fg_hwnd = self.backend.get_foreground_window()
@@ -830,7 +840,10 @@ class NeutralizeEngine:
         # decision_kind == "suppress"
         inst.state = WindowState.SUPPRESSED
         inst.suppress_until_ns = arrival_ns + int(self.config.suppress_window_seconds * 1_000_000_000)
-        attempts = self._neutralize_window(inst, restore_exstyle=(event == EVENT_OBJECT_SHOW))
+        attempts = self._neutralize_window(
+            inst,
+            was_foreground=is_fg,
+        )
         action_done_ns = time.monotonic_ns()
         self.stats.guard_suppressed_count += 1
         if any(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import queue
 import re
+import sys
 from dataclasses import dataclass
 
 import pytest
@@ -16,10 +17,15 @@ from procwatch.guard.window_guard import (
     LSFW_LOCK,
     LSFW_UNLOCK,
     OBJID_WINDOW,
+    SWP_FRAMECHANGED,
+    SWP_HIDEWINDOW,
+    SWP_NOACTIVATE,
     WS_EX_NOACTIVATE,
     NeutralizeEngine,
     RawWindowEvent,
+    Win32WindowBackend,
 )
+import procwatch.guard.window_guard as window_guard
 from procwatch.models import ApiAttempt, WindowState
 
 
@@ -114,6 +120,8 @@ class FakeWindowBackend:
             self.hide_calls.append(hwnd)
             self.windows[hwnd].hidden = True
             self.windows[hwnd].visible = False
+            if self.fg_hwnd == hwnd:
+                self.fg_hwnd = 0
             return ApiAttempt(api="SetWindowPos(SWP_HIDEWINDOW)", success=True)
         return ApiAttempt(api="SetWindowPos(SWP_HIDEWINDOW)", success=False, error_code=1400)
 
@@ -220,9 +228,9 @@ def test_smart_mode_suppresses_automation_title_and_restores_originals() -> None
     # Foreground lock must be balanced (LOCK then UNLOCK)
     assert backend.lock_calls == [LSFW_LOCK, LSFW_UNLOCK]
 
-    # Repeated SHOW during suppress window must restore orig_ex and not overwrite saved originals
+    # Repeated SHOW during suppression keeps no-activate effective and preserves saved originals.
     engine.handle_win_event(EVENT_OBJECT_SHOW, 400)
-    assert backend.windows[400].ex_style == orig_ex
+    assert backend.windows[400].ex_style == (orig_ex | WS_EX_NOACTIVATE)
 
     # Explicit restore_window restores placement as well
     engine.restore_window(400)
@@ -251,6 +259,42 @@ def test_foreground_console_restores_focus_after_releasing_foreground_lock() -> 
     assert backend.fg_hwnd == 10
     assert backend.focus_restored_to == [10]
     assert backend.lock_active_when_focus_restored == [False]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Requires the Win32 user32 backend.")
+def test_hide_refreshes_extended_style_without_activating_window(monkeypatch) -> None:
+    captured_flags: list[int] = []
+
+    def set_window_pos(_hwnd, _insert_after, _x, _y, _cx, _cy, flags):
+        captured_flags.append(flags)
+        return 1
+
+    monkeypatch.setattr(window_guard._user32, "SetWindowPos", set_window_pos)
+
+    result = Win32WindowBackend().hide_window_noactivate(123)
+
+    assert result.success is True
+    assert captured_flags == [
+        SWP_FRAMECHANGED | SWP_HIDEWINDOW | SWP_NOACTIVATE | 0x0001 | 0x0002 | 0x0004
+    ]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Requires the Win32 user32 backend.")
+def test_set_ex_style_applies_cached_change_without_activation(monkeypatch) -> None:
+    captured_flags: list[int] = []
+
+    def set_window_pos(_hwnd, _insert_after, _x, _y, _cx, _cy, flags):
+        captured_flags.append(flags)
+        return 1
+
+    monkeypatch.setattr(window_guard._user32, "SetWindowLongW", lambda _hwnd, _index, _style: 0)
+    monkeypatch.setattr(window_guard._user32, "SetWindowPos", set_window_pos)
+
+    result = Win32WindowBackend().set_ex_style(123, WS_EX_NOACTIVATE)
+
+    assert result.success is True
+    assert result.api == "SetWindowPos(SWP_FRAMECHANGED)"
+    assert captured_flags == [SWP_FRAMECHANGED | SWP_NOACTIVATE | 0x0001 | 0x0002 | 0x0004]
 
 
 def test_exclude_pattern_protects_matching_title() -> None:
