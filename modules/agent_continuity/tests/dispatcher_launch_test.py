@@ -639,7 +639,42 @@ def test_portable_filesystem_permission_never_allows_destination_broadening(tmp_
         )
     assert invoked == []
 
-    assert invoked == []
+
+@pytest.mark.parametrize("entrypoint", ["start_new", "exit_menu_four"])
+def test_untranslatable_agy_sandbox_fails_before_new_provider_reservation(tmp_path, monkeypatch, entrypoint):
+    from agent_continuity.dispatcher_cli import _switch_after_exit, build_parser, dispatch
+
+    directory = tmp_path / "repo"
+    directory.mkdir()
+    dispatcher, slot = _dispatcher_with_session(
+        tmp_path, provider="agy", session_id="agy-source", cwd=str(directory),
+    )
+    profile = dispatcher.create_profile(
+        name="sandboxed-agy", provider="agy", runtime_kind="windows",
+        settings={"sandbox": True}, apply=True,
+    )
+    dispatcher.assign_profile(gui="AgentImprovement", agent="AgentPerf",
+                              profile=profile["details"]["profile_id"], apply=True)
+    monkeypatch.setattr("agent_continuity.dispatcher_cli.detect_runtime_kind", lambda: "windows")
+    bootstraps = []
+    monkeypatch.setattr("agent_continuity.dispatcher_cli._bootstrap_native_argv",
+                        lambda *args, **kwargs: bootstraps.append((args, kwargs)) or ["bootstrap"])
+    if entrypoint == "start_new":
+        parser = build_parser()
+        with pytest.raises(ContinuityError, match="AGY terminal sandbox"):
+            dispatch(parser.parse_args([
+                "-H", str(dispatcher.home_dir), "start", "AgentImprovement", "AgentPerf",
+                "-p", "codex", "-N", "-a",
+            ]), parser, input_stream=StringIO(), output_stream=StringIO())
+    else:
+        with pytest.raises(ContinuityError, match="AGY terminal sandbox"):
+            _switch_after_exit(
+                dispatcher, dispatcher.get_slot(gui="AgentImprovement", name="AgentPerf"), "codex",
+                input_stream=StringIO("y\n"), output_stream=StringIO(),
+            )
+    assert dispatcher.get_slot(gui="AgentImprovement", name="AgentPerf")["current"]["native_session_id"] == "agy-source"
+    assert dispatcher.list_pending_launches() == []
+    assert bootstraps == []
 
 
 def test_portable_context_refuses_windows_to_wsl_identity_change_before_provider_spawn(tmp_path, monkeypatch):

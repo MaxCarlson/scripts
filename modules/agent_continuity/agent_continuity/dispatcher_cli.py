@@ -1843,6 +1843,10 @@ def _portable_invocation(
     )
     if saved_source_context:
         saved_semantics = dict(saved_source_context.get("semantic_settings") or {})
+        saved_filesystem = saved_semantics.get("filesystem")
+        if source_provider == "agy" and "sandbox" not in source_settings and isinstance(saved_filesystem, bool):
+            source_settings["sandbox"] = saved_filesystem
+            saved_semantics.pop("filesystem", None)
         source_settings.update({
             "reasoning_effort": saved_semantics.get("reasoning_effort", source_settings.get("reasoning_effort")),
             "sandbox": (source_settings.get("sandbox") if source_provider == "agy"
@@ -1895,8 +1899,7 @@ def _portable_invocation(
         "semantic_settings": {
             key: value for key, value in (
                 ("reasoning_effort", source_settings.get("reasoning_effort")),
-                ("filesystem", source_settings.get("sandbox")
-                 if source_provider in {"codex", "agy"} else None),
+                ("filesystem", source_settings.get("sandbox") if source_provider == "codex" else None),
                 ("approval", source_settings.get("approval_policy")),
                 ("search", source_settings.get("search")),
             ) if value is not None
@@ -2031,6 +2034,17 @@ def _portable_invocation(
             if explicit_repo.get("worktree") and str(explicit_repo["worktree"]) not in existing:
                 portable_snapshot.setdefault("repositories", []).append(explicit_repo)
     return merged_args, cwd_override, portable_snapshot, preview_items
+
+
+def _raise_material_portability_conflicts(preview: Sequence[Mapping[str, Any]]) -> None:
+    material = [item for item in preview if item.get("key") in {"filesystem", "approval", "network"}
+                and item.get("status") in {"conflicting", "unsupported"}]
+    if material:
+        raise ContinuityError(
+            ErrorCode.INVALID_INPUT,
+            "Portable launch context has incompatible or unsupported material settings; resolve the preview before launching.",
+            {"portability_preview": material},
+        )
 
 
 def _bootstrap_native_argv(
@@ -3318,6 +3332,13 @@ def _switch_after_exit(
     effective_cwd = destination_cwd or cwd
     if destination_cwd:
         _validate_cwd_override(dispatcher, environment_id, destination_cwd)
+    destination_args, portable_cwd, _portable_context, portability_preview = _portable_invocation(
+        dispatcher, slot=slot, destination_provider=provider, destination_environment_id=environment_id,
+        destination_session_id=None, native_args=destination_args, cwd_override=effective_cwd,
+        transition_source=None, fail_on_material_conflict=False,
+    )
+    _raise_material_portability_conflicts(portability_preview)
+    effective_cwd = portable_cwd or effective_cwd
     preview = _new_launch_preview(dispatcher, provider, environment_id, effective_cwd, destination_args,
                                   source_slot_id=slot["slot_id"])
     if destination_args:
@@ -5607,13 +5628,24 @@ def _start(
     environment = _resolve_environment(dispatcher, environment_selector)
     if args.cwd:
         _validate_cwd_override(dispatcher, environment.environment_id, args.cwd)
+    native_args = getattr(args, "native_args", [])
+    if slot and args.new:
+        native_args, portable_cwd, _portable_context, portability_preview = _portable_invocation(
+            dispatcher, slot=slot, destination_provider=args.provider,
+            destination_environment_id=environment.environment_id, destination_session_id=None,
+            native_args=native_args, cwd_override=args.cwd, transition_source=None,
+            fail_on_material_conflict=False,
+        )
+        _raise_material_portability_conflicts(portability_preview)
+        if portable_cwd and not args.cwd:
+            args.cwd = portable_cwd
     if args.apply:
         environment = _resolve_environment(dispatcher, environment_selector, persist_local=True)
     environment_id = environment.environment_id
     launch_environment_selector = environment_id if args.apply else environment_selector
     new_preview = _new_launch_preview(dispatcher, args.provider,
                                       environment_id if args.apply else environment_selector, args.cwd,
-                                      getattr(args, "native_args", []),
+                                      native_args,
                                       allow_native_unknown=getattr(args, "allow_native_unknown", False),
                                       source_slot_id=slot["slot_id"] if slot and args.new else None)
     _add_instruction_preview(
