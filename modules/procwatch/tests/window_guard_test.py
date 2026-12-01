@@ -44,6 +44,8 @@ class FakeWindowBackend:
         self.windows: dict[int, FakeWindow] = {}
         self.fg_hwnd: int = 10
         self.lock_calls: list[int] = []
+        self.foreground_lock_active = False
+        self.lock_active_when_focus_restored: list[bool] = []
         self.hide_calls: list[int] = []
         self.focus_restored_to: list[int] = []
         self.windows[10] = FakeWindow(hwnd=10, pid=999, tid=999, cls_name="ApplicationFrameWindow", title="Editor", visible=True)
@@ -117,9 +119,11 @@ class FakeWindowBackend:
 
     def lock_set_foreground_window(self, lock_code: int) -> ApiAttempt:
         self.lock_calls.append(lock_code)
+        self.foreground_lock_active = lock_code == LSFW_LOCK
         return ApiAttempt(api=f"LockSetForegroundWindow({lock_code})", success=True)
 
     def restore_focus(self, target_hwnd: int) -> list[ApiAttempt]:
+        self.lock_active_when_focus_restored.append(self.foreground_lock_active)
         self.fg_hwnd = target_hwnd
         self.focus_restored_to.append(target_hwnd)
         return [ApiAttempt(api="SetForegroundWindow", success=True)]
@@ -189,6 +193,7 @@ def test_powershell_7_title_is_interactive_only_in_smart_mode(mode, expected_sta
         assert event.guard_decision.intended_action == "hide_noactivate"
         assert event.guard_decision.observed_outcome == "suppressed"
         assert backend.hide_calls == [350]
+        assert backend.focus_restored_to == []
 
 
 def test_smart_mode_suppresses_automation_title_and_restores_originals() -> None:
@@ -225,6 +230,27 @@ def test_smart_mode_suppresses_automation_title_and_restores_originals() -> None
     assert backend.windows[400].ex_style == orig_ex
     assert backend.windows[400].minimized is False
     assert backend.windows[400].hidden is False
+
+
+def test_foreground_console_restores_focus_after_releasing_foreground_lock() -> None:
+    backend = FakeWindowBackend()
+    engine = NeutralizeEngine(GuardConfig(mode=GuardMode.ALL_CONSOLES), backend=backend, boot_id="b1")
+    backend.windows[450] = FakeWindow(
+        hwnd=450,
+        pid=4500,
+        tid=4501,
+        cls_name="ConsoleWindowClass",
+        title="cmd.exe",
+        visible=True,
+    )
+    backend.fg_hwnd = 450
+
+    event = engine.handle_win_event(EVENT_OBJECT_SHOW, 450)
+
+    assert event is not None
+    assert backend.fg_hwnd == 10
+    assert backend.focus_restored_to == [10]
+    assert backend.lock_active_when_focus_restored == [False]
 
 
 def test_exclude_pattern_protects_matching_title() -> None:

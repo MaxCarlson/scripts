@@ -508,14 +508,22 @@ class NeutralizeEngine:
                 if ex_restore.success:
                     instance.ex_style_restored = True
 
-            if self.config.restore_focus and self.last_valid_fg and self.last_valid_fg != hwnd:
-                attempts.extend(self.backend.restore_focus(self.last_valid_fg))
         finally:
             if self._fg_locked_by_us:
                 unlock_attempt = self.backend.lock_set_foreground_window(LSFW_UNLOCK)
                 attempts.append(unlock_attempt)
                 if unlock_attempt.success:
                     self._fg_locked_by_us = False
+
+        # Only restore when this popup actually owns the foreground, and unlock first:
+        # LSFW_LOCK disables SetForegroundWindow, including our own restoration call.
+        if (
+            self.config.restore_focus
+            and self.last_valid_fg
+            and self.last_valid_fg != hwnd
+            and self.backend.get_foreground_window() == hwnd
+        ):
+            attempts.extend(self.backend.restore_focus(self.last_valid_fg))
 
         return attempts
 
