@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import asyncio
+import json
 import logging
 import os
 from typing import Any, Optional
@@ -24,6 +25,29 @@ from notifications.models import EventEnvelopeV1
 from notifications.storage import StorageEngine
 
 logger = logging.getLogger(__name__)
+MAX_PUBLISH_BODY_BYTES = 64 * 1024
+MAX_AGENT_LIFECYCLE_BODY_BYTES = 16 * 1024
+
+
+async def _read_bounded_json(request: Request, max_bytes: int) -> Any:
+    """Read one JSON request with a strict byte cap, including chunked bodies."""
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > max_bytes:
+                raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="Request body too large")
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid Content-Length") from exc
+
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > max_bytes:
+            raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="Request body too large")
+    try:
+        return json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON") from exc
 
 
 def _environment_bool(name: str, default: bool) -> bool:
@@ -92,10 +116,7 @@ def create_ingest_app(
         _auth: None = Depends(verify_auth),
     ) -> dict[str, Any]:
         """Ingest and persist a validated notification event."""
-        try:
-            body = await request.json()
-        except Exception as exc:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid JSON: {exc}")
+        body = await _read_bounded_json(request, MAX_PUBLISH_BODY_BYTES)
 
         try:
             event = EventEnvelopeV1.from_dict(body)
@@ -131,8 +152,10 @@ def create_ingest_app(
         """Deliver a bounded, exact-slot LLMD status to the Windows notification helper."""
         nonlocal lifecycle_delivery
         try:
-            body = await request.json()
+            body = await _read_bounded_json(request, MAX_AGENT_LIFECYCLE_BODY_BYTES)
             event = AgentLifecycleEvent.model_validate(body)
+        except HTTPException:
+            raise
         except Exception:
             return Response(
                 content='{"ok":false,"error":"invalid_agent_lifecycle"}',

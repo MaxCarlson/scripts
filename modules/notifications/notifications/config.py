@@ -148,6 +148,95 @@ def load_or_create_token(token_file: Optional[Path] = None) -> str:
         raise AuthenticationError(f"Cannot provision broker token file at {path}: {exc}") from exc
 
 
+def ensure_shared_token(token_file: Optional[Path] = None) -> str:
+    """Return one token shared by hook, broker, and Windows helper processes.
+
+    The token file is authoritative when present. Environment aliases are accepted
+    for compatibility, but a mismatch fails closed instead of splitting trust.
+    A missing file is created exclusively so simultaneous logon tasks cannot
+    replace one another's credentials.
+    """
+    path = Path(token_file).expanduser().resolve() if token_file else default_token_path()
+    environment_tokens = {
+        name: os.environ.get(name, "").strip()
+        for name in ("NOTIFICATIONS_TOKEN", "NOTIFICATIONS_INGEST_TOKEN")
+        if os.environ.get(name, "").strip()
+    }
+    if any(not _TOKEN_RE.fullmatch(value) for value in environment_tokens.values()):
+        raise AuthenticationError("Shared notification token environment value has invalid format")
+    if len(set(environment_tokens.values())) > 1:
+        raise AuthenticationError("Conflicting NOTIFICATIONS_TOKEN and NOTIFICATIONS_INGEST_TOKEN values")
+    environment_token = next(iter(environment_tokens.values()), None)
+
+    def read_token() -> str:
+        try:
+            token = path.read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError) as exc:
+            raise AuthenticationError(f"Cannot read broker token file: {type(exc).__name__}") from exc
+        if not _TOKEN_RE.fullmatch(token):
+            raise AuthenticationError("Broker token file has invalid format")
+        if environment_token and environment_token != token:
+            raise AuthenticationError(
+                "Shared notification token environment value does not match the broker token file"
+            )
+        _secure_path(path)
+        return token
+
+    if path.is_file():
+        return read_token()
+
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _secure_path(path.parent)
+        candidate = environment_token or secrets.token_urlsafe(32)
+        created = False
+        try:
+            with path.open("x", encoding="ascii", newline="") as stream:
+                stream.write(candidate)
+                stream.flush()
+                os.fsync(stream.fileno())
+                created = True
+        except FileExistsError:
+            return read_token()
+        try:
+            _secure_path(path)
+        except Exception:
+            if created:
+                path.unlink(missing_ok=True)
+            raise
+        return candidate
+    except AuthenticationError:
+        raise
+    except Exception as exc:
+        raise AuthenticationError(f"Cannot provision shared broker token file: {type(exc).__name__}") from exc
+
+
+def read_shared_token(token_file: Optional[Path] = None) -> Optional[str]:
+    """Read the shared token for a status probe without provisioning or changing ACLs."""
+    path = Path(token_file).expanduser().resolve() if token_file else default_token_path()
+    environment_tokens = {
+        name: os.environ.get(name, "").strip()
+        for name in ("NOTIFICATIONS_TOKEN", "NOTIFICATIONS_INGEST_TOKEN")
+        if os.environ.get(name, "").strip()
+    }
+    if any(not _TOKEN_RE.fullmatch(value) for value in environment_tokens.values()):
+        raise AuthenticationError("Shared notification token environment value has invalid format")
+    if len(set(environment_tokens.values())) > 1:
+        raise AuthenticationError("Conflicting NOTIFICATIONS_TOKEN and NOTIFICATIONS_INGEST_TOKEN values")
+    environment_token = next(iter(environment_tokens.values()), None)
+    if not path.is_file():
+        return environment_token
+    try:
+        file_token = path.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError) as exc:
+        raise AuthenticationError(f"Cannot read broker token file: {type(exc).__name__}") from exc
+    if not _TOKEN_RE.fullmatch(file_token):
+        raise AuthenticationError("Broker token file has invalid format")
+    if environment_token and environment_token != file_token:
+        raise AuthenticationError("Shared notification token environment value does not match the broker token file")
+    return file_token
+
+
 @dataclass
 class BrokerConfig:
     """Runtime configuration for notification broker and local ingestion."""

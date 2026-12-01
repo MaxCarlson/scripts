@@ -1,5 +1,5 @@
 # Notifications Module (`modules/notifications`)
-<!-- version: 0.3.0 -->
+<!-- version: 1.0.0 -->
 
 Durable, provider-neutral notification broker and incident lifecycle management system for the `scripts` repository.
 
@@ -12,6 +12,7 @@ Durable, provider-neutral notification broker and incident lifecycle management 
 - **Secure Local Ingestion**: Python in-process publisher API and token-authenticated loopback HTTP service (`127.0.0.1:<port>`) with bounded timeouts ensuring zero blocking of safety-critical producers.
 - **Telegram Android Delivery**: First-class Telegram Bot API adapter delivering alerts to Android over regular internet connectivity without VPN dependency. Enforces strict token redaction in URLs, traces, and error logs.
 - **CLI (`scripts-notify`)**: Full-featured diagnostic and management interface supporting structured JSON output (`-j/--json`), file inputs (`-f/--file`), explicit mutation controls (`-a/--apply`), and Telegram enrollment commands.
+- **Loopback host management (`scripts-notify-broker`)**: Preview-first status, health, direct start/stop, and reversible hidden Task Scheduler installation for the authenticated ingestion app.
 
 ## LLMD agent lifecycle notifications
 
@@ -24,6 +25,17 @@ Set `LLMD_NOTIFICATION_SOUND=false` to silence lifecycle toasts or `LLMD_NOTIFIC
 ```bash
 # Display general help
 scripts-notify --help
+scripts-notify-broker --help
+
+# Preview Task Scheduler registration and removal
+scripts-notify-broker install -j
+scripts-notify-broker uninstall -j
+
+# Inspect, start, stop, and health-check the loopback broker
+scripts-notify-broker status -j
+scripts-notify-broker start -j
+scripts-notify-broker stop -j
+scripts-notify-broker health -j
 
 # Publish an event from JSON string or file
 scripts-notify publish -j '{"schema_version": 1, "event_id": "...", ...}'
@@ -46,3 +58,5 @@ scripts-notify telegram test -a
 # Health check & diagnostics
 scripts-notify health -j
 ```
+
+The broker command is a new console entry point. The managed environment must perform the repository's full package refresh for this major version so the `scripts-notify-broker` wrapper is generated before task registration.

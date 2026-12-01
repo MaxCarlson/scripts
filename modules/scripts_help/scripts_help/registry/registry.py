@@ -595,9 +595,16 @@ REGISTRY: dict = {
             {
                 "name": "notifications (module)",
                 "path": "modules/notifications",
-                "desc": "Durable notification broker, incident lifecycle manager, and outbox CLI",
+                "desc": "Durable notifications, lifecycle delivery, broker host, incident management, and outbox CLI",
                 "help_cmd": ["python", "-m", "notifications.cli", "--help"],
-                "version": "0.1.0",
+                "version": "1.0.0",
+            },
+            {
+                "name": "scripts-notify-broker (module CLI)",
+                "path": "modules/notifications",
+                "desc": "Preview-first local loopback notification broker host management",
+                "help_cmd": ["python", "-m", "notifications.broker_cli", "--help"],
+                "version": "1.0.0",
             },
             {
                 "name": "remote_control (module)",
