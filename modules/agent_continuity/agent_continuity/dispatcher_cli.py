@@ -1508,7 +1508,6 @@ def _launch_preview(dispatcher: DispatcherService, provider: str, session_id: st
         cwd = portable_cwd or cwd
     argv = _native_argv(dispatcher, provider, session_id, environment_id=environment_id, cwd=cwd,
                         native_args=native_args, allow_native_unknown=allow_native_unknown)
-    requested = _requested_permission_settings(provider, native_args, allow_unknown=allow_native_unknown)
     native = dispatcher.materializer.get_session(provider, environment_id, session_id)
     recorded_root = _repository_root(native.cwd_native if native else None)
     requested_root = _repository_root(cwd) if cwd else recorded_root
@@ -1534,6 +1533,7 @@ def _launch_preview(dispatcher: DispatcherService, provider: str, session_id: st
     }, provider, capabilities=VERIFIED_CAPABILITIES, destination_runtime={
         "environment_id": environment_id, "runtime_kind": environment.runtime_kind, "distro": environment.distro,
     })
+    requested = _requested_permission_settings(provider, native_args, allow_unknown=allow_native_unknown)
     return {
         "executable": argv[0], "argv": argv, "cwd": cwd or (native.cwd_native if native else None),
         "environment": {"id": environment_id, "runtime_kind": environment.runtime_kind,
@@ -1586,7 +1586,6 @@ def _render_launch_preview(preview: dict[str, Any], stream: TextIO, color: str |
 def _new_launch_preview(dispatcher: DispatcherService, provider: str, environment_id: str, cwd: str | None,
                         native_args: Sequence[str], *, allow_native_unknown: bool = False,
                         source_slot_id: str | None = None) -> dict[str, Any]:
-    requested = _requested_permission_settings(provider, native_args, allow_unknown=allow_native_unknown)
     environment = _resolve_environment(dispatcher, environment_id)
     environment_id = environment.environment_id
     portable_context = None
@@ -1600,6 +1599,7 @@ def _new_launch_preview(dispatcher: DispatcherService, provider: str, environmen
             fail_on_material_conflict=False,
         )
         cwd = portable_cwd or cwd
+    requested = _requested_permission_settings(provider, native_args, allow_unknown=allow_native_unknown)
     if provider == "claude":
         executable = _native_argv(dispatcher, provider, None, environment_id=environment_id, cwd=cwd,
                                   native_args=native_args, allow_native_unknown=allow_native_unknown)
@@ -1829,6 +1829,13 @@ def _portable_invocation(
                           and item.get("native_session_id") == source_session["native_session_id"]), None)
     recorded_settings = dict(launch_record.get("settings") or {}) if launch_record else {}
     source_settings = {**source_profile, **recorded_settings}
+    if source_provider == "agy" and destination_provider != "agy" and source_settings.get("sandbox") is True:
+        raise ContinuityError(
+            ErrorCode.INVALID_INPUT,
+            "AGY terminal sandbox cannot be translated to this provider's filesystem sandbox; launch the destination explicitly.",
+            {"portability_preview": [{"key": "agy_terminal_sandbox", "status": "unsupported",
+                                      "reason": "AGY terminal sandbox and destination filesystem sandbox have different contracts."}]},
+        )
     explicit_settings = _safe_launch_settings(destination_provider, native_args)
     saved_source_context = dispatcher.get_portable_launch_context(
         slot_id=source_slot["slot_id"], provider=source_provider,
@@ -1838,7 +1845,8 @@ def _portable_invocation(
         saved_semantics = dict(saved_source_context.get("semantic_settings") or {})
         source_settings.update({
             "reasoning_effort": saved_semantics.get("reasoning_effort", source_settings.get("reasoning_effort")),
-            "sandbox": saved_semantics.get("filesystem", source_settings.get("sandbox")),
+            "sandbox": (source_settings.get("sandbox") if source_provider == "agy"
+                        else saved_semantics.get("filesystem", source_settings.get("sandbox"))),
             "approval_policy": saved_semantics.get("approval", source_settings.get("approval_policy")),
             "search": saved_semantics.get("search", source_settings.get("search")),
             "additional_directories": list(saved_source_context.get("authorized_directories")

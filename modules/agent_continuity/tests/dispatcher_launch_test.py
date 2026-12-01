@@ -145,6 +145,22 @@ def test_new_and_existing_previews_report_final_agy_sandbox_and_codex_aliases(tm
                for preview in (existing, created, codex))
 
 
+def test_agy_exit_summary_emits_native_flags_with_powershell_quoting():
+    from agent_continuity.dispatcher_cli import _format_exit_summary
+
+    summary = _format_exit_summary(
+        slot={"slot_id": "slot-1", "gui_alias": "GUI", "name": "Agent"}, provider="agy",
+        environment_id="local", session_id="agy-1", effective_cwd=r"C:\Work Tree\O'Brien",
+        native_args=["--effort", "medium", "--add-dir", r"C:\Authorized Area"],
+        allow_native_unknown=False, outcome="normal", exit_code=0, shell="powershell",
+    )
+    command = summary.split("Continue command (powershell):\n", 1)[1]
+    assert "'--effort' 'medium'" in command
+    assert "'--add-dir' 'C:\\Authorized Area'" in command
+    assert "--settings" not in command
+    assert "O''Brien" in command
+
+
 @pytest.mark.parametrize(
     "command_args",
     [
@@ -615,7 +631,7 @@ def test_portable_filesystem_permission_never_allows_destination_broadening(tmp_
         lambda argv, **kwargs: invoked.append((list(argv), kwargs)) or SimpleNamespace(returncode=0, stdout="", stderr=""),
     )
 
-    with pytest.raises(ContinuityError, match="Portable launch context"):
+    with pytest.raises(ContinuityError, match="AGY terminal sandbox"):
         _run_pane(
             dispatcher, slot_id=target["slot_id"], launch_id=None, input_stream=StringIO(""),
             output_stream=StringIO(), native_args=["--sandbox", "danger-full-access"],

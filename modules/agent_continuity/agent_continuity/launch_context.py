@@ -65,7 +65,7 @@ def _path_status(path: str, runtime_identity: Mapping[str, Any]) -> tuple[str, s
 VERIFIED_CAPABILITIES: dict[str, frozenset[str]] = {
     "codex": frozenset({"reasoning_effort", "filesystem", "approval", "search", "additional_directories",
                         "no_alt_screen", "no_daemon", "strict_config"}),
-    "agy": frozenset({"reasoning_effort", "additional_directories", "filesystem"}),
+    "agy": frozenset({"reasoning_effort", "additional_directories"}),
     "claude": frozenset({"reasoning_effort", "additional_directories"}),
 }
 

@@ -28,6 +28,12 @@ def test_agy_portable_effort_and_directories_use_cli_flags():
     }) == ["--effort", "medium", "--add-dir", r"C:\work area\repo"]
 
 
+def test_agy_sandbox_is_not_a_portable_filesystem_capability():
+    assert "filesystem" not in VERIFIED_CAPABILITIES["agy"]
+    assert provider_settings_argv("agy", {"sandbox": True}) == ["--sandbox"]
+    assert provider_settings_argv("agy", {"sandbox": False}) == []
+
+
 def test_unsupported_setting_does_not_discard_portable_context(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
