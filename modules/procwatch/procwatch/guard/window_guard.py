@@ -34,7 +34,7 @@ OBJID_WINDOW = 0
 CHILDID_SELF = 0
 
 SW_SHOWNORMAL = 1
-SW_SHOWMINNOACTIVE = 7
+SW_SHOWMINNOACTIVE = 7  # Retained for legacy WindowBackend implementations.
 GA_ROOT = 2
 GWL_EXSTYLE = -20
 WS_EX_TOOLWINDOW = 0x00000080
@@ -44,6 +44,7 @@ SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
 SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
+SWP_HIDEWINDOW = 0x0080
 
 LSFW_LOCK = 1
 LSFW_UNLOCK = 2
@@ -115,6 +116,7 @@ class WindowBackend(Protocol):
     def get_window_placement(self, hwnd: int) -> Any: ...
     def set_window_placement(self, hwnd: int, placement: Any) -> ApiAttempt: ...
     def set_window_pos_offscreen(self, hwnd: int, x: int, y: int) -> ApiAttempt: ...
+    def hide_window_noactivate(self, hwnd: int) -> ApiAttempt: ...
     def show_window_min_noactive(self, hwnd: int) -> ApiAttempt: ...
     def lock_set_foreground_window(self, lock_code: int) -> ApiAttempt: ...
     def restore_focus(self, target_hwnd: int) -> list[ApiAttempt]: ...
@@ -326,6 +328,14 @@ class Win32WindowBackend:
         err = ctypes.get_last_error()
         return ApiAttempt(api="SetWindowPos", success=ok, error_code=err)
 
+    def hide_window_noactivate(self, hwnd: int) -> ApiAttempt:
+        """Hide the window synchronously without activating it."""
+        ctypes.set_last_error(0)
+        flags = SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+        ok = bool(_user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, flags))
+        err = ctypes.get_last_error()
+        return ApiAttempt(api="SetWindowPos(SWP_HIDEWINDOW)", success=ok, error_code=err)
+
     def show_window_min_noactive(self, hwnd: int) -> ApiAttempt:
         ctypes.set_last_error(0)
         ok = bool(_user32.ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE))
@@ -483,8 +493,13 @@ class NeutralizeEngine:
             if not (orig_ex & WS_EX_NOACTIVATE):
                 attempts.append(self.backend.set_ex_style(hwnd, orig_ex | WS_EX_NOACTIVATE))
 
+            hide = getattr(self.backend, "hide_window_noactivate", None)
+            if hide is not None:
+                attempts.append(hide(hwnd))
+            else:
+                # Compatibility for injected backends implementing the previous protocol.
+                attempts.append(self.backend.show_window_min_noactive(hwnd))
             attempts.append(self.backend.set_window_pos_offscreen(hwnd, -32000, -32000))
-            attempts.append(self.backend.show_window_min_noactive(hwnd))
             instance.modified_by_guard = True
 
             if restore_exstyle and not (orig_ex & WS_EX_NOACTIVATE) and not instance.ex_style_restored:
@@ -810,7 +825,10 @@ class NeutralizeEngine:
         attempts = self._neutralize_window(inst, restore_exstyle=(event == EVENT_OBJECT_SHOW))
         action_done_ns = time.monotonic_ns()
         self.stats.guard_suppressed_count += 1
-        if any(not a.success and a.api in ("SetWindowPos", "ShowWindowAsync") for a in attempts):
+        if any(
+            not a.success and a.api in ("SetWindowPos", "SetWindowPos(SWP_HIDEWINDOW)", "ShowWindowAsync")
+            for a in attempts
+        ):
             self.stats.guard_errors += 1
 
         guard_dec = GuardDecision(
@@ -819,8 +837,8 @@ class NeutralizeEngine:
             mode=self.config.mode.value,
             matched_rule=matched_rule,
             reason=reason,
-            intended_action="minimize_noactivate",
-            observed_outcome="suppressed" if not self.backend.is_window_visible(hwnd_int) else "minimized_attempted",
+            intended_action="hide_noactivate",
+            observed_outcome="suppressed" if not self.backend.is_window_visible(hwnd_int) else "hide_attempted",
             attempted_apis=attempts,
             callback_latency_ms=(action_done_ns - arrival_ns) / 1_000_000.0,
             action_latency_ms=(action_done_ns - arrival_ns) / 1_000_000.0,
