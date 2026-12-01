@@ -2,7 +2,7 @@
 
 **Branch:** `feature/llmd-63-lifecycle-notifications`
 **Base:** `d00ba4a7ad82fb94c6a8b17e994c838435fa750f`
-**State:** Offline implementation and qualification complete; publication pending; no provider hooks activated.
+**State:** Feature branch published; no provider hooks activated or release integration performed.
 
 ## Implemented
 
@@ -25,8 +25,8 @@
 - Antigravity documents no approval or session-end hook. `fullyIdle` and `continuationActive` gate Stop; explicit session-exit delivery would need a separate dispatcher-owned process-exit integration, which is not included because dispatcher lifecycle reliability belongs to Agent #3.
 - Claude distinguishes PermissionRequest/permission_prompt, idle_prompt/agent_needs_input, StopFailure, and SessionEnd. Its SessionEnd also fires for clear/resume; presentation therefore says “Session ended.”
 - No live hooks/helper, provider, model, Windows notification, or WSL2 forwarding was activated. Interactive acceptance still requires a registered Start Menu shortcut matching the helper AppUserModelID, authenticated broker/helper services, and retention check in Notification Center.
-- Branch publication remains pending final diff review, commit, and push.
+- Feature commit `37f5d9ca` was pushed to `origin/feature/llmd-63-lifecycle-notifications` after clean staged diff review.
 
 ## Next action
 
-Review the exact task-only diff, then commit and push only this feature branch. Do not activate providers or integrate v2.5.4.
+Next action is review/reconciliation with the v2.5.4 release owner, followed by separately authorized provider activation and interactive Windows/WSL2 acceptance. Do not merge to main or install hooks from this branch.

@@ -20,5 +20,5 @@
 
 - [x] Run Ruff and focused module tests; fix failures.
 - [x] Review task-only diff and final repository status.
-- [ ] Commit and push this feature branch only; do not merge or install.
+- [x] Commit and push this feature branch only; do not merge or install.
 - [ ] Provide activation and interactive acceptance requirements, including WSL2 forwarding qualification.
