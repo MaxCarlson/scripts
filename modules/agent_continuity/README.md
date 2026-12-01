@@ -62,6 +62,8 @@ The qualified six-direction matrix uses guarded Codex, AGY, and Claude substitut
 
 The v2.5.3 maintenance candidate validates pending-session cwd and provider settings before applying recovery, then rechecks the exact pending launch, session identity, slot selection, and stopped-process evidence while committing recovery. Inherited workflow resources and custom instruction digests are included in destination previews and checked again during execution; stale or unavailable resources block a new launch before its reservation is created.
 
+The v2.5.4 maintenance candidate binds post-exit lifecycle actions to the exact provider session that ran and exited. It refreshes the slot after bootstrap/exit reconciliation, refuses menu actions if the selected session changed, and carries only invocation-scoped arguments (not injected profile settings) into provider-switch choices. Lifecycle state updates compare the expected native session under registry and slot locks.
+
 ```powershell
 llmd start Project Agent -p codex -N -I .\AGENTS.md --instructions-file .\review\rules.md -d
 llmd start Project Agent -p codex -N -Y -I .\AGENTS.md -a

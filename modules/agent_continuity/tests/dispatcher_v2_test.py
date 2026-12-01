@@ -486,6 +486,48 @@ def test_exit_option_six_prepares_new_slot_only_after_explicit_authorization(tmp
     assert seen[0]["transition_source"]["slot_id"] == source["slot_id"]
 
 
+def test_exit_option_six_refuses_source_change_during_confirmation_before_reserving_new_agent(tmp_path, monkeypatch):
+    from io import StringIO
+
+    from agent_continuity.dispatcher_cli import _create_agent_after_exit
+
+    class ChangingTTY(StringIO):
+        def __init__(self, value, dispatcher):
+            super().__init__(value)
+            self.dispatcher = dispatcher
+
+        def isatty(self):
+            return True
+
+        def readline(self, *args, **kwargs):
+            line = super().readline(*args, **kwargs)
+            if line.strip().casefold() == "y":
+                self.dispatcher.attach_session(
+                    gui="P", name="Source", provider="agy", session_id="concurrent-source", apply=True,
+                )
+            return line
+
+    work = tmp_path / "work"
+    work.mkdir()
+    dispatcher = DispatcherService(home_dir=tmp_path / "registry")
+    dispatcher.register("P", "Source", provider="codex", session_id="source-id")
+    source = dispatcher.get_slot(gui="P", name="Source")
+    monkeypatch.setattr("agent_continuity.dispatcher_cli._new_launch_preview", lambda *a, **k: {})
+    monkeypatch.setattr("agent_continuity.dispatcher_cli._add_instruction_preview", lambda _d, preview, **_k: preview)
+    monkeypatch.setattr("agent_continuity.dispatcher_cli._require_instruction_preview_ready", lambda _preview: None,
+                        raising=False)
+
+    result = _create_agent_after_exit(
+        dispatcher, source, input_stream=ChangingTTY(f"New\n1\n{work}\ny\n", dispatcher),
+        output_stream=ChangingTTY("", dispatcher),
+    )
+
+    assert result == 2
+    assert [row["name"] for row in dispatcher.list_slots(gui="P", active_only=False)] == ["Source"]
+    assert dispatcher.get_slot(gui="P", name="Source")["current"]["native_session_id"] == "concurrent-source"
+    assert dispatcher.list_pending_launches() == []
+
+
 def test_review_and_return_round_trip_preserves_exact_cross_provider_sessions(tmp_path, monkeypatch):
     from argparse import Namespace
     from io import StringIO

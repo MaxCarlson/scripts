@@ -1,4 +1,4 @@
-# `procwatch` (v0.4.0)
+# `procwatch` (v0.4.2)
 
 Windows 11 live console/terminal popup guard, SQLite WAL flight recorder, causal attribution engine, static/system auditor, periodicity analyzer, and Windows Job Object headless supervisor.
 
@@ -6,7 +6,7 @@ Windows 11 live console/terminal popup guard, SQLite WAL flight recorder, causal
 
 1. **Live Window & Process Guard (`watch`, `guard`):**
    - `SetWinEventHook` + `MsgWaitForMultipleObjects` observer for `CREATE`, `SHOW`, `DESTROY`, `NAMECHANGE`, and `FOREGROUND` transitions.
-   - Safe `observe` (default), `smart` (positive automation evidence only), `all-consoles`, and `all-windows` modes with window style/placement/foreground-lock restoration.
+   - Safe `observe` (default), `smart` (positive automation evidence only), `all-consoles`, and `all-windows` modes with nonactivating window hiding and placement restoration.
    - `Win32_ProcessStartTrace` / `Toolhelp32` process ancestry cache, payload decoders (`-EncodedCommand`, `cmd /c`, `wsl -e`), and pre-output secret redaction.
 2. **Persistent Flight Recorder & Attribution (`doctor`, `history`, `explain`, `mark`):**
    - SQLite WAL storage (`~/.procwatch/events.db`, schema v2) with atomic Event Log bookmark checkpoints (`Sysmon/Operational`, `TaskScheduler/Operational`), `IngestGap` tracking, provisional-to-canonical `SUPERSEDES` reconciliation, and age/size retention pruning.

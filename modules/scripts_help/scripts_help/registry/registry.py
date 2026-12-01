@@ -298,14 +298,14 @@ REGISTRY: dict = {
                 "path": "modules/agent_continuity",
                 "desc": "Manage legacy workflow associations and durable Codex/AGY session continuity",
                 "help_cmd": ["agents", "--help"],
-                "version": "2.5.3",
+                "version": "2.5.4",
             },
             {
                 "name": "llmd / llm-dispatcher (module)",
                 "path": "modules/agent_continuity",
                 "desc": "Manage Codex, AGY, and Claude sessions with portable launch context, session instructions, profiles, one-time prompts, reproducible exit summaries, workspace save/restore, checkpoints, and recovery queue",
                 "help_cmd": ["llmd", "--help"],
-                "version": "2.5.3",
+                "version": "2.5.4",
             },
             {
                 "name": "run_tests.py",
@@ -548,7 +548,7 @@ REGISTRY: dict = {
                 "path": "modules/procwatch",
                 "desc": "Windows 11 console popup guard, flight recorder, static/task auditor, pattern analyzer, and headless supervisor",
                 "help_cmd": ["python", "-m", "procwatch", "--help"],
-                "version": "0.4.0",
+                "version": "0.4.2",
             },
             {
                 "name": "system_manager (module)",

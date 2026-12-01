@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import queue
 import re
+import sys
 from dataclasses import dataclass
 
 import pytest
@@ -16,10 +17,15 @@ from procwatch.guard.window_guard import (
     LSFW_LOCK,
     LSFW_UNLOCK,
     OBJID_WINDOW,
+    SWP_FRAMECHANGED,
+    SWP_HIDEWINDOW,
+    SWP_NOACTIVATE,
     WS_EX_NOACTIVATE,
     NeutralizeEngine,
     RawWindowEvent,
+    Win32WindowBackend,
 )
+import procwatch.guard.window_guard as window_guard
 from procwatch.models import ApiAttempt, WindowState
 
 
@@ -34,6 +40,7 @@ class FakeWindow:
     ex_style: int = 0x00040000  # WS_EX_APPWINDOW
     placement: tuple[int, int, int, int] = (100, 100, 900, 600)
     minimized: bool = False
+    hidden: bool = False
 
 
 class FakeWindowBackend:
@@ -43,6 +50,9 @@ class FakeWindowBackend:
         self.windows: dict[int, FakeWindow] = {}
         self.fg_hwnd: int = 10
         self.lock_calls: list[int] = []
+        self.foreground_lock_active = False
+        self.lock_active_when_focus_restored: list[bool] = []
+        self.hide_calls: list[int] = []
         self.focus_restored_to: list[int] = []
         self.windows[10] = FakeWindow(hwnd=10, pid=999, tid=999, cls_name="ApplicationFrameWindow", title="Editor", visible=True)
 
@@ -87,6 +97,8 @@ class FakeWindowBackend:
         if hwnd in self.windows:
             self.windows[hwnd].placement = placement
             self.windows[hwnd].minimized = False
+            self.windows[hwnd].hidden = False
+            self.windows[hwnd].visible = True
             return ApiAttempt(api="SetWindowPlacement", success=True)
         return ApiAttempt(api="SetWindowPlacement", success=False, error_code=1400)
 
@@ -103,11 +115,23 @@ class FakeWindowBackend:
             return ApiAttempt(api="ShowWindowAsync", success=True)
         return ApiAttempt(api="ShowWindowAsync", success=False, error_code=1400)
 
+    def hide_window_noactivate(self, hwnd: int) -> ApiAttempt:
+        if hwnd in self.windows:
+            self.hide_calls.append(hwnd)
+            self.windows[hwnd].hidden = True
+            self.windows[hwnd].visible = False
+            if self.fg_hwnd == hwnd:
+                self.fg_hwnd = 0
+            return ApiAttempt(api="SetWindowPos(SWP_HIDEWINDOW)", success=True)
+        return ApiAttempt(api="SetWindowPos(SWP_HIDEWINDOW)", success=False, error_code=1400)
+
     def lock_set_foreground_window(self, lock_code: int) -> ApiAttempt:
         self.lock_calls.append(lock_code)
+        self.foreground_lock_active = lock_code == LSFW_LOCK
         return ApiAttempt(api=f"LockSetForegroundWindow({lock_code})", success=True)
 
     def restore_focus(self, target_hwnd: int) -> list[ApiAttempt]:
+        self.lock_active_when_focus_restored.append(self.foreground_lock_active)
         self.fg_hwnd = target_hwnd
         self.focus_restored_to.append(target_hwnd)
         return [ApiAttempt(api="SetForegroundWindow", success=True)]
@@ -149,13 +173,13 @@ def test_smart_mode_empty_title_create_is_pending_then_interactive_allowed() -> 
 
 
 @pytest.mark.parametrize(
-    ("mode", "expected_state", "expected_minimized"),
+    ("mode", "expected_state", "expected_hidden"),
     [
         (GuardMode.SMART, WindowState.ALLOWED, False),
         (GuardMode.ALL_CONSOLES, WindowState.SUPPRESSED, True),
     ],
 )
-def test_powershell_7_title_is_interactive_only_in_smart_mode(mode, expected_state, expected_minimized) -> None:
+def test_powershell_7_title_is_interactive_only_in_smart_mode(mode, expected_state, expected_hidden) -> None:
     backend = FakeWindowBackend()
     engine = NeutralizeEngine(GuardConfig(mode=mode), backend=backend, boot_id="b1")
     backend.windows[350] = FakeWindow(
@@ -171,7 +195,13 @@ def test_powershell_7_title_is_interactive_only_in_smart_mode(mode, expected_sta
 
     assert event is not None
     assert event.state is expected_state
-    assert backend.windows[350].minimized is expected_minimized
+    assert backend.windows[350].hidden is expected_hidden
+    if expected_hidden:
+        assert event.guard_decision is not None
+        assert event.guard_decision.intended_action == "hide_noactivate"
+        assert event.guard_decision.observed_outcome == "suppressed"
+        assert backend.hide_calls == [350]
+        assert backend.focus_restored_to == []
 
 
 def test_smart_mode_suppresses_automation_title_and_restores_originals() -> None:
@@ -193,20 +223,78 @@ def test_smart_mode_suppresses_automation_title_and_restores_originals() -> None
     ev = engine.handle_win_event(EVENT_OBJECT_CREATE, 400)
     assert ev is not None
     assert ev.state == WindowState.SUPPRESSED
-    assert backend.windows[400].minimized is True
+    assert backend.windows[400].hidden is True
     assert backend.windows[400].ex_style & WS_EX_NOACTIVATE
     # Foreground lock must be balanced (LOCK then UNLOCK)
     assert backend.lock_calls == [LSFW_LOCK, LSFW_UNLOCK]
 
-    # Repeated SHOW during suppress window must restore orig_ex and not overwrite saved originals
+    # Repeated SHOW during suppression keeps no-activate effective and preserves saved originals.
     engine.handle_win_event(EVENT_OBJECT_SHOW, 400)
-    assert backend.windows[400].ex_style == orig_ex
+    assert backend.windows[400].ex_style == (orig_ex | WS_EX_NOACTIVATE)
 
     # Explicit restore_window restores placement as well
     engine.restore_window(400)
     assert backend.windows[400].placement == orig_rect
     assert backend.windows[400].ex_style == orig_ex
     assert backend.windows[400].minimized is False
+    assert backend.windows[400].hidden is False
+
+
+def test_foreground_console_restores_focus_after_releasing_foreground_lock() -> None:
+    backend = FakeWindowBackend()
+    engine = NeutralizeEngine(GuardConfig(mode=GuardMode.ALL_CONSOLES), backend=backend, boot_id="b1")
+    backend.windows[450] = FakeWindow(
+        hwnd=450,
+        pid=4500,
+        tid=4501,
+        cls_name="ConsoleWindowClass",
+        title="cmd.exe",
+        visible=True,
+    )
+    backend.fg_hwnd = 450
+
+    event = engine.handle_win_event(EVENT_OBJECT_SHOW, 450)
+
+    assert event is not None
+    assert backend.fg_hwnd == 10
+    assert backend.focus_restored_to == [10]
+    assert backend.lock_active_when_focus_restored == [False]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Requires the Win32 user32 backend.")
+def test_hide_refreshes_extended_style_without_activating_window(monkeypatch) -> None:
+    captured_flags: list[int] = []
+
+    def set_window_pos(_hwnd, _insert_after, _x, _y, _cx, _cy, flags):
+        captured_flags.append(flags)
+        return 1
+
+    monkeypatch.setattr(window_guard._user32, "SetWindowPos", set_window_pos)
+
+    result = Win32WindowBackend().hide_window_noactivate(123)
+
+    assert result.success is True
+    assert captured_flags == [
+        SWP_FRAMECHANGED | SWP_HIDEWINDOW | SWP_NOACTIVATE | 0x0001 | 0x0002 | 0x0004
+    ]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Requires the Win32 user32 backend.")
+def test_set_ex_style_applies_cached_change_without_activation(monkeypatch) -> None:
+    captured_flags: list[int] = []
+
+    def set_window_pos(_hwnd, _insert_after, _x, _y, _cx, _cy, flags):
+        captured_flags.append(flags)
+        return 1
+
+    monkeypatch.setattr(window_guard._user32, "SetWindowLongW", lambda _hwnd, _index, _style: 0)
+    monkeypatch.setattr(window_guard._user32, "SetWindowPos", set_window_pos)
+
+    result = Win32WindowBackend().set_ex_style(123, WS_EX_NOACTIVATE)
+
+    assert result.success is True
+    assert result.api == "SetWindowPos(SWP_FRAMECHANGED)"
+    assert captured_flags == [SWP_FRAMECHANGED | SWP_NOACTIVATE | 0x0001 | 0x0002 | 0x0004]
 
 
 def test_exclude_pattern_protects_matching_title() -> None:

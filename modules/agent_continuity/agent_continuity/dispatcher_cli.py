@@ -2345,13 +2345,14 @@ def _run_pane(
     return _run_post_exit_menu(
         dispatcher,
         slot=status_or_menu["slot"],
+        exited_session_identity=status_or_menu["exited_session_identity"],
         provider=status_or_menu["provider"],
         opposite_provider=status_or_menu["opposite_provider"],
         use_color=status_or_menu["use_color"],
         show_summary=show_summary,
         input_stream=input_stream,
         output_stream=output_stream,
-        native_args=native_args,
+        native_args=status_or_menu["native_args"],
         cwd_override=cwd_override,
         launcher_terminal_context=launcher_terminal_context,
     )
@@ -2893,7 +2894,7 @@ def _run_pane_locked(
         raise
 
     def acknowledge_native_session_start(provider_pid: int) -> None:
-        nonlocal launch_id, native_allocation_startup_confirmed
+        nonlocal launch_id, launch_identity, native_allocation_startup_confirmed
         if not native_allocation_pending or not launch_id or not session_id or provider_pid <= 0:
             raise ContinuityError(ErrorCode.ASSOCIATION_CONFLICT,
                                   "Exact native startup evidence did not match a pending allocation.")
@@ -2943,6 +2944,7 @@ def _run_pane_locked(
             terminal_record["native_cwd"] = bootstrap_cwd
             dispatcher.record_terminal_launch(terminal_record)
         native_allocation_startup_confirmed = True
+        launch_identity = (provider, environment_id, session_id)
         launch_id = None
 
     print(f"Launching {slot['name']}: {provider} {session_id or '(new session)'}", file=output_stream)
@@ -3258,13 +3260,29 @@ def _run_pane_locked(
         native_args = native_args[len(injected_profile_argv):]
     _PROFILE_ARGV.set(())
     _PROFILE_CONTEXT.set(None)
+    if launch_identity is None:
+        print("Provider exited without an exact session identity; post-exit lifecycle actions were withheld.",
+              file=output_stream)
+        return 1
+    # Exit observation or Claude reconciliation synchronized the spool under
+    # the held slot lock; reuse that authoritative materialized state here.
+    reconciled_slot = dispatcher.get_slot_by_id(slot_id, state_already_synced=True)
+    if _session_identity(reconciled_slot) != launch_identity:
+        print(
+            f"{provider.upper()} session {launch_identity[2]} exited, but the slot no longer selects that exact "
+            "session; post-exit actions were withheld to preserve the newer association.",
+            file=output_stream,
+        )
+        return 1
     opposite_provider = "agy" if provider == "codex" else "codex"
     use_color = color_enabled(_current_color_mode(), is_tty=output_stream.isatty(), stream=output_stream)
     return {
-        "slot": slot,
+        "slot": reconciled_slot,
+        "exited_session_identity": launch_identity,
         "provider": provider,
         "opposite_provider": opposite_provider,
         "use_color": use_color,
+        "native_args": list(native_args),
     }
 
 
@@ -3272,6 +3290,7 @@ def _run_post_exit_menu(
     dispatcher: DispatcherService,
     *,
     slot: dict[str, Any],
+    exited_session_identity: tuple[str, str, str],
     provider: str,
     opposite_provider: str,
     use_color: bool,
@@ -3326,7 +3345,14 @@ def _run_post_exit_menu(
         break
     state = {"2": "completed", "3": "inactive"}.get(choice, "active")
     if state != "active":
-        dispatcher.set_slot_state(gui=slot["gui_alias"], name=slot["name"], state=state, apply=True)
+        try:
+            dispatcher.set_slot_state(
+                gui=slot["gui_alias"], name=slot["name"], state=state, apply=True,
+                expected_current=exited_session_identity, check_current=True,
+            )
+        except ContinuityError as exc:
+            print(str(exc), file=output_stream)
+            return 1
     if show_summary:
         _render_scoped_summary(dispatcher, slot, output_stream)
     return 0
@@ -3712,6 +3738,13 @@ def _create_agent_after_exit(
     _require_instruction_preview_ready(preview)
     if destination_args:
         _render_launch_preview(preview, output_stream)
+    latest_source = dispatcher.get_slot_by_id(source["slot_id"])
+    if (_session_identity(latest_source) != _session_identity(source)
+            or latest_source["state"] != source["state"]):
+        print("Source session or lifecycle changed before new-agent reservation; no slot or launch was created.",
+              file=output_stream)
+        return 2
+    source = latest_source
     launch = dispatcher.prepare_start(gui=source["gui_alias"], name=name, provider=provider,
                                        cwd=str(cwd), apply=True)
     return _run_pane(
