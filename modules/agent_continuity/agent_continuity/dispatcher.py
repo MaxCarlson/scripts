@@ -2833,29 +2833,59 @@ class DispatcherService:
         return {"gui_id": conversation["gui_id"], "gui_alias": conversation["alias"],
                 "panes": panes, "unresolved": unresolved}
 
-    def set_slot_state(self, *, gui: str, name: str, state: str, apply: bool = False) -> dict[str, Any]:
+    def set_slot_state(
+        self,
+        *,
+        gui: str,
+        name: str,
+        state: str,
+        apply: bool = False,
+        expected_current: tuple[str, str, str] | None = None,
+        check_current: bool = False,
+    ) -> dict[str, Any]:
         normalized = state.strip().lower()
         if normalized not in _VALID_STATES:
             raise ContinuityError(ErrorCode.INVALID_INPUT, f"Invalid slot state {state!r}.")
-        conversation = self._gui(gui)
-        slot = self._slot(conversation["gui_id"], name)
-        if slot["state"] == normalized:
-            return {"action": "slot-state", "applied": False, "summary": f"Slot is already {normalized}.",
-                    "details": {"slot_id": slot["slot_id"], "state": normalized}, "events": []}
-        env = load_or_create_environment(self.home_dir, persist=apply)
-        event = self._event(EventType.DISPATCHER_SLOT_STATE_CHANGED, environment_id=env.environment_id,
-                            payload={"slot_id": slot["slot_id"], "state": normalized})
-        if apply:
-            with _mutation_lock(self.home_dir):
+        if not apply:
+            conversation = self._gui(gui)
+            slot = self._slot(conversation["gui_id"], name)
+            if slot["state"] == normalized:
+                return {"action": "slot-state", "applied": False, "summary": f"Slot is already {normalized}.",
+                        "details": {"slot_id": slot["slot_id"], "state": normalized}, "events": []}
+            env = load_or_create_environment(self.home_dir, persist=False)
+            event = self._event(EventType.DISPATCHER_SLOT_STATE_CHANGED, environment_id=env.environment_id,
+                                payload={"slot_id": slot["slot_id"], "state": normalized})
+            return {"action": "slot-state", "applied": False,
+                    "summary": f"Dry-run: would update slot {slot['name']!r} to {normalized}.",
+                    "details": {"slot_id": slot["slot_id"], "state": normalized}, "events": [event.to_dict()]}
+
+        with _mutation_lock(self.home_dir):
+            self._sync()
+            conversation = self._gui(gui)
+            slot = self._slot(conversation["gui_id"], name)
+            with self._hold_slot_lock(slot["slot_id"]):
                 self._sync()
                 latest_slot = self._slot(conversation["gui_id"], slot["slot_id"])
+                if check_current:
+                    current_history = self._history(slot["slot_id"])
+                    current = current_history[-1] if current_history else None
+                    latest_identity = ((current["provider"], current["environment_id"],
+                                        current["native_session_id"]) if current else None)
+                    if latest_identity != expected_current:
+                        raise ContinuityError(
+                            ErrorCode.INVALID_INPUT,
+                            "Agent selection changed before the lifecycle update; no slot state changed.",
+                        )
                 if latest_slot["state"] == normalized:
-                    return {"action": "slot-state", "applied": False, "summary": f"Slot is already {normalized}.",
+                    return {"action": "slot-state", "applied": False,
+                            "summary": f"Slot is already {normalized}.",
                             "details": {"slot_id": slot["slot_id"], "state": normalized}, "events": []}
-                with self._hold_slot_lock(slot["slot_id"]):
-                    self.continuity._emit_and_materialize([event])
-        return {"action": "slot-state", "applied": apply,
-                "summary": f"{'Updated' if apply else 'Dry-run: would update'} slot {slot['name']!r} to {normalized}.",
+                env = load_or_create_environment(self.home_dir, persist=True)
+                event = self._event(EventType.DISPATCHER_SLOT_STATE_CHANGED, environment_id=env.environment_id,
+                                    payload={"slot_id": slot["slot_id"], "state": normalized})
+                self.continuity._emit_and_materialize([event])
+        return {"action": "slot-state", "applied": True,
+                "summary": f"Updated slot {slot['name']!r} to {normalized}.",
                 "details": {"slot_id": slot["slot_id"], "state": normalized}, "events": [event.to_dict()]}
 
     def active_review_cycle(self, *, slot_id: str) -> dict[str, Any] | None:

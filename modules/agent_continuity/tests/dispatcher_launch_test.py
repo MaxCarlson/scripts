@@ -1022,6 +1022,208 @@ def test_new_agy_launch_bootstraps_captures_associates_then_resumes_exact_sessio
     assert dispatcher.list_pending_launches() == []
 
 
+def test_cli_bootstrap_exit_menu_uses_exact_captured_session_for_provider_switch(tmp_path, monkeypatch):
+    home = tmp_path / "registry"
+    seeded = DispatcherService(home_dir=home)
+    seeded.create_gui("Intelligent-Verification", apply=True)
+    seeded.create_slot(gui="Intelligent-Verification", name="verification-impact-analysis", apply=True)
+
+    invocations = []
+    outputs = iter((
+        SimpleNamespace(returncode=0, stdout=json.dumps({
+            "conversation_id": "agy-created-at-bootstrap", "status": "SUCCESS", "response": "READY",
+        }), stderr=""),
+        SimpleNamespace(returncode=0, stdout="", stderr=""),
+    ))
+
+    def fake_run(argv, **kwargs):
+        invocations.append((list(argv), kwargs))
+        return next(outputs)
+
+    switch_contexts = []
+
+    def observe_switch(dispatcher, slot, provider, **kwargs):
+        switch_contexts.append((slot, provider))
+        assert provider == "claude"
+        assert slot["current"]["provider"] == "agy"
+        assert slot["current"]["native_session_id"] == "agy-created-at-bootstrap"
+        return 0
+
+    monkeypatch.setattr(dispatcher_cli, "_bootstrap_native_argv", lambda *a, **k: ["fake-agy-bootstrap"])
+    monkeypatch.setattr(dispatcher_cli, "_native_argv",
+                        lambda _dispatcher, provider, session_id, **_kw: [f"fake-{provider}", session_id])
+    monkeypatch.setattr(dispatcher_cli, "_new_launch_preview", lambda *a, **k: {})
+    monkeypatch.setattr(dispatcher_cli, "_add_instruction_preview", lambda _d, preview, **_k: preview)
+    monkeypatch.setattr(dispatcher_cli, "_require_instruction_preview_ready", lambda _preview: None, raising=False)
+    monkeypatch.setattr(dispatcher_cli, "_run_provider_process", fake_run)
+    monkeypatch.setattr(dispatcher_cli, "_switch_after_exit", observe_switch)
+
+    parser = build_parser()
+    args = parser.parse_args([
+        "-H", str(home), "start", "Intelligent-Verification", "verification-impact-analysis",
+        "-p", "agy", "-a",
+    ])
+    result = dispatch(args, parser, input_stream=StringIO("4\n3\n"), output_stream=StringIO())
+
+    assert result == 0
+    assert [call[0] for call in invocations] == [
+        ["fake-agy-bootstrap"], ["fake-agy", "agy-created-at-bootstrap"],
+    ]
+    assert len(switch_contexts) == 1
+    assert seeded.get_slot(gui="Intelligent-Verification", name="verification-impact-analysis")["current"][
+        "native_session_id"
+    ] == "agy-created-at-bootstrap"
+
+
+def test_cli_bootstrap_exit_menu_switches_from_new_session_to_exact_historical_claude_session(
+    tmp_path, monkeypatch,
+):
+    home = tmp_path / "registry"
+    dispatcher = DispatcherService(home_dir=home)
+    dispatcher.create_gui("GUI", apply=True)
+    dispatcher.create_slot(gui="GUI", name="Agent", apply=True)
+    dispatcher.attach_session(gui="GUI", name="Agent", provider="agy", session_id="agy-before", apply=True)
+    dispatcher.attach_session(gui="GUI", name="Agent", provider="claude", session_id="claude-previous", apply=True)
+    dispatcher.attach_session(gui="GUI", name="Agent", provider="agy", session_id="agy-before", apply=True)
+
+    invocations = []
+    outputs = iter((
+        SimpleNamespace(returncode=0, stdout=json.dumps({
+            "conversation_id": "agy-newly-initialized", "status": "SUCCESS", "response": "READY",
+        }), stderr=""),
+        SimpleNamespace(returncode=0, stdout="", stderr=""),
+        SimpleNamespace(returncode=0, stdout="", stderr=""),
+    ))
+
+    def fake_run(argv, **kwargs):
+        invocations.append(list(argv))
+        return next(outputs)
+
+    monkeypatch.setattr(dispatcher_cli, "_bootstrap_native_argv", lambda *a, **k: ["fake-agy-bootstrap"])
+    monkeypatch.setattr(dispatcher_cli, "_native_argv",
+                        lambda _dispatcher, provider, session_id, **_kw: [f"fake-{provider}", session_id])
+    monkeypatch.setattr(dispatcher_cli, "_new_launch_preview", lambda *a, **k: {})
+    monkeypatch.setattr(dispatcher_cli, "_add_instruction_preview", lambda _d, preview, **_k: preview)
+    monkeypatch.setattr(dispatcher_cli, "_require_instruction_preview_ready", lambda _preview: None, raising=False)
+    monkeypatch.setattr(dispatcher_cli, "_run_provider_process", fake_run)
+
+    parser = build_parser()
+    args = parser.parse_args(["-H", str(home), "start", "GUI", "Agent", "-p", "agy", "-N", "-a"])
+    result = dispatch(args, parser, input_stream=StringIO("4\n3\nr\n1\n"), output_stream=StringIO())
+
+    assert result == 0
+    assert invocations == [
+        ["fake-agy-bootstrap"],
+        ["fake-agy", "agy-newly-initialized"],
+        ["fake-claude", "claude-previous"],
+    ]
+    current = dispatcher.get_slot(gui="GUI", name="Agent")["current"]
+    assert (current["provider"], current["native_session_id"]) == ("claude", "claude-previous")
+
+
+def test_post_exit_menu_receives_invocation_args_without_assigned_profile_prefix(tmp_path, monkeypatch):
+    dispatcher, slot = _dispatcher_with_session(tmp_path, provider="agy", session_id="agy-profile-session")
+    expected = ("agy", slot["current_environment_id"], "agy-profile-session")
+    observed = []
+
+    monkeypatch.setattr(dispatcher_cli, "_native_argv", lambda *_a, **_k: ["fake-agy", "agy-profile-session"])
+    monkeypatch.setattr(
+        dispatcher_cli, "_run_provider_process",
+        lambda *_a, **_k: SimpleNamespace(returncode=0, stdout="", stderr=""),
+    )
+    monkeypatch.setattr(
+        dispatcher_cli, "_run_post_exit_menu",
+        lambda _dispatcher, **kwargs: observed.append(kwargs["native_args"]) or 0,
+    )
+    profile_prefix = ("--model", "profile-model")
+    profile_token = dispatcher_cli._PROFILE_ARGV.set(profile_prefix)
+    try:
+        result = _run_pane(
+            dispatcher, slot_id=slot["slot_id"], launch_id=None,
+            input_stream=StringIO(""), output_stream=StringIO(),
+            native_args=[*profile_prefix, "--effort", "high"],
+            expected_session_identity=expected,
+        )
+    finally:
+        dispatcher_cli._PROFILE_ARGV.reset(profile_token)
+
+    assert result == 0
+    assert observed == [["--effort", "high"]]
+
+
+@pytest.mark.parametrize("choice,expected_state", [("2", "completed"), ("3", "inactive")])
+def test_post_exit_lifecycle_menu_refuses_concurrent_session_reselection(tmp_path, choice, expected_state):
+    from agent_continuity.dispatcher_cli import _run_post_exit_menu
+
+    dispatcher, stale_slot = _dispatcher_with_session(tmp_path, provider="codex", session_id="exited-session")
+    stale_slot = dispatcher.get_slot(gui="AgentImprovement", name=stale_slot["name"])
+    exited_identity = ("codex", stale_slot["current"]["environment_id"], "exited-session")
+
+    class ConcurrentSelectionInput(StringIO):
+        def readline(self, *args, **kwargs):
+            line = super().readline(*args, **kwargs)
+            if line.strip() == choice:
+                dispatcher.attach_session(
+                        gui="AgentImprovement", name=stale_slot["name"], provider="agy",
+                    session_id=f"concurrent-session-{choice}", apply=True,
+                )
+            return line
+
+    output = StringIO()
+    result = _run_post_exit_menu(
+        dispatcher, slot=stale_slot, exited_session_identity=exited_identity,
+        provider="codex", opposite_provider="agy", use_color=False, show_summary=False,
+        input_stream=ConcurrentSelectionInput(f"{choice}\n"), output_stream=output,
+        native_args=(), cwd_override=None, launcher_terminal_context=None,
+    )
+
+    latest = dispatcher.get_slot(gui="AgentImprovement", name=stale_slot["name"])
+    assert result == 1
+    assert latest["state"] == "active"
+    assert latest["current"]["provider"] == "agy"
+    assert latest["current"]["native_session_id"] == f"concurrent-session-{choice}"
+    assert latest["state"] != expected_state
+    assert "selection changed" in output.getvalue()
+
+
+@pytest.mark.parametrize("choice,expected_state", [("2", "completed"), ("3", "inactive")])
+def test_post_exit_lifecycle_menu_updates_state_for_exact_exited_session(tmp_path, choice, expected_state):
+    from agent_continuity.dispatcher_cli import _run_post_exit_menu
+
+    dispatcher, slot = _dispatcher_with_session(tmp_path, provider="codex", session_id="exited-session")
+    slot = dispatcher.get_slot(gui="AgentImprovement", name=slot["name"])
+    exited_identity = ("codex", slot["current"]["environment_id"], "exited-session")
+    result = _run_post_exit_menu(
+        dispatcher, slot=slot, exited_session_identity=exited_identity,
+        provider="codex", opposite_provider="agy", use_color=False, show_summary=False,
+        input_stream=StringIO(f"{choice}\n"), output_stream=StringIO(),
+        native_args=(), cwd_override=None, launcher_terminal_context=None,
+    )
+
+    latest = dispatcher.get_slot(gui="AgentImprovement", name=slot["name"])
+    assert result == 0
+    assert latest["state"] == expected_state
+    assert latest["current"]["native_session_id"] == "exited-session"
+
+
+def test_lifecycle_state_update_checks_exact_current_session_under_locks(tmp_path):
+    dispatcher, slot = _dispatcher_with_session(tmp_path, provider="codex", session_id="before-race")
+    stale_identity = ("codex", slot["current_environment_id"], "before-race")
+    dispatcher.attach_session(
+        gui="AgentImprovement", name=slot["name"], provider="agy", session_id="after-race", apply=True,
+    )
+
+    with pytest.raises(ContinuityError, match="selection changed"):
+        dispatcher.set_slot_state(
+            gui="AgentImprovement", name=slot["name"], state="completed", apply=True,
+            expected_current=stale_identity, check_current=True,
+        )
+
+    latest = dispatcher.get_slot(gui="AgentImprovement", name=slot["name"])
+    assert latest["state"] == "active"
+    assert latest["current"]["native_session_id"] == "after-race"
+
+
 @pytest.mark.parametrize("provider,session_id", [("codex", "codex-native-1"), ("agy", "agy-native-1")])
 def test_gated_native_allocation_attaches_only_after_guarded_exact_process_observation(
     tmp_path, monkeypatch, provider, session_id,
