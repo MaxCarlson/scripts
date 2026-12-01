@@ -4,7 +4,7 @@
 
 ## Architecture (Phase 1)
 
-- `procwatch/guard/window_guard.py`: Focused WinEvent hook (`EVENT_SYSTEM_FOREGROUND`, `EVENT_OBJECT_CREATE..SHOW`, `DESTROY`) + `MsgWaitForMultipleObjects` loop + `NeutralizeEngine` suppression (`LockSetForegroundWindow`, `WS_EX_NOACTIVATE`, off-screen `SetWindowPos`, `SW_SHOWMINNOACTIVE`, `AttachThreadInput`) with `WindowBackend` abstraction.
+- `procwatch/guard/window_guard.py`: Focused WinEvent hook (`EVENT_SYSTEM_FOREGROUND`, `EVENT_OBJECT_CREATE..SHOW`, `DESTROY`) + `MsgWaitForMultipleObjects` loop + `NeutralizeEngine` suppression (`LockSetForegroundWindow`, `WS_EX_NOACTIVATE`, nonactivating `SWP_HIDEWINDOW`, off-screen `SetWindowPos`, `AttachThreadInput`) with `WindowBackend` abstraction.
 - `procwatch/collectors/win_event.py`: Bridges `NeutralizeEngine` `RawWindowEvent`s to `WindowObservation` and bounded queues.
 - `procwatch/collectors/wmi_trace.py`: COM-threaded `Win32_ProcessStartTrace` / `Win32_ProcessStopTrace` collector with clean `Ctrl+C` shutdown and `access_denied` degradation when unprivileged.
 - `procwatch/correlator/ancestry.py`: `CreateToolhelp32Snapshot` + `psutil` process cache with PID-reuse handling, missing-parent transparency, and `.venv\Scripts\python.exe` shim collapsing.
