@@ -2349,6 +2349,10 @@ class DispatcherService:
 
     def recover_captured_launch(
         self, *, gui: str, name: str, apply: bool = False, require_stopped: bool = False,
+        expected_launch_id: str | None = None,
+        expected_session_identity: tuple[str, str, str] | None = None,
+        expected_current_identity: tuple[str, str, str] | None = None,
+        check_expected_current: bool = False,
     ) -> dict[str, Any]:
         """Resolve a pending launch only when its exact bootstrap session ID was durably captured."""
         conversation = self._row("SELECT * FROM dispatcher_gui_conversations WHERE alias_key = ? OR gui_id = ?",
@@ -2371,6 +2375,9 @@ class DispatcherService:
                     "details": {"launch_id": pending["launch_id"]}}
         if pending["status"] != "pending":
             raise ContinuityError(ErrorCode.INVALID_INPUT, "The latest launch is not pending; no recovery was applied.")
+        if expected_launch_id is not None and pending["launch_id"] != expected_launch_id:
+            raise ContinuityError(ErrorCode.INVALID_INPUT,
+                                  "Pending launch changed while recovery was prepared; no metadata was changed.")
         pending = self._with_captured_bootstrap_id(pending)
         session_id = pending.get("captured_session_id")
         provenance = "dispatcher_recovery"
@@ -2418,6 +2425,10 @@ class DispatcherService:
         if not session_id or pending.get("captured_session_conflict") or pending.get("reserved_session_conflict"):
             raise ContinuityError(ErrorCode.INVALID_INPUT,
                 "Recovery is unresolved: no exact session identity with provider evidence was found. Inspect provider state and use llmd attach with a verified ID.")
+        resolved_identity = (pending["provider"], pending["environment_id"], session_id)
+        if expected_session_identity is not None and resolved_identity != expected_session_identity:
+            raise ContinuityError(ErrorCode.INVALID_INPUT,
+                                  "Pending session identity changed while recovery was prepared; no metadata was changed.")
         environments = self.materializer.list_environments()
         env = next((item for item in environments if item.environment_id == pending["environment_id"]), None)
         if env is None or not environment_is_locally_owned(self.home_dir, env):
@@ -2431,11 +2442,30 @@ class DispatcherService:
                     "details": {"launch_id": pending["launch_id"], "session_id": session_id}}
         with _mutation_lock(self.home_dir):
             self._sync()
+            locked_env = next(
+                (item for item in self.materializer.list_environments()
+                 if item.environment_id == pending["environment_id"]),
+                None,
+            )
+            if locked_env is None or not environment_is_locally_owned(self.home_dir, locked_env):
+                raise ContinuityError(
+                    ErrorCode.CROSS_ENVIRONMENT_UNAVAILABLE,
+                    "Recovery refused because runtime ownership changed while recovery was prepared.",
+                )
+            if (locked_env.runtime_kind, locked_env.distro) != (env.runtime_kind, env.distro):
+                raise ContinuityError(
+                    ErrorCode.CROSS_ENVIRONMENT_UNAVAILABLE,
+                    "Recovery refused because runtime identity changed while recovery was prepared.",
+                )
+            env = locked_env
             latest = self._row("SELECT * FROM dispatcher_pending_launches WHERE launch_id = ? AND status = 'pending'",
                                (pending["launch_id"],))
             if latest is None:
                 raise ContinuityError(ErrorCode.INVALID_INPUT, "Pending launch changed concurrently; inspect `llmd doctor` and retry recovery.")
             captured_now = self._with_captured_bootstrap_id(latest)
+            if expected_launch_id is not None and latest["launch_id"] != expected_launch_id:
+                raise ContinuityError(ErrorCode.INVALID_INPUT,
+                                      "Pending launch changed concurrently; inspect the selected session before retrying.")
             if require_stopped:
                 self._require_stopped_pending_session(latest["provider"], latest["environment_id"], session_id)
             if provenance in {"claude_transcript_recovery", "claude_exact_runtime_process"}:
@@ -2501,6 +2531,9 @@ class DispatcherService:
                             if expected_current else None)
             current_key = ((current["provider"], current["environment_id"], current["native_session_id"])
                            if current else None)
+            if check_expected_current and current_key != expected_current_identity:
+                raise ContinuityError(ErrorCode.INVALID_INPUT,
+                    "Agent selection changed while recovery was prepared; no metadata was overwritten. Inspect doctor and retry.")
             if current_key != expected_key:
                 raise ContinuityError(ErrorCode.INVALID_INPUT,
                     "Agent selection changed while recovery was prepared; no metadata was overwritten. Inspect doctor and retry.")

@@ -770,19 +770,16 @@ def _validate_agy_settings(value: str, *, allow_unknown: bool) -> dict[str, Any]
         raise ContinuityError(ErrorCode.INVALID_INPUT, "AGY --settings requires an inline JSON object, not a file path.") from exc
     if not isinstance(settings, dict):
         raise ContinuityError(ErrorCode.INVALID_INPUT, "AGY --settings requires an inline JSON object.")
-    allowed = {"model", "effort", "sandbox", "additional_directories", "agent"}
-    for key, setting in settings.items():
+    allowed = {"model"}
+    for key in settings:
         normalized = str(key).casefold()
+        cli_flags = {"effort": "--effort", "additional_directories": "--add-dir",
+                     "sandbox": "--sandbox", "agent": "--agent"}
+        if normalized in cli_flags:
+            raise ContinuityError(ErrorCode.INVALID_INPUT,
+                                  f"AGY --settings key {key!r} is not supported by LLMD; use {cli_flags[normalized]} instead.")
         if normalized not in allowed:
             _validate_managed_or_generic_key(str(key), allow_unknown=allow_unknown, source="AGY setting")
-        if normalized == "effort" and setting not in {"low", "medium", "high", "xhigh", "max"}:
-            raise ContinuityError(ErrorCode.INVALID_INPUT, f"Unsupported AGY effort {setting!r}.")
-        if normalized == "sandbox" and not isinstance(setting, bool):
-            raise ContinuityError(ErrorCode.INVALID_INPUT, "AGY settings sandbox value must be boolean.")
-        if normalized == "additional_directories" and (
-            not isinstance(setting, list) or not all(isinstance(path, str) and path for path in setting)
-        ):
-            raise ContinuityError(ErrorCode.INVALID_INPUT, "AGY additional_directories must be a list of nonempty paths.")
     return settings
 
 
@@ -907,7 +904,7 @@ def _validated_native_args(
             seen.add(config_identity)
         if kind == "settings":
             settings = _validate_agy_settings(value, allow_unknown=allow_unknown)
-            setting_kinds = {"model": "model", "effort": "effort", "sandbox": "sandbox", "agent": "profile"}
+            setting_kinds = {"model": "model"}
             for key in settings:
                 setting_kind = setting_kinds.get(key)
                 if setting_kind and setting_kind in seen:
@@ -1118,9 +1115,34 @@ def _safe_launch_settings(
             else:
                 safe.setdefault("configuration_keys", []).append(key)
         elif kind == "settings" and value:
-            settings = _validate_agy_settings(value, allow_unknown=allow_unknown)
-            mapping = {"model": "model", "effort": "reasoning_effort", "sandbox": "sandbox",
-                       "agent": "provider_profile", "additional_directories": "additional_directories"}
+            try:
+                settings = json.loads(value)
+            except json.JSONDecodeError as exc:
+                raise ContinuityError(ErrorCode.INVALID_INPUT, "AGY --settings requires an inline JSON object.") from exc
+            if not isinstance(settings, dict):
+                raise ContinuityError(ErrorCode.INVALID_INPUT, "AGY --settings requires an inline JSON object.")
+            legacy = {"effort", "additional_directories", "agent", "sandbox"}.intersection(settings)
+            if legacy:
+                # Historical launch records used these unsupported JSON keys. Preserve their requested intent
+                # for previews and translate at launch construction; never treat them as effective settings.
+                if "effort" in settings:
+                    if settings["effort"] not in {"low", "medium", "high", "xhigh", "max"}:
+                        raise ContinuityError(ErrorCode.INVALID_INPUT, "Unsupported historical AGY effort value.")
+                    safe["reasoning_effort"] = settings["effort"]
+                if "additional_directories" in settings:
+                    directories = settings["additional_directories"]
+                    if not isinstance(directories, list) or not all(isinstance(path, str) and path for path in directories):
+                        raise ContinuityError(ErrorCode.INVALID_INPUT, "Historical AGY directories must be nonempty paths.")
+                    safe["additional_directories"] = directories
+                if "agent" in settings:
+                    safe["provider_profile"] = settings["agent"]
+                if "sandbox" in settings:
+                    if not isinstance(settings["sandbox"], bool):
+                        raise ContinuityError(ErrorCode.INVALID_INPUT, "Historical AGY sandbox value is malformed.")
+                    safe["sandbox"] = settings["sandbox"]
+                settings = {key: setting for key, setting in settings.items() if key not in legacy}
+            settings = _validate_agy_settings(json.dumps(settings), allow_unknown=allow_unknown)
+            mapping = {"model": "model"}
             for key, setting in settings.items():
                 field = mapping.get(key)
                 if field:
@@ -1486,7 +1508,6 @@ def _launch_preview(dispatcher: DispatcherService, provider: str, session_id: st
         cwd = portable_cwd or cwd
     argv = _native_argv(dispatcher, provider, session_id, environment_id=environment_id, cwd=cwd,
                         native_args=native_args, allow_native_unknown=allow_native_unknown)
-    requested = _requested_permission_settings(provider, native_args, allow_unknown=allow_native_unknown)
     native = dispatcher.materializer.get_session(provider, environment_id, session_id)
     recorded_root = _repository_root(native.cwd_native if native else None)
     requested_root = _repository_root(cwd) if cwd else recorded_root
@@ -1512,6 +1533,7 @@ def _launch_preview(dispatcher: DispatcherService, provider: str, session_id: st
     }, provider, capabilities=VERIFIED_CAPABILITIES, destination_runtime={
         "environment_id": environment_id, "runtime_kind": environment.runtime_kind, "distro": environment.distro,
     })
+    requested = _requested_permission_settings(provider, native_args, allow_unknown=allow_native_unknown)
     return {
         "executable": argv[0], "argv": argv, "cwd": cwd or (native.cwd_native if native else None),
         "environment": {"id": environment_id, "runtime_kind": environment.runtime_kind,
@@ -1564,7 +1586,6 @@ def _render_launch_preview(preview: dict[str, Any], stream: TextIO, color: str |
 def _new_launch_preview(dispatcher: DispatcherService, provider: str, environment_id: str, cwd: str | None,
                         native_args: Sequence[str], *, allow_native_unknown: bool = False,
                         source_slot_id: str | None = None) -> dict[str, Any]:
-    requested = _requested_permission_settings(provider, native_args, allow_unknown=allow_native_unknown)
     environment = _resolve_environment(dispatcher, environment_id)
     environment_id = environment.environment_id
     portable_context = None
@@ -1578,6 +1599,7 @@ def _new_launch_preview(dispatcher: DispatcherService, provider: str, environmen
             fail_on_material_conflict=False,
         )
         cwd = portable_cwd or cwd
+    requested = _requested_permission_settings(provider, native_args, allow_unknown=allow_native_unknown)
     if provider == "claude":
         executable = _native_argv(dispatcher, provider, None, environment_id=environment_id, cwd=cwd,
                                   native_args=native_args, allow_native_unknown=allow_native_unknown)
@@ -1639,19 +1661,119 @@ def _new_launch_preview(dispatcher: DispatcherService, provider: str, environmen
     }
 
 
+def _inherited_workflow_context(
+    dispatcher: DispatcherService,
+    *,
+    source_slot_id: str | None,
+    expected_source: tuple[str, str, str] | None,
+    workflow_selection: str | None,
+    allow_replacement: bool,
+) -> tuple[str | None, list[str], dict[str, str], dict[str, Any] | None]:
+    """Resolve the same saved workflow identity and digest gates used by new-session execution."""
+    if source_slot_id is None:
+        return workflow_selection, [], {}, None
+    source_slot = dispatcher.get_slot_by_id(source_slot_id)
+    source_sessions = [source_slot.get("current"), *reversed(source_slot.get("history", []))]
+    source_session = next((candidate for candidate in source_sessions if candidate and (
+        expected_source is None or (
+            candidate["provider"], candidate["environment_id"], candidate["native_session_id"]
+        ) == expected_source
+    )), None)
+    snapshot = None
+    paths: list[str] = []
+    digests: dict[str, str] = {}
+    inherited_selection = None
+    if source_session:
+        source_context = dispatcher.get_portable_launch_context(
+            slot_id=source_slot_id,
+            provider=source_session["provider"],
+            environment_id=source_session["environment_id"],
+            session_id=source_session["native_session_id"],
+        )
+        candidate_snapshot = (source_context or {}).get("workflow_resource_snapshot")
+        if isinstance(candidate_snapshot, dict) and candidate_snapshot.get("schema_version") in {1, 2}:
+            snapshot = candidate_snapshot
+            inherited_selection = snapshot.get("selection")
+            paths = [
+                str(resource["path"])
+                for resource in snapshot.get("resources", ())
+                if isinstance(resource, dict) and resource.get("path")
+                and (resource.get("kind") == "custom_file"
+                     or str(resource.get("id", "")).startswith("custom:"))
+            ]
+            if not paths:
+                inherited_paths = source_context.get("workflow_custom_instruction_paths", ())
+                if isinstance(inherited_paths, str):
+                    paths = [inherited_paths]
+                elif isinstance(inherited_paths, Sequence):
+                    paths = [str(path) for path in inherited_paths if path]
+            if not paths and source_context.get("workflow_custom_instruction_path"):
+                paths = [str(source_context["workflow_custom_instruction_path"])]
+            digests = {
+                str(resource["id"]): str(resource["sha256"])
+                for resource in snapshot.get("resources", ())
+                if isinstance(resource, dict) and resource.get("id") and resource.get("sha256")
+            }
+            if snapshot.get("schema_version") == 1 and paths:
+                legacy_custom = [
+                    resource for resource in snapshot.get("resources", ())
+                    if isinstance(resource, dict) and str(resource.get("id", "")).startswith("custom:")
+                    and resource.get("sha256")
+                ]
+                if len(legacy_custom) == len(paths) == 1:
+                    canonical_path = str(Path(paths[0]).resolve())
+                    runtime_kind = str((source_context.get("runtime_identity") or {}).get("runtime_kind", "windows"))
+                    identity_path = (canonical_path if runtime_kind in {"wsl", "linux", "macos"}
+                                     else os.path.normcase(canonical_path))
+                    migrated_id = "custom:" + hashlib.sha256(identity_path.encode("utf-8")).hexdigest()
+                    digests.pop(str(legacy_custom[0]["id"]), None)
+                    digests[migrated_id] = str(legacy_custom[0]["sha256"])
+    if inherited_selection is None:
+        inherited_selection = source_slot.get("workflow_type")
+    selected = workflow_selection if workflow_selection is not None else inherited_selection
+    expected: dict[str, str] = {}
+    if snapshot:
+        same_workflow = selected == snapshot.get("selection")
+        for resource_id, digest in digests.items():
+            is_custom = resource_id.startswith("custom:")
+            is_shared_common = resource_id.endswith(".common") or ".common." in resource_id
+            if (same_workflow and not (allow_replacement and is_custom)
+                    or (is_custom and not allow_replacement) or is_shared_common):
+                expected[resource_id] = digest
+    if allow_replacement:
+        paths = []
+    return selected, paths, expected, snapshot
+
+
 def _add_instruction_preview(
     dispatcher: DispatcherService, preview: dict[str, Any], *, provider: str, workflow_selection: str | None,
     instruction_paths: Sequence[str], replacement_authorized: bool,
+    source_slot_id: str | None = None,
+    expected_source: tuple[str, str, str] | None = None,
 ) -> None:
-    if not workflow_selection and not instruction_paths:
+    if replacement_authorized and not instruction_paths:
+        raise ContinuityError(
+            ErrorCode.INVALID_INPUT,
+            "--replace-instructions requires at least one --instructions-file path.",
+        )
+    workflow_selection, inherited_paths, expected_digests, _snapshot = _inherited_workflow_context(
+        dispatcher,
+        source_slot_id=source_slot_id,
+        expected_source=expected_source,
+        workflow_selection=workflow_selection,
+        allow_replacement=replacement_authorized,
+    )
+    paths = [*inherited_paths, *instruction_paths]
+    if not workflow_selection and not paths:
         return
     prepared = dispatcher.preview_new_session_workflow(
         provider=provider,
         environment_id=str((preview.get("environment") or {}).get("id", "local")),
         runtime_kind=str((preview.get("environment") or {}).get("runtime_kind", "unknown")),
         workflow_selection=workflow_selection,
-        custom_instruction_paths=instruction_paths,
+        custom_instruction_paths=paths,
         effective_cwd=preview.get("cwd"),
+        expected_digests=expected_digests,
         allow_replacement=replacement_authorized,
     )
     supported = provider in {"codex", "agy"}
@@ -1801,15 +1923,12 @@ def _portable_invocation(
                              if key_alias.get(key, key) not in explicit_keys}
         explicit_settings = _safe_launch_settings(destination_provider, native_args)
         if recorded.get("additional_directories"):
+            explicit_directories = explicit_settings.get("additional_directories", [])
             portable_settings["additional_directories"] = list(dict.fromkeys(
-                [*recorded["additional_directories"], *explicit_settings.get("additional_directories", [])]
+                path for path in recorded["additional_directories"] if path not in explicit_directories
             ))
         restored_args = provider_settings_argv(destination_provider, portable_settings)
-        if destination_provider == "agy" and restored_args:
-            parsed = json.loads(restored_args[1]) if restored_args[0] == "--settings" else {}
-            effective_args = _merge_agy_portable_settings(native_args, parsed)
-        else:
-            effective_args = [*native_args, *restored_args]
+        effective_args = [*native_args, *restored_args]
         restored_cwd = cwd_override or destination_record.get("effective_cwd")
         if fail_on_material_conflict:
             _validate_additional_directories(dispatcher, destination_provider, destination_environment_id, effective_args)
@@ -1849,6 +1968,13 @@ def _portable_invocation(
                           and item.get("native_session_id") == source_session["native_session_id"]), None)
     recorded_settings = dict(launch_record.get("settings") or {}) if launch_record else {}
     source_settings = {**source_profile, **recorded_settings}
+    if source_provider == "agy" and destination_provider != "agy" and source_settings.get("sandbox") is True:
+        raise ContinuityError(
+            ErrorCode.INVALID_INPUT,
+            "AGY terminal sandbox cannot be translated to this provider's filesystem sandbox; launch the destination explicitly.",
+            {"portability_preview": [{"key": "agy_terminal_sandbox", "status": "unsupported",
+                                      "reason": "AGY terminal sandbox and destination filesystem sandbox have different contracts."}]},
+        )
     explicit_settings = _safe_launch_settings(destination_provider, native_args)
     saved_source_context = dispatcher.get_portable_launch_context(
         slot_id=source_slot["slot_id"], provider=source_provider,
@@ -1856,9 +1982,14 @@ def _portable_invocation(
     )
     if saved_source_context:
         saved_semantics = dict(saved_source_context.get("semantic_settings") or {})
+        saved_filesystem = saved_semantics.get("filesystem")
+        if source_provider == "agy" and "sandbox" not in source_settings and isinstance(saved_filesystem, bool):
+            source_settings["sandbox"] = saved_filesystem
+            saved_semantics.pop("filesystem", None)
         source_settings.update({
             "reasoning_effort": saved_semantics.get("reasoning_effort", source_settings.get("reasoning_effort")),
-            "sandbox": saved_semantics.get("filesystem", source_settings.get("sandbox")),
+            "sandbox": (source_settings.get("sandbox") if source_provider == "agy"
+                        else saved_semantics.get("filesystem", source_settings.get("sandbox"))),
             "approval_policy": saved_semantics.get("approval", source_settings.get("approval_policy")),
             "search": saved_semantics.get("search", source_settings.get("search")),
             "additional_directories": list(saved_source_context.get("authorized_directories")
@@ -1907,8 +2038,7 @@ def _portable_invocation(
         "semantic_settings": {
             key: value for key, value in (
                 ("reasoning_effort", source_settings.get("reasoning_effort")),
-                ("filesystem", source_settings.get("sandbox")
-                 if source_provider in {"codex", "agy"} else None),
+                ("filesystem", source_settings.get("sandbox") if source_provider == "codex" else None),
                 ("approval", source_settings.get("approval_policy")),
                 ("search", source_settings.get("search")),
             ) if value is not None
@@ -1981,11 +2111,7 @@ def _portable_invocation(
     if additional_directories:
         effective_settings["additional_directories"] = additional_directories
     portable_args = provider_settings_argv(destination_provider, effective_settings)
-    if destination_provider == "agy" and portable_args:
-        portable_settings = json.loads(portable_args[1]) if portable_args[0] == "--settings" else {}
-        merged_args = _merge_agy_portable_settings(native_args, portable_settings)
-    else:
-        merged_args = [*native_args, *portable_args]
+    merged_args = [*native_args, *portable_args]
     if portable.working_directory and not cwd_override:
         cwd_override = portable.working_directory
     if fail_on_material_conflict:
@@ -2047,6 +2173,17 @@ def _portable_invocation(
             if explicit_repo.get("worktree") and str(explicit_repo["worktree"]) not in existing:
                 portable_snapshot.setdefault("repositories", []).append(explicit_repo)
     return merged_args, cwd_override, portable_snapshot, preview_items
+
+
+def _raise_material_portability_conflicts(preview: Sequence[Mapping[str, Any]]) -> None:
+    material = [item for item in preview if item.get("key") in {"filesystem", "approval", "network"}
+                and item.get("status") in {"conflicting", "unsupported"}]
+    if material:
+        raise ContinuityError(
+            ErrorCode.INVALID_INPUT,
+            "Portable launch context has incompatible or unsupported material settings; resolve the preview before launching.",
+            {"portability_preview": material},
+        )
 
 
 def _bootstrap_native_argv(
@@ -2397,63 +2534,15 @@ def _run_pane_locked(
     inherited_digests: dict[str, str] = {}
     inherited_workflow_selection: str | None = None
     if launch_id:
-        source_slot_id = transition_source.get("slot_id") if transition_source else slot_id
-        source_slot = dispatcher.get_slot_by_id(source_slot_id)
-        expected_source = transition_source.get("expected_source") if transition_source else None
-        source_sessions = [source_slot.get("current"), *reversed(source_slot.get("history", []))]
-        source_session = next((candidate for candidate in source_sessions if candidate and (
-            expected_source is None or (
-                candidate["provider"], candidate["environment_id"], candidate["native_session_id"]
-            ) == expected_source
-        )), None)
-        if source_session:
-            source_context = dispatcher.get_portable_launch_context(
-                slot_id=source_slot_id,
-                provider=source_session["provider"],
-                environment_id=source_session["environment_id"],
-                session_id=source_session["native_session_id"],
+        inherited_workflow_selection, inherited_instruction_paths, inherited_digests, inherited_workflow_snapshot = (
+            _inherited_workflow_context(
+                dispatcher,
+                source_slot_id=transition_source.get("slot_id") if transition_source else slot_id,
+                expected_source=transition_source.get("expected_source") if transition_source else None,
+                workflow_selection=workflow_selection,
+                allow_replacement=allow_instruction_replacement,
             )
-            if source_context:
-                snapshot = source_context.get("workflow_resource_snapshot")
-                if isinstance(snapshot, dict) and snapshot.get("schema_version") in {1, 2}:
-                    inherited_workflow_snapshot = snapshot
-                    inherited_workflow_selection = snapshot.get("selection")
-                    inherited_instruction_paths = [
-                        str(resource["path"])
-                        for resource in snapshot.get("resources", ())
-                        if isinstance(resource, dict) and resource.get("path")
-                        and (resource.get("kind") == "custom_file"
-                             or str(resource.get("id", "")).startswith("custom:"))
-                    ]
-                    if not inherited_instruction_paths:
-                        inherited_paths = source_context.get("workflow_custom_instruction_paths", ())
-                        if isinstance(inherited_paths, str):
-                            inherited_instruction_paths = [inherited_paths]
-                        elif isinstance(inherited_paths, Sequence):
-                            inherited_instruction_paths = [str(path) for path in inherited_paths if path]
-                    if not inherited_instruction_paths and source_context.get("workflow_custom_instruction_path"):
-                        inherited_instruction_paths = [str(source_context["workflow_custom_instruction_path"])]
-                    inherited_digests = {
-                        str(resource["id"]): str(resource["sha256"])
-                        for resource in snapshot.get("resources", ())
-                        if isinstance(resource, dict) and resource.get("id") and resource.get("sha256")
-                    }
-                    if snapshot.get("schema_version") == 1 and inherited_instruction_paths:
-                        legacy_custom = [
-                            resource for resource in snapshot.get("resources", ())
-                            if isinstance(resource, dict) and str(resource.get("id", "")).startswith("custom:")
-                            and resource.get("sha256")
-                        ]
-                        if len(legacy_custom) == len(inherited_instruction_paths) == 1:
-                            canonical_path = str(Path(inherited_instruction_paths[0]).resolve())
-                            runtime_kind = str((source_context.get("runtime_identity") or {}).get("runtime_kind", "windows"))
-                            identity_path = (canonical_path if runtime_kind in {"wsl", "linux", "macos"}
-                                             else os.path.normcase(canonical_path))
-                            migrated_id = "custom:" + hashlib.sha256(identity_path.encode("utf-8")).hexdigest()
-                            inherited_digests.pop(str(legacy_custom[0]["id"]), None)
-                            inherited_digests[migrated_id] = str(legacy_custom[0]["sha256"])
-        if inherited_workflow_selection is None:
-            inherited_workflow_selection = source_slot.get("workflow_type")
+        )
     selected_workflow = workflow_selection if workflow_selection is not None else (
         slot.get("workflow_type") or inherited_workflow_selection
     )
@@ -3334,8 +3423,21 @@ def _switch_after_exit(
     effective_cwd = destination_cwd or cwd
     if destination_cwd:
         _validate_cwd_override(dispatcher, environment_id, destination_cwd)
+    destination_args, portable_cwd, _portable_context, portability_preview = _portable_invocation(
+        dispatcher, slot=slot, destination_provider=provider, destination_environment_id=environment_id,
+        destination_session_id=None, native_args=destination_args, cwd_override=effective_cwd,
+        transition_source=None, fail_on_material_conflict=False,
+    )
+    _raise_material_portability_conflicts(portability_preview)
+    effective_cwd = portable_cwd or effective_cwd
     preview = _new_launch_preview(dispatcher, provider, environment_id, effective_cwd, destination_args,
                                   source_slot_id=slot["slot_id"])
+    _add_instruction_preview(
+        dispatcher, preview, provider=provider, workflow_selection=slot.get("workflow_type"),
+        instruction_paths=(), replacement_authorized=False,
+        source_slot_id=slot["slot_id"], expected_source=expected_current,
+    )
+    _require_instruction_preview_ready(preview)
     if destination_args:
         _render_launch_preview(preview, output_stream)
     launch = dispatcher.begin_launch(
@@ -3602,6 +3704,12 @@ def _create_agent_after_exit(
     _validate_cwd_override(dispatcher, "local", str(cwd))
     preview = _new_launch_preview(dispatcher, provider, "local", str(cwd), destination_args,
                                   source_slot_id=source["slot_id"])
+    _add_instruction_preview(
+        dispatcher, preview, provider=provider, workflow_selection=source.get("workflow_type"),
+        instruction_paths=(), replacement_authorized=False,
+        source_slot_id=source["slot_id"], expected_source=_session_identity(source),
+    )
+    _require_instruction_preview_ready(preview)
     if destination_args:
         _render_launch_preview(preview, output_stream)
     launch = dispatcher.prepare_start(gui=source["gui_alias"], name=name, provider=provider,
@@ -3674,6 +3782,7 @@ def _review(dispatcher: DispatcherService, args: argparse.Namespace,
             dispatcher, preview, provider=args.provider, workflow_selection=original.get("workflow_type"),
             instruction_paths=getattr(args, "instruction_files", ()),
             replacement_authorized=getattr(args, "replace_instructions", False),
+            source_slot_id=original["slot_id"], expected_source=original_identity,
         )
         if args.apply:
             _require_instruction_preview_ready(preview)
@@ -5309,9 +5418,19 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
                 environment = _resolve_environment(dispatcher, environment_selector, persist_local=True)
             environment_id = environment.environment_id
             launch_environment_selector = environment_id if args.apply else environment_selector
+            if current:
+                native_args, portable_cwd, _portable_snapshot, portability_preview = _portable_invocation(
+                    dispatcher, slot=current_slot, destination_provider=args.provider,
+                    destination_environment_id=environment_id, destination_session_id=None,
+                    native_args=native_args, cwd_override=args.cwd, transition_source=None,
+                )
+                _raise_material_portability_conflicts(portability_preview)
+            else:
+                portable_cwd = None
+            effective_cwd = args.cwd or portable_cwd or _current_native_cwd(dispatcher, current)
             new_preview = _new_launch_preview(
                 dispatcher, args.provider, environment_id if args.apply else environment_selector,
-                args.cwd or _current_native_cwd(dispatcher, current), native_args,
+                effective_cwd, native_args,
                 allow_native_unknown=allow_native_unknown,
                 source_slot_id=current_slot["slot_id"],
             )
@@ -5320,6 +5439,7 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
                 workflow_selection=getattr(args, "workflow", None) or current_slot.get("workflow_type"),
                 instruction_paths=getattr(args, "instruction_files", ()),
                 replacement_authorized=getattr(args, "replace_instructions", False),
+                source_slot_id=current_slot["slot_id"], expected_source=expected_current,
             )
             if args.apply:
                 _require_instruction_preview_ready(new_preview)
@@ -5375,6 +5495,7 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
         expected_current = _session_identity(slot)
         recovered_pending = None
         recovery_applied = False
+        recovery_identity: tuple[str, str, str, str] | None = None
         if target is None:
             if slot.get("current") is not None:
                 raise ContinuityError(ErrorCode.INVALID_INPUT, "This slot has no selected session; use `llmd start`.")
@@ -5394,46 +5515,59 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
             if slot["state"] == "inactive" and not args.reactivate:
                 raise ContinuityError(ErrorCode.INVALID_INPUT,
                                       "This agent is inactive; pass --reactivate to confirm its lifecycle change.")
-            dispatcher._require_stopped_pending_session(provider, pending["environment_id"], session_id)
-            if args.apply:
+            target = {
+                "provider": provider,
+                "environment_id": pending["environment_id"],
+                "native_session_id": session_id,
+                "cwd_native": pending.get("cwd"),
+            }
+            recovered_pending = recovery
+            recovery_identity = (recovery["details"]["launch_id"], provider,
+                                 pending["environment_id"], session_id)
+        target_identity = (target["provider"], target["environment_id"], target["native_session_id"])
+        open_terminal_launch = dispatcher._has_open_terminal_launch(
+            slot_id=slot["slot_id"], provider=target_identity[0],
+            environment_id=target_identity[1], session_id=target_identity[2],
+        )
+        if slot["state"] == "completed":
+            raise ContinuityError(ErrorCode.INVALID_INPUT, "Completed agents require an explicit lifecycle change before resumption.")
+        effective_cwd = args.cwd or target.get("cwd_native") or _current_native_cwd(dispatcher, target)
+        if args.cwd:
+            _validate_cwd_override(dispatcher, target["environment_id"], args.cwd)
+        _validated_native_args(target_identity[0], native_args, allow_unknown=allow_native_unknown)
+        preview = _launch_preview(dispatcher, target["provider"], target["native_session_id"],
+                                  target["environment_id"], effective_cwd, native_args,
+                                  allow_native_unknown=allow_native_unknown)
+        if args.apply:
+            _guard_current_session_change(dispatcher, expected_current, target_identity)
+            if recovered_pending:
+                dispatcher._require_stopped_pending_session(*target_identity)
+                assert recovery_identity is not None
+                launch_id, provider, target_environment_id, session_id = recovery_identity
                 applied_recovery = dispatcher.recover_captured_launch(
-                    gui=recovery_gui, name=slot["slot_id"], apply=True, require_stopped=True,
+                    gui=slot["gui_alias"], name=slot["slot_id"], apply=True, require_stopped=True,
+                    expected_launch_id=launch_id,
+                    expected_session_identity=(provider, target_environment_id, session_id),
+                    expected_current_identity=expected_current,
+                    check_expected_current=True,
                 )
                 if not applied_recovery.get("applied") or applied_recovery.get("status") != "recovered":
                     raise ContinuityError(
                         ErrorCode.INVALID_INPUT,
                         "Pending launch recovery changed concurrently or was already resolved; inspect the selected session before retrying.",
                     )
-                slot = dispatcher.get_slot(gui=recovery_gui, name=slot["slot_id"])
+                slot = dispatcher.get_slot_by_id(slot["slot_id"])
                 target = slot["current"]
-                expected_current = _session_identity(slot)
+                if _session_identity(slot) != target_identity:
+                    raise ContinuityError(ErrorCode.INVALID_INPUT,
+                                          "Recovered session identity differs from the validated target; resume was not attempted.")
+                expected_current = target_identity
                 recovery_applied = True
-            else:
-                target = {
-                    "provider": provider,
-                    "environment_id": pending["environment_id"],
-                    "native_session_id": session_id,
-                    "cwd_native": pending.get("cwd"),
-                }
-                recovered_pending = recovery
-        target_identity = (target["provider"], target["environment_id"], target["native_session_id"])
-        open_terminal_launch = dispatcher._has_open_terminal_launch(
-            slot_id=slot["slot_id"], provider=target_identity[0],
-            environment_id=target_identity[1], session_id=target_identity[2],
-        )
-        reconcile_terminal_launch = recovery_applied or open_terminal_launch
-        if args.apply:
-            _guard_current_session_change(dispatcher, expected_current, target_identity)
+            reconcile_terminal_launch = recovery_applied or open_terminal_launch
             if reconcile_terminal_launch:
                 dispatcher._require_stopped_pending_session(*target_identity)
-        if slot["state"] == "completed":
-            raise ContinuityError(ErrorCode.INVALID_INPUT, "Completed agents require an explicit lifecycle change before resumption.")
-        effective_cwd = args.cwd or target.get("cwd_native") or _current_native_cwd(dispatcher, target)
-        if args.cwd:
-            _validate_cwd_override(dispatcher, target["environment_id"], args.cwd)
-        preview = _launch_preview(dispatcher, target["provider"], target["native_session_id"],
-                                  target["environment_id"], effective_cwd, native_args,
-                                  allow_native_unknown=allow_native_unknown)
+        else:
+            reconcile_terminal_launch = open_terminal_launch
         if not args.apply:
             result = {"action": "continue", "applied": False, "summary": "Dry-run: pass -a/--apply to resume this exact session.",
                       "launch_preview": preview}
@@ -5683,13 +5817,24 @@ def _start(
     environment = _resolve_environment(dispatcher, environment_selector)
     if args.cwd:
         _validate_cwd_override(dispatcher, environment.environment_id, args.cwd)
+    native_args = getattr(args, "native_args", [])
+    if slot and args.new:
+        native_args, portable_cwd, _portable_context, portability_preview = _portable_invocation(
+            dispatcher, slot=slot, destination_provider=args.provider,
+            destination_environment_id=environment.environment_id, destination_session_id=None,
+            native_args=native_args, cwd_override=args.cwd, transition_source=None,
+            fail_on_material_conflict=False,
+        )
+        _raise_material_portability_conflicts(portability_preview)
+        if portable_cwd and not args.cwd:
+            args.cwd = portable_cwd
     if args.apply:
         environment = _resolve_environment(dispatcher, environment_selector, persist_local=True)
     environment_id = environment.environment_id
     launch_environment_selector = environment_id if args.apply else environment_selector
     new_preview = _new_launch_preview(dispatcher, args.provider,
                                       environment_id if args.apply else environment_selector, args.cwd,
-                                      getattr(args, "native_args", []),
+                                      native_args,
                                       allow_native_unknown=getattr(args, "allow_native_unknown", False),
                                       source_slot_id=slot["slot_id"] if slot and args.new else None)
     _add_instruction_preview(
@@ -5697,6 +5842,8 @@ def _start(
         workflow_selection=getattr(args, "workflow", None) or (slot.get("workflow_type") if slot else None),
         instruction_paths=getattr(args, "instruction_files", ()),
         replacement_authorized=getattr(args, "replace_instructions", False),
+        source_slot_id=slot["slot_id"] if slot and args.new else None,
+        expected_source=_session_identity(slot) if slot and args.new else None,
     )
     if args.apply:
         _require_instruction_preview_ready(new_preview)

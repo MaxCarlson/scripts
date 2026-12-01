@@ -145,6 +145,22 @@ def test_new_and_existing_previews_report_final_agy_sandbox_and_codex_aliases(tm
                for preview in (existing, created, codex))
 
 
+def test_agy_exit_summary_emits_native_flags_with_powershell_quoting():
+    from agent_continuity.dispatcher_cli import _format_exit_summary
+
+    summary = _format_exit_summary(
+        slot={"slot_id": "slot-1", "gui_alias": "GUI", "name": "Agent"}, provider="agy",
+        environment_id="local", session_id="agy-1", effective_cwd=r"C:\Work Tree\O'Brien",
+        native_args=["--effort", "medium", "--add-dir", r"C:\Authorized Area"],
+        allow_native_unknown=False, outcome="normal", exit_code=0, shell="powershell",
+    )
+    command = summary.split("Continue command (powershell):\n", 1)[1]
+    assert "'--effort' 'medium'" in command
+    assert "'--add-dir' 'C:\\Authorized Area'" in command
+    assert "--settings" not in command
+    assert "O''Brien" in command
+
+
 @pytest.mark.parametrize(
     "command_args",
     [
@@ -474,14 +490,13 @@ def test_cross_provider_execution_preserves_portable_context_and_destination_pre
     if destination_provider in {"codex", "claude"}:
         assert argv[argv.index("--add-dir") + 1] == str(extra_root)
     else:
-        settings = json.loads(argv[argv.index("--settings") + 1])
-        assert settings["additional_directories"] == [str(extra_root)]
+        assert argv[argv.index("--add-dir") + 1] == str(extra_root)
     if destination_provider == "codex":
         assert "model_reasoning_effort=high" in argv
     elif destination_provider == "claude":
         assert argv[argv.index("--effort") + 1] == "high"
     else:
-        assert json.loads(argv[argv.index("--settings") + 1])["effort"] == "high"
+        assert argv[argv.index("--effort") + 1] == "high"
     saved_context = dispatcher.get_portable_launch_context(
         slot_id=selected["slot_id"], provider=destination_provider,
         environment_id=environment.environment_id,
@@ -503,9 +518,8 @@ def test_cross_provider_execution_preserves_portable_context_and_destination_pre
     roundtrip_argv, roundtrip_options = invoked[1]
     assert roundtrip_options["cwd"] == str(source_cwd)
     if source_provider == "agy":
-        roundtrip_settings = json.loads(roundtrip_argv[roundtrip_argv.index("--settings") + 1])
-        assert roundtrip_settings["model"] == "source-only-model"
-        assert roundtrip_settings["model"] != "destination-preferred-model"
+        assert roundtrip_argv[roundtrip_argv.index("--model") + 1] == "source-only-model"
+        assert "destination-preferred-model" not in roundtrip_argv
     else:
         assert "source-only-model" in roundtrip_argv
         assert "destination-preferred-model" not in roundtrip_argv
@@ -517,9 +531,8 @@ def test_cross_provider_execution_preserves_portable_context_and_destination_pre
         assert roundtrip_argv[roundtrip_argv.index("--effort") + 1] == "high"
         assert roundtrip_argv[roundtrip_argv.index("--add-dir") + 1] == str(extra_root)
     else:
-        roundtrip_settings = json.loads(roundtrip_argv[roundtrip_argv.index("--settings") + 1])
-        assert roundtrip_settings["effort"] == "high"
-        assert roundtrip_settings["additional_directories"] == [str(extra_root)]
+        assert roundtrip_argv[roundtrip_argv.index("--effort") + 1] == "high"
+        assert roundtrip_argv[roundtrip_argv.index("--add-dir") + 1] == str(extra_root)
 
     explicit_result = dispatch(parser.parse_args([
         "-H", str(dispatcher.home_dir), "continue", "-g", "AgentImprovement", "-n", "AgentPerf",
@@ -569,9 +582,8 @@ def test_review_and_return_execute_with_session_bound_portable_context(tmp_path,
         "-R", "Reviewer", "-p", "agy", "-a",
     ]), parser, input_stream=StringIO(""), output_stream=StringIO()) == 0
     assert len(invoked) == 1
-    review_settings = json.loads(invoked[0][0][invoked[0][0].index("--settings") + 1])
-    assert review_settings["effort"] == "high"
-    assert review_settings["additional_directories"] == [str(extra)]
+    assert invoked[0][0][invoked[0][0].index("--effort") + 1] == "high"
+    assert invoked[0][0][invoked[0][0].index("--add-dir") + 1] == str(extra)
     assert "implementer-model" not in invoked[0][0]
     reviewer = dispatcher.get_slot(gui="ReviewGUI", name="Reviewer")
     review_snapshot = dispatcher.get_portable_launch_context(
@@ -619,7 +631,7 @@ def test_portable_filesystem_permission_never_allows_destination_broadening(tmp_
         lambda argv, **kwargs: invoked.append((list(argv), kwargs)) or SimpleNamespace(returncode=0, stdout="", stderr=""),
     )
 
-    with pytest.raises(ContinuityError, match="Portable launch context"):
+    with pytest.raises(ContinuityError, match="AGY terminal sandbox"):
         _run_pane(
             dispatcher, slot_id=target["slot_id"], launch_id=None, input_stream=StringIO(""),
             output_stream=StringIO(), native_args=["--sandbox", "danger-full-access"],
@@ -627,7 +639,42 @@ def test_portable_filesystem_permission_never_allows_destination_broadening(tmp_
         )
     assert invoked == []
 
-    assert invoked == []
+
+@pytest.mark.parametrize("entrypoint", ["start_new", "exit_menu_four"])
+def test_untranslatable_agy_sandbox_fails_before_new_provider_reservation(tmp_path, monkeypatch, entrypoint):
+    from agent_continuity.dispatcher_cli import _switch_after_exit, build_parser, dispatch
+
+    directory = tmp_path / "repo"
+    directory.mkdir()
+    dispatcher, slot = _dispatcher_with_session(
+        tmp_path, provider="agy", session_id="agy-source", cwd=str(directory),
+    )
+    profile = dispatcher.create_profile(
+        name="sandboxed-agy", provider="agy", runtime_kind="windows",
+        settings={"sandbox": True}, apply=True,
+    )
+    dispatcher.assign_profile(gui="AgentImprovement", agent="AgentPerf",
+                              profile=profile["details"]["profile_id"], apply=True)
+    monkeypatch.setattr("agent_continuity.dispatcher_cli.detect_runtime_kind", lambda: "windows")
+    bootstraps = []
+    monkeypatch.setattr("agent_continuity.dispatcher_cli._bootstrap_native_argv",
+                        lambda *args, **kwargs: bootstraps.append((args, kwargs)) or ["bootstrap"])
+    if entrypoint == "start_new":
+        parser = build_parser()
+        with pytest.raises(ContinuityError, match="AGY terminal sandbox"):
+            dispatch(parser.parse_args([
+                "-H", str(dispatcher.home_dir), "start", "AgentImprovement", "AgentPerf",
+                "-p", "codex", "-N", "-a",
+            ]), parser, input_stream=StringIO(), output_stream=StringIO())
+    else:
+        with pytest.raises(ContinuityError, match="AGY terminal sandbox"):
+            _switch_after_exit(
+                dispatcher, dispatcher.get_slot(gui="AgentImprovement", name="AgentPerf"), "codex",
+                input_stream=StringIO("y\n"), output_stream=StringIO(),
+            )
+    assert dispatcher.get_slot(gui="AgentImprovement", name="AgentPerf")["current"]["native_session_id"] == "agy-source"
+    assert dispatcher.list_pending_launches() == []
+    assert bootstraps == []
 
 
 def test_portable_context_refuses_windows_to_wsl_identity_change_before_provider_spawn(tmp_path, monkeypatch):

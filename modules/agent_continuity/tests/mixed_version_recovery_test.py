@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import agent_continuity.dispatcher as dispatcher_module
 from agent_continuity.cli import main as agents_main
 from agent_continuity.deployment_compatibility import (
     count_active_llmd_writers,
@@ -83,6 +84,79 @@ def test_continue_preview_recovers_exact_pending_association_without_mutation(tm
     assert "recovery" in payload["summary"].casefold()
     assert dispatcher._rows("SELECT event_id FROM activity_events ORDER BY rowid") == before
     assert dispatcher.get_slot(gui="GUI", name="Agent")["current"] is None
+
+
+@pytest.mark.parametrize(
+    "extra_args, message",
+    [
+        (["-C", "missing-target-directory"], "does not exist"),
+        (["--", "--not-a-real-provider-option"], "conflicts with LLMD-owned"),
+    ],
+)
+def test_continue_preflight_failure_does_not_recover_pending_session(tmp_path, monkeypatch, extra_args, message):
+    _install_complete_stopped_observation(monkeypatch)
+    _install_guarded_claude_executable(monkeypatch)
+    home, dispatcher, _session_id = _pending_claude(tmp_path, monkeypatch)
+    parser = build_parser()
+
+    with pytest.raises(Exception, match=message):
+        dispatch(
+            parser.parse_args(["-H", str(home), "continue", "-g", "GUI", "-n", "Agent", "-a", *extra_args]),
+            parser, input_stream=StringIO(), output_stream=StringIO(),
+        )
+
+    assert dispatcher.get_slot(gui="GUI", name="Agent")["current"] is None
+    assert dispatcher._row("SELECT status FROM dispatcher_pending_launches")["status"] == "pending"
+
+
+def test_continue_selection_change_during_preflight_prevents_pending_recovery(tmp_path, monkeypatch):
+    _install_complete_stopped_observation(monkeypatch)
+    _install_guarded_claude_executable(monkeypatch)
+    home, dispatcher, _session_id = _pending_claude(tmp_path, monkeypatch)
+    original = DispatcherService.recover_captured_launch
+
+    def change_selection(self, **kwargs):
+        if kwargs.get("apply"):
+            self.register("GUI", "Agent", provider="claude", session_id=str(uuid.uuid4()), apply=True)
+        return original(self, **kwargs)
+
+    monkeypatch.setattr(DispatcherService, "recover_captured_launch", change_selection)
+    monkeypatch.setattr(
+        "agent_continuity.dispatcher_cli._run_pane",
+        lambda *_args, **_kwargs: pytest.fail("changed selection must not reach provider resume"),
+    )
+    parser = build_parser()
+
+    with pytest.raises(Exception, match="selection changed|current session"):
+        dispatch(
+            parser.parse_args(["-H", str(home), "continue", "-g", "GUI", "-n", "Agent", "-a"]),
+            parser, input_stream=StringIO(), output_stream=StringIO(),
+        )
+
+    slot = dispatcher.get_slot(gui="GUI", name="Agent")
+    assert slot["current"]["native_session_id"] != _session_id
+    assert dispatcher._row("SELECT status FROM dispatcher_pending_launches")["status"] == "pending"
+
+
+def test_recovery_revalidates_environment_ownership_under_mutation_lock(tmp_path, monkeypatch):
+    _install_complete_stopped_observation(monkeypatch)
+    home, dispatcher, _session_id = _pending_claude(tmp_path, monkeypatch)
+    original_ownership_check = dispatcher_module.environment_is_locally_owned
+    calls = 0
+
+    def ownership_changes_after_preflight(registry_home, environment):
+        nonlocal calls
+        calls += 1
+        return calls == 1 and original_ownership_check(registry_home, environment)
+
+    monkeypatch.setattr(dispatcher_module, "environment_is_locally_owned", ownership_changes_after_preflight)
+
+    with pytest.raises(Exception, match="runtime ownership"):
+        dispatcher.recover_captured_launch(gui="GUI", name="Agent", apply=True, require_stopped=True)
+
+    assert calls >= 2
+    assert dispatcher.get_slot(gui="GUI", name="Agent")["current"] is None
+    assert dispatcher._row("SELECT status FROM dispatcher_pending_launches")["status"] == "pending"
 
 
 def test_continue_apply_recovers_exact_pending_association_then_resumes_it(tmp_path, monkeypatch):
@@ -223,7 +297,7 @@ def test_continue_rechecks_pending_reservation_before_apply(tmp_path, monkeypatc
     home, dispatcher, _session_id = _pending_claude(tmp_path, monkeypatch)
     original = DispatcherService.recover_captured_launch
 
-    def change_reservation(self, *, gui, name, apply=False, require_stopped=False):
+    def change_reservation(self, *, gui, name, apply=False, require_stopped=False, **expected):
         if apply:
             slot = dispatcher.get_slot(gui="GUI", name="Agent")
             pending = dispatcher.list_pending_launches()[0]
@@ -231,7 +305,7 @@ def test_continue_rechecks_pending_reservation_before_apply(tmp_path, monkeypatc
                 slot_id=slot["slot_id"], launch_id=pending["launch_id"], return_code=0,
                 outcome="claude_session_id_reserved", native_session_id=str(uuid.uuid4()),
             )
-        return original(self, gui=gui, name=name, apply=apply, require_stopped=require_stopped)
+        return original(self, gui=gui, name=name, apply=apply, require_stopped=require_stopped, **expected)
 
     monkeypatch.setattr(DispatcherService, "recover_captured_launch", change_reservation)
     monkeypatch.setattr("agent_continuity.dispatcher_cli._run_pane",
@@ -460,4 +534,4 @@ def test_release_version_metadata_is_consistent():
 
     module_root = Path(__file__).parents[1]
     package = tomllib.loads((module_root / "pyproject.toml").read_text(encoding="utf-8"))
-    assert package["project"]["version"] == __version__ == "2.5.2"
+    assert package["project"]["version"] == __version__ == "2.5.3"

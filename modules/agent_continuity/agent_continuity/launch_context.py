@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -71,6 +70,21 @@ VERIFIED_CAPABILITIES: dict[str, frozenset[str]] = {
 }
 
 
+def _directory_values(settings: Mapping[str, Any], primary: str, fallback: str) -> list[str]:
+    raw = settings.get(primary, settings.get(fallback, []))
+    if raw is None:
+        return []
+    paths = [raw] if isinstance(raw, str) else raw
+    unique: list[str] = []
+    seen: set[str] = set()
+    for path in paths:
+        value = str(path)
+        if value not in seen:
+            unique.append(value)
+            seen.add(value)
+    return unique
+
+
 def provider_settings_argv(provider: str, settings: Mapping[str, Any]) -> list[str]:
     """Encode already-validated settings for the same provider; never copy raw argv."""
     values: dict[str, Any] = dict(settings)
@@ -85,8 +99,8 @@ def provider_settings_argv(provider: str, settings: Mapping[str, Any]) -> list[s
             argv.extend(("--config", f"model_reasoning_effort={values['reasoning_effort']}"))
         if values.get("search"):
             argv.append("--search")
-        for path in values.get("add_dirs", values.get("additional_directories", [])):
-            argv.extend(("--add-dir", str(path)))
+        for path in _directory_values(values, "add_dirs", "additional_directories"):
+            argv.extend(("--add-dir", path))
         for key, option in (("enabled_features", "--enable"), ("disabled_features", "--disable")):
             for value in values.get(key, []):
                 argv.extend((option, str(value)))
@@ -101,19 +115,18 @@ def provider_settings_argv(provider: str, settings: Mapping[str, Any]) -> list[s
             key = next((candidate for candidate in keys.split() if values.get(candidate) is not None), None)
             if key:
                 argv.extend((option, str(values[key])))
-        for path in values.get("add_dirs", values.get("additional_directories", [])):
-            argv.extend(("--add-dir", str(path)))
+        for path in _directory_values(values, "add_dirs", "additional_directories"):
+            argv.extend(("--add-dir", path))
     elif provider == "agy":
-        mapped = {key: values[key] for key in ("model", "effort", "sandbox", "agent") if key in values}
-        directories = values.get("additional_directories", values.get("add_dirs"))
-        if directories:
-            mapped["additional_directories"] = directories
-        if "reasoning_effort" in values:
-            mapped["effort"] = values["reasoning_effort"]
-        if "provider_profile" in values:
-            mapped["agent"] = values["provider_profile"]
-        if mapped:
-            argv.extend(("--settings", json.dumps(mapped, ensure_ascii=False, separators=(",", ":"))))
+        for keys, option in (("model", "--model"), ("effort reasoning_effort", "--effort"),
+                             ("agent provider_profile", "--agent")):
+            key = next((candidate for candidate in keys.split() if values.get(candidate) is not None), None)
+            if key:
+                argv.extend((option, str(values[key])))
+        if values.get("sandbox") is True:
+            argv.append("--sandbox")
+        for path in _directory_values(values, "additional_directories", "add_dirs"):
+            argv.extend(("--add-dir", path))
     return argv
 
 

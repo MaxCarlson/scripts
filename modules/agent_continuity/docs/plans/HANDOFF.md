@@ -2,6 +2,8 @@
 
 ## Active Plan
 
+- [`20261201-llmd-v253-lifecycle-preflight/`](./20261201-llmd-v253-lifecycle-preflight/STATUS.md) — reconcile current AGY launch corrections and validate pending-session recovery and inherited workflow resources before state mutation.
+
 - [`20261201-llmd-workflow-resource-reliability/`](./20261201-llmd-workflow-resource-reliability/STATUS.md) — resolve workflow resources from the installed Toolkit bridge runtime, report accurate preflight status, and gate new-session initialization before launch reservation.
 
 - [`20261123-llmd-cli-v2-phases-1-2/`](./20261123-llmd-cli-v2-phases-1-2/STATUS.md) - LLMD v2 listing and registration; phases 3-4 deferred.

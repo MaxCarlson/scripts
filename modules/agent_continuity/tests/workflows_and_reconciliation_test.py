@@ -747,6 +747,65 @@ def test_end_to_end_workflow_delivery_transfer_handoff_and_reconcile_cli(tmp_pat
     assert portable_snapshot["workflow_custom_instruction_paths"] == [
         str(first_instruction.resolve()), str(second_instruction.resolve()),
     ]
+    from agent_continuity.dispatcher_cli import _add_instruction_preview
+
+    inherited_preview = {
+        "environment": {"id": source_slot["current"]["environment_id"], "runtime_kind": "windows"},
+        "cwd": str(tmp_path),
+    }
+    source_identity = ("codex", source_slot["current"]["environment_id"], "codex-new-1")
+    _add_instruction_preview(
+        d, inherited_preview, provider="agy", workflow_selection="hybrid", instruction_paths=(),
+        replacement_authorized=False, source_slot_id=source_slot["slot_id"], expected_source=source_identity,
+    )
+    inherited_instructions = inherited_preview["session_instructions"]
+    assert inherited_instructions["status"] == "ready"
+    assert [item["path"] for item in inherited_instructions["custom_files"]] == [
+        str(first_instruction.resolve()), str(second_instruction.resolve()),
+    ]
+    original_first_bytes = first_instruction.read_bytes()
+    first_instruction.write_bytes(b"changed before destination preview\n")
+    changed_preview = {
+        "environment": {"id": source_slot["current"]["environment_id"], "runtime_kind": "windows"},
+        "cwd": str(tmp_path),
+    }
+    _add_instruction_preview(
+        d, changed_preview, provider="agy", workflow_selection="hybrid", instruction_paths=(),
+        replacement_authorized=False, source_slot_id=source_slot["slot_id"], expected_source=source_identity,
+    )
+    assert changed_preview["session_instructions"]["status"] != "ready"
+    replacement_preview = {
+        "environment": {"id": source_slot["current"]["environment_id"], "runtime_kind": "windows"},
+        "cwd": str(tmp_path),
+    }
+    _add_instruction_preview(
+        d, replacement_preview, provider="agy", workflow_selection="hybrid",
+        instruction_paths=(str(first_instruction), str(second_instruction)),
+        replacement_authorized=True, source_slot_id=source_slot["slot_id"], expected_source=source_identity,
+    )
+    assert replacement_preview["session_instructions"]["status"] == "ready"
+    pending_count = d._row("SELECT COUNT(*) AS count FROM dispatcher_pending_launches WHERE status = 'pending'")["count"]
+    parser = build_parser()
+    class TtyStringIO(StringIO):
+        def isatty(self):
+            return True
+
+    try:
+        with pytest.raises(ContinuityError, match="Requested instruction resources"):
+            dispatch(parser.parse_args([
+                "-H", str(home), "start", "SrcGUI", "Worker One", "-p", "codex", "-N", "-a",
+            ]), parser, input_stream=StringIO(), output_stream=StringIO())
+        from agent_continuity.dispatcher_cli import _create_agent_after_exit
+
+        monkeypatch.setattr("agent_continuity.dispatcher_cli._ask_confirmation", lambda *_a, **_k: True)
+        with pytest.raises(ContinuityError, match="Requested instruction resources"):
+            _create_agent_after_exit(
+                d, source_slot,
+                input_stream=TtyStringIO(f"Worker Six\n1\n{tmp_path}\n"), output_stream=TtyStringIO(),
+            )
+    finally:
+        first_instruction.write_bytes(original_first_bytes)
+    assert d._row("SELECT COUNT(*) AS count FROM dispatcher_pending_launches WHERE status = 'pending'")["count"] == pending_count
     guarded_count = len(captured_argvs)
     with pytest.raises(ContinuityError, match="exact-session resume never replays"):
         dispatch(parser.parse_args([
@@ -779,7 +838,7 @@ def test_end_to_end_workflow_delivery_transfer_handoff_and_reconcile_cli(tmp_pat
     except ContinuityError as exc:
         pytest.fail(f"cross-provider workflow restore failed: {exc}; detail={exc.detail}")
     assert run_result == 0
-    assert selections == ["hybrid"] * 4
+    assert selections == ["hybrid"] * 6 + ["handoff"] * 2 + ["hybrid"]
     assert resource_content in " ".join(captured_argvs[-2])
     assert first_content in " ".join(captured_argvs[-2])
     assert second_content in " ".join(captured_argvs[-2])
