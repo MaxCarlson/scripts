@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -66,7 +65,7 @@ def _path_status(path: str, runtime_identity: Mapping[str, Any]) -> tuple[str, s
 VERIFIED_CAPABILITIES: dict[str, frozenset[str]] = {
     "codex": frozenset({"reasoning_effort", "filesystem", "approval", "search", "additional_directories",
                         "no_alt_screen", "no_daemon", "strict_config"}),
-    "agy": frozenset({"reasoning_effort", "additional_directories"}),
+    "agy": frozenset({"reasoning_effort", "additional_directories", "filesystem"}),
     "claude": frozenset({"reasoning_effort", "additional_directories"}),
 }
 
@@ -104,16 +103,15 @@ def provider_settings_argv(provider: str, settings: Mapping[str, Any]) -> list[s
         for path in values.get("add_dirs", values.get("additional_directories", [])):
             argv.extend(("--add-dir", str(path)))
     elif provider == "agy":
-        mapped = {key: values[key] for key in ("model", "effort", "sandbox", "agent") if key in values}
-        directories = values.get("additional_directories", values.get("add_dirs"))
-        if directories:
-            mapped["additional_directories"] = directories
-        if "reasoning_effort" in values:
-            mapped["effort"] = values["reasoning_effort"]
-        if "provider_profile" in values:
-            mapped["agent"] = values["provider_profile"]
-        if mapped:
-            argv.extend(("--settings", json.dumps(mapped, ensure_ascii=False, separators=(",", ":"))))
+        for keys, option in (("model", "--model"), ("effort reasoning_effort", "--effort"),
+                             ("agent provider_profile", "--agent")):
+            key = next((candidate for candidate in keys.split() if values.get(candidate) is not None), None)
+            if key:
+                argv.extend((option, str(values[key])))
+        if values.get("sandbox") is True:
+            argv.append("--sandbox")
+        for path in values.get("additional_directories", values.get("add_dirs", [])):
+            argv.extend(("--add-dir", str(path)))
     return argv
 
 

@@ -36,10 +36,16 @@ def test_attached_codex_short_values_are_validated_previewed_and_preserved() -> 
 
 
 def test_agy_managed_options_include_final_sandbox_and_json_settings() -> None:
-    settings = json.dumps({"model": "gemini", "effort": "high"})
+    settings = json.dumps({"model": "gemini"})
     args = ["--add-dir", "/work area", "--settings", settings, "--sandbox"]
     assert _validated_native_args("agy", args) == args
     assert _requested_permission_settings("agy", args) == {"--sandbox": True}
+
+
+@pytest.mark.parametrize("key", ["effort", "additional_directories", "sandbox", "agent"])
+def test_agy_rejects_cli_flags_as_json_settings(key: str) -> None:
+    with pytest.raises(ContinuityError, match="AGY --settings"):
+        _validated_native_args("agy", ["--settings", json.dumps({key: "value"})], allow_unknown=True)
 
 
 def test_generic_options_need_explicit_opt_in_and_remain_argv_tokens() -> None:

@@ -770,19 +770,16 @@ def _validate_agy_settings(value: str, *, allow_unknown: bool) -> dict[str, Any]
         raise ContinuityError(ErrorCode.INVALID_INPUT, "AGY --settings requires an inline JSON object, not a file path.") from exc
     if not isinstance(settings, dict):
         raise ContinuityError(ErrorCode.INVALID_INPUT, "AGY --settings requires an inline JSON object.")
-    allowed = {"model", "effort", "sandbox", "additional_directories", "agent"}
-    for key, setting in settings.items():
+    allowed = {"model"}
+    for key in settings:
         normalized = str(key).casefold()
+        cli_flags = {"effort": "--effort", "additional_directories": "--add-dir",
+                     "sandbox": "--sandbox", "agent": "--agent"}
+        if normalized in cli_flags:
+            raise ContinuityError(ErrorCode.INVALID_INPUT,
+                                  f"AGY --settings key {key!r} is not supported by LLMD; use {cli_flags[normalized]} instead.")
         if normalized not in allowed:
             _validate_managed_or_generic_key(str(key), allow_unknown=allow_unknown, source="AGY setting")
-        if normalized == "effort" and setting not in {"low", "medium", "high", "xhigh", "max"}:
-            raise ContinuityError(ErrorCode.INVALID_INPUT, f"Unsupported AGY effort {setting!r}.")
-        if normalized == "sandbox" and not isinstance(setting, bool):
-            raise ContinuityError(ErrorCode.INVALID_INPUT, "AGY settings sandbox value must be boolean.")
-        if normalized == "additional_directories" and (
-            not isinstance(setting, list) or not all(isinstance(path, str) and path for path in setting)
-        ):
-            raise ContinuityError(ErrorCode.INVALID_INPUT, "AGY additional_directories must be a list of nonempty paths.")
     return settings
 
 
@@ -907,7 +904,7 @@ def _validated_native_args(
             seen.add(config_identity)
         if kind == "settings":
             settings = _validate_agy_settings(value, allow_unknown=allow_unknown)
-            setting_kinds = {"model": "model", "effort": "effort", "sandbox": "sandbox", "agent": "profile"}
+            setting_kinds = {"model": "model"}
             for key in settings:
                 setting_kind = setting_kinds.get(key)
                 if setting_kind and setting_kind in seen:
@@ -1118,9 +1115,34 @@ def _safe_launch_settings(
             else:
                 safe.setdefault("configuration_keys", []).append(key)
         elif kind == "settings" and value:
-            settings = _validate_agy_settings(value, allow_unknown=allow_unknown)
-            mapping = {"model": "model", "effort": "reasoning_effort", "sandbox": "sandbox",
-                       "agent": "provider_profile", "additional_directories": "additional_directories"}
+            try:
+                settings = json.loads(value)
+            except json.JSONDecodeError as exc:
+                raise ContinuityError(ErrorCode.INVALID_INPUT, "AGY --settings requires an inline JSON object.") from exc
+            if not isinstance(settings, dict):
+                raise ContinuityError(ErrorCode.INVALID_INPUT, "AGY --settings requires an inline JSON object.")
+            legacy = {"effort", "additional_directories", "agent", "sandbox"}.intersection(settings)
+            if legacy:
+                # Historical launch records used these unsupported JSON keys. Preserve their requested intent
+                # for previews and translate at launch construction; never treat them as effective settings.
+                if "effort" in settings:
+                    if settings["effort"] not in {"low", "medium", "high", "xhigh", "max"}:
+                        raise ContinuityError(ErrorCode.INVALID_INPUT, "Unsupported historical AGY effort value.")
+                    safe["reasoning_effort"] = settings["effort"]
+                if "additional_directories" in settings:
+                    directories = settings["additional_directories"]
+                    if not isinstance(directories, list) or not all(isinstance(path, str) and path for path in directories):
+                        raise ContinuityError(ErrorCode.INVALID_INPUT, "Historical AGY directories must be nonempty paths.")
+                    safe["additional_directories"] = directories
+                if "agent" in settings:
+                    safe["provider_profile"] = settings["agent"]
+                if "sandbox" in settings:
+                    if not isinstance(settings["sandbox"], bool):
+                        raise ContinuityError(ErrorCode.INVALID_INPUT, "Historical AGY sandbox value is malformed.")
+                    safe["sandbox"] = settings["sandbox"]
+                settings = {key: setting for key, setting in settings.items() if key not in legacy}
+            settings = _validate_agy_settings(json.dumps(settings), allow_unknown=allow_unknown)
+            mapping = {"model": "model"}
             for key, setting in settings.items():
                 field = mapping.get(key)
                 if field:
@@ -1762,15 +1784,12 @@ def _portable_invocation(
                              if key_alias.get(key, key) not in explicit_keys}
         explicit_settings = _safe_launch_settings(destination_provider, native_args)
         if recorded.get("additional_directories"):
+            explicit_directories = explicit_settings.get("additional_directories", [])
             portable_settings["additional_directories"] = list(dict.fromkeys(
-                [*recorded["additional_directories"], *explicit_settings.get("additional_directories", [])]
+                path for path in recorded["additional_directories"] if path not in explicit_directories
             ))
         restored_args = provider_settings_argv(destination_provider, portable_settings)
-        if destination_provider == "agy" and restored_args:
-            parsed = json.loads(restored_args[1]) if restored_args[0] == "--settings" else {}
-            effective_args = _merge_agy_portable_settings(native_args, parsed)
-        else:
-            effective_args = [*native_args, *restored_args]
+        effective_args = [*native_args, *restored_args]
         restored_cwd = cwd_override or destination_record.get("effective_cwd")
         if fail_on_material_conflict:
             _validate_additional_directories(dispatcher, destination_provider, destination_environment_id, effective_args)
@@ -1942,11 +1961,7 @@ def _portable_invocation(
     if additional_directories:
         effective_settings["additional_directories"] = additional_directories
     portable_args = provider_settings_argv(destination_provider, effective_settings)
-    if destination_provider == "agy" and portable_args:
-        portable_settings = json.loads(portable_args[1]) if portable_args[0] == "--settings" else {}
-        merged_args = _merge_agy_portable_settings(native_args, portable_settings)
-    else:
-        merged_args = [*native_args, *portable_args]
+    merged_args = [*native_args, *portable_args]
     if portable.working_directory and not cwd_override:
         cwd_override = portable.working_directory
     if fail_on_material_conflict:
@@ -5269,6 +5284,12 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
             environment_id = environment.environment_id
             launch_environment_selector = environment_id if args.apply else environment_selector
             if args.apply:
+                if current:
+                    native_args, _portable_cwd, _portable_snapshot, _preview = _portable_invocation(
+                        dispatcher, slot=current_slot, destination_provider=args.provider,
+                        destination_environment_id=environment_id, destination_session_id=None,
+                        native_args=native_args, cwd_override=args.cwd, transition_source=None,
+                    )
                 new_preview = _new_launch_preview(
                     dispatcher, args.provider, environment_id,
                     args.cwd or _current_native_cwd(dispatcher, current), native_args,

@@ -830,8 +830,7 @@ def test_entrypoint_exact_session_contract_ownership_separation_and_grouped_clea
     assert pane_command[pane_command.index("--cwd") + 1] == str(work_dir)
     assert list(pane_command[-5:]) == ["--", "--model", "checkpoint-model", "--config", "model_reasoning_effort=high"]
     agy_args = provider_settings_argv("agy", {"model": "agy-model", "add_dirs": [str(work_dir)]})
-    assert agy_args[0] == "--settings"
-    assert json.loads(agy_args[1]) == {"model": "agy-model", "additional_directories": [str(work_dir)]}
+    assert agy_args == ["--model", "agy-model", "--add-dir", str(work_dir)]
     fail_closed_adapter = TerminalLauncherRestoreAdapter(
         backend=type("_NoopBackend", (), {"launch": lambda self, p: LaunchResult(LaunchStatus.SUBMITTED, "fake")})(),
         managed_store=tl_store,

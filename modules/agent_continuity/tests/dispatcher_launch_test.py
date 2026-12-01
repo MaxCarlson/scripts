@@ -474,14 +474,13 @@ def test_cross_provider_execution_preserves_portable_context_and_destination_pre
     if destination_provider in {"codex", "claude"}:
         assert argv[argv.index("--add-dir") + 1] == str(extra_root)
     else:
-        settings = json.loads(argv[argv.index("--settings") + 1])
-        assert settings["additional_directories"] == [str(extra_root)]
+        assert argv[argv.index("--add-dir") + 1] == str(extra_root)
     if destination_provider == "codex":
         assert "model_reasoning_effort=high" in argv
     elif destination_provider == "claude":
         assert argv[argv.index("--effort") + 1] == "high"
     else:
-        assert json.loads(argv[argv.index("--settings") + 1])["effort"] == "high"
+        assert argv[argv.index("--effort") + 1] == "high"
     saved_context = dispatcher.get_portable_launch_context(
         slot_id=selected["slot_id"], provider=destination_provider,
         environment_id=environment.environment_id,
@@ -503,9 +502,8 @@ def test_cross_provider_execution_preserves_portable_context_and_destination_pre
     roundtrip_argv, roundtrip_options = invoked[1]
     assert roundtrip_options["cwd"] == str(source_cwd)
     if source_provider == "agy":
-        roundtrip_settings = json.loads(roundtrip_argv[roundtrip_argv.index("--settings") + 1])
-        assert roundtrip_settings["model"] == "source-only-model"
-        assert roundtrip_settings["model"] != "destination-preferred-model"
+        assert roundtrip_argv[roundtrip_argv.index("--model") + 1] == "source-only-model"
+        assert "destination-preferred-model" not in roundtrip_argv
     else:
         assert "source-only-model" in roundtrip_argv
         assert "destination-preferred-model" not in roundtrip_argv
@@ -517,9 +515,8 @@ def test_cross_provider_execution_preserves_portable_context_and_destination_pre
         assert roundtrip_argv[roundtrip_argv.index("--effort") + 1] == "high"
         assert roundtrip_argv[roundtrip_argv.index("--add-dir") + 1] == str(extra_root)
     else:
-        roundtrip_settings = json.loads(roundtrip_argv[roundtrip_argv.index("--settings") + 1])
-        assert roundtrip_settings["effort"] == "high"
-        assert roundtrip_settings["additional_directories"] == [str(extra_root)]
+        assert roundtrip_argv[roundtrip_argv.index("--effort") + 1] == "high"
+        assert roundtrip_argv[roundtrip_argv.index("--add-dir") + 1] == str(extra_root)
 
     explicit_result = dispatch(parser.parse_args([
         "-H", str(dispatcher.home_dir), "continue", "-g", "AgentImprovement", "-n", "AgentPerf",
@@ -569,9 +566,8 @@ def test_review_and_return_execute_with_session_bound_portable_context(tmp_path,
         "-R", "Reviewer", "-p", "agy", "-a",
     ]), parser, input_stream=StringIO(""), output_stream=StringIO()) == 0
     assert len(invoked) == 1
-    review_settings = json.loads(invoked[0][0][invoked[0][0].index("--settings") + 1])
-    assert review_settings["effort"] == "high"
-    assert review_settings["additional_directories"] == [str(extra)]
+    assert invoked[0][0][invoked[0][0].index("--effort") + 1] == "high"
+    assert invoked[0][0][invoked[0][0].index("--add-dir") + 1] == str(extra)
     assert "implementer-model" not in invoked[0][0]
     reviewer = dispatcher.get_slot(gui="ReviewGUI", name="Reviewer")
     review_snapshot = dispatcher.get_portable_launch_context(

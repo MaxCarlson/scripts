@@ -22,6 +22,12 @@ def test_scripts_repository_ignores_singular_root_worktree_directory():
     assert result.returncode == 0
 
 
+def test_agy_portable_effort_and_directories_use_cli_flags():
+    assert provider_settings_argv("agy", {
+        "reasoning_effort": "medium", "additional_directories": [r"C:\work area\repo"],
+    }) == ["--effort", "medium", "--add-dir", r"C:\work area\repo"]
+
+
 def test_unsupported_setting_does_not_discard_portable_context(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -196,7 +202,9 @@ def test_all_six_directional_provider_pairs_preserve_portable_context_and_destin
         "--model", "m", "--config", "model_reasoning_effort=high",
     ]
     assert provider_settings_argv("codex", {"search": True}).count("--search") == 1
-    assert provider_settings_argv("agy", {"model": "m", "reasoning_effort": "high"})[0] == "--settings"
+    assert provider_settings_argv("agy", {"model": "m", "reasoning_effort": "high"}) == [
+        "--model", "m", "--effort", "high",
+    ]
     assert provider_settings_argv("claude", {"model": "m", "effort": "high"}) == [
         "--model", "m", "--effort", "high",
     ]
