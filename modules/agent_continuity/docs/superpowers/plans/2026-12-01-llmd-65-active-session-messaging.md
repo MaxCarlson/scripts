@@ -100,5 +100,6 @@
 
 - [x] Run the four messaging test files with xdist at the authorized validator maximum of four workers: **59 passed**. The boundary supports at most four workers; the planned 20-worker run is not available through this interface.
 - [ ] Run the full `agent_continuity` suite, scoped Ruff, and diff hygiene. Latest changed-path consumer selection: **33 passed** across store, transport, and CLI files with four verified workers; receipt `C:\llmd57\.scratch\llmd65-contract-validation\llmtk-20261202T005932-44728916d8434ad289bf6d3b315d6e0c-c8ampbt3`. The earlier broader CLI/messaging selection's two stream-capture failures also reproduce on clean baseline `db576324b3587fa9045ed256121dc5db6dd676c9`; assertions remain unchanged.
+- [x] Run the dedicated recipient-resolution regression on the published implementation: **7 passed** serially at commit `9dd3a58284a2f3debdf8c5ba9411214bc911628f`; receipt `C:\llmd57\.scratch\llmd65-contract-validation\llmtk-20261202T010240-d260ea97ffec43d1961820c1c427fd34-1urra0nf`.
 - [ ] Exercise disposable CLI-to-managed-recipient flow with simulated providers; classify every native provider as qualified/unavailable separately.
 - [ ] Review task-only diff; commit and push only the LLMD-65 feature branch. Native provider transports remain simulation-only pending Agent #6/Agent-Environment contracts and live authorization.
