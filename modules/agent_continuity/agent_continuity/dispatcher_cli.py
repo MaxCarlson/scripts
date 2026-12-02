@@ -3216,6 +3216,7 @@ def _run_pane_locked(
             slot_id=slot_id, launch_id=launch_id, return_code=0, outcome="normal_exit",
             detail="Claude exited cleanly; exact transcript evidence is checked separately.",
             native_session_id=session_id,
+            terminal_launch_id=terminal_record.get("launch_id") if terminal_record else None,
         )
         claude_launch_outcome_recorded = True
     if provider == "claude" and launch_id:
@@ -3259,6 +3260,7 @@ def _run_pane_locked(
                 slot_id=slot_id, launch_id=launch_id, return_code=result.returncode,
                 outcome="normal_exit" if result.returncode == 0 else "nonzero_exit",
                 session_identity=(provider, environment_id, session_id) if session_id else None,
+                terminal_launch_id=terminal_record.get("launch_id") if terminal_record else None,
             )
         except ContinuityError as exc:
             output_stream.write(exit_summary + "\n")
