@@ -288,7 +288,7 @@
 - [x] Verify cwd/worktree provenance via the exact terminal launch ID and authoritative existing terminal launch record.
 - [x] Complete scripts_help (72 passed, 1 environment-dependent skip), terminal_launcher (79 passed), and all 39 agent_continuity files (692 passed, 4 failed), with the managed Toolkit boundary. Ruff, version consistency, registry coverage, import provenance, and diff hygiene were checked.
 - [x] Classify the two additional full-suite failures on both the candidate and clean `origin/main`: workflow launcher test assumes the Toolkit bridge is unavailable, and workspace ownership test times out waiting on its guarded relay. Both exact selectors failed on both trees. The two stream-capture timeout parameter cases remain the previously documented baseline failures; no unchanged rerun was made.
-- [ ] Publish only the isolated integration feature branch after final review. No main merge, install, hook activation or live provider use.
+- [x] Publish only the isolated integration feature branch after final review. Checkpoint `99ebd0870ce31bafb8653fd46f7fde0e98808389` is pushed and independently verified; no main merge, install, hook activation or live provider use.
 
 ### Correctness follow-up — 2026-12-02
 

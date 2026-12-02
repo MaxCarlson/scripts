@@ -13,5 +13,5 @@
 - [x] Run applicable full `agent_continuity`, `terminal_launcher`, and `scripts_help` validation through the approved boundary; classify only evidence-backed baseline or runner failures. `agent_continuity` is 692 passed/4 baseline failures; terminal launcher 79 passed; scripts_help 72 passed/1 environment-dependent skip. Exact matched baseline receipts and the two previously documented stream timeout cases are recorded in STATUS.
 - [x] Run scoped Ruff/static checks, version/help checks, import provenance, and diff hygiene. One test import-order issue was corrected, then Ruff and that test passed.
 - [x] Update the existing LLMD v2.1 STATUS/checklist with Rev 1.1 integration evidence while retaining historical entries.
-- [ ] Review task-only diff; commit and push this isolated candidate branch; verify remote SHA using normal Git.
-- [ ] Report offline-qualified capabilities, provider gates, remaining C10 items, receipt paths, and independent AGY-first review readiness.
+- [x] Review the task-only diff, commit and push the isolated candidate branch, and verify the remote SHA using normal Git (`99ebd0870ce31bafb8653fd46f7fde0e98808389`).
+- [x] Report offline-qualified capabilities, provider gates, remaining C10 items, receipt paths, and independent AGY-first review readiness.
