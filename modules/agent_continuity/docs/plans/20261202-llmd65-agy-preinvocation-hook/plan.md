@@ -57,4 +57,4 @@ Keep provider payload parsing and exact-current-recipient resolution in `agent_c
 
 - [x] Publish the exact command template, Antigravity configuration fragment, registry resolution contract, timeout and rollback/distribution boundary.
 - [x] Run focused new and adjacent existing messaging transport tests; preserve Toolkit receipts and baseline comparison.
-- [ ] Review task-only diff, commit and push this branch.
+- [x] Review task-only diff, commit and push this branch.
