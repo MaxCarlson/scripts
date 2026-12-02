@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -127,6 +128,30 @@ def test_provider_boundary_atomically_claims_only_exact_slot_identity(tmp_path: 
     assert other.message_id not in {item.message_id for item in queued}
     assert "first" not in repr(queued[0])
     assert store.queued_deliveries_for_slot(_recipient(slot_id="slot-1")) == []
+    assert store.claim_recipient(
+        queued[0].message_id, queued[0].recipient_id, expected_snapshot=queued[0].snapshot
+    ) is None
+
+
+def test_stale_activation_backlog_does_not_hide_current_recipient_messages(tmp_path: Path) -> None:
+    store = MessageStore(tmp_path)
+    stale = [
+        store.enqueue(
+            f"stale-{index}",
+            [replace(_recipient(), activation_id=f"old-activation-{index}", activation_sequence=index + 2)],
+        )
+        for index in range(12)
+    ]
+    current = store.enqueue("current", [_recipient()])
+
+    deliveries = store.queued_deliveries_for_slot(_recipient(), limit=1)
+
+    assert len(deliveries) == 1
+    assert deliveries[0].message_id == current.message_id
+    assert all(
+        store.get_message(message.message_id).recipients[0].status is DeliveryStatus.QUEUED
+        for message in stale
+    )
 
 
 def test_concurrent_provider_boundary_queries_create_one_exact_claim(tmp_path: Path) -> None:
@@ -196,14 +221,41 @@ def test_delivery_outcomes_are_attempt_correlated_and_uncertainty_is_terminal(tm
     finished = store.finish_attempt(
         attempt.attempt_id,
         TransportOutcome.UNCERTAIN,
-        detail="response timed out after: status boundary",
+        detail="response timed out after: status\n boundary",
     )
 
     assert finished.outcome is TransportOutcome.UNCERTAIN
     assert store.get_message(message.message_id).recipients[0].status is DeliveryStatus.UNCERTAIN
     assert store.claim_recipient(message.message_id, recipient_id, expected_snapshot=_recipient()) is None
     assert len(store.list_attempts(recipient_id)) == 1
-    assert "status boundary" not in store.list_attempts(recipient_id)[0].detail
+    assert store.list_attempts(recipient_id)[0].detail == "transport diagnostic omitted"
+
+
+@pytest.mark.parametrize(
+    ("body", "detail"),
+    [
+        ("secret line\nwith normalized whitespace", "provider echoed secret line with normalized whitespace"),
+        ("long-secret-" * 50, "provider echoed " + "long-secret-" * 50),
+    ],
+)
+def test_provider_details_cannot_leak_multiline_or_truncated_message_bodies(
+    tmp_path: Path, body: str, detail: str
+) -> None:
+    store = MessageStore(tmp_path)
+    message = store.enqueue(body, [_recipient()])
+    recipient = message.recipients[0]
+    attempt = store.claim_recipient(
+        message.message_id, recipient.recipient_id, expected_snapshot=recipient.snapshot
+    )
+    assert attempt is not None
+
+    store.finish_attempt(attempt.attempt_id, TransportOutcome.UNCERTAIN, detail=detail)
+
+    saved_detail = store.list_attempts(recipient.recipient_id)[0].detail or ""
+    normalized_body = " ".join(body.split())
+    assert body not in saved_detail
+    assert normalized_body not in saved_detail
+    assert saved_detail == "transport diagnostic omitted"
 
 
 def test_acknowledgement_requires_delivered_attempt_and_provider_evidence(tmp_path: Path) -> None:
@@ -246,6 +298,46 @@ def test_abandoned_process_claim_recovers_as_uncertain_not_queued(tmp_path: Path
     assert len(recovered) == 1
     assert recovered[0].outcome is TransportOutcome.UNCERTAIN
     assert MessageStore(tmp_path).get_message(message.message_id).recipients[0].status is DeliveryStatus.UNCERTAIN
+
+
+def test_expired_live_claim_recovers_uncertain_without_retry_and_accepts_same_attempt_late_receipt(
+    tmp_path: Path,
+) -> None:
+    created = datetime.now(UTC)
+    store = MessageStore(tmp_path)
+    message = store.enqueue("late receipt", [_recipient()], ttl_seconds=3600, now=created)
+    recipient = message.recipients[0]
+    attempt = store.claim_recipient(
+        message.message_id, recipient.recipient_id, expected_snapshot=recipient.snapshot, now=created
+    )
+    assert attempt is not None and attempt.claim_expires_at is not None
+    store.cancel_message(message.message_id, now=created + timedelta(seconds=1))
+    assert store.get_message(message.message_id).recipients[0].status is DeliveryStatus.DELIVERING
+
+    assert store.recover_abandoned_claims(now=attempt.claim_expires_at - timedelta(seconds=1)) == []
+    assert store.get_message(message.message_id).recipients[0].status is DeliveryStatus.DELIVERING
+
+    deadline = attempt.claim_expires_at + timedelta(seconds=1)
+    recovered = store.recover_abandoned_claims(now=deadline)
+
+    assert [item.attempt_id for item in recovered] == [attempt.attempt_id]
+    assert recovered[0].outcome is TransportOutcome.UNCERTAIN
+    assert store.get_message(message.message_id).recipients[0].status is DeliveryStatus.UNCERTAIN
+    assert store.claim_recipient(
+        message.message_id, recipient.recipient_id, expected_snapshot=recipient.snapshot, now=deadline
+    ) is None
+    assert store.recover_abandoned_claims(now=deadline + timedelta(seconds=1)) == []
+    with pytest.raises(ValueError, match="stale or already finalized"):
+        store.finish_attempt(attempt.attempt_id, TransportOutcome.UNCERTAIN, now=deadline + timedelta(seconds=2))
+
+    late = store.finish_attempt(
+        attempt.attempt_id, TransportOutcome.DELIVERED, now=deadline + timedelta(seconds=3)
+    )
+    assert late.outcome is TransportOutcome.DELIVERED
+    assert store.get_message(message.message_id).recipients[0].status is DeliveryStatus.DELIVERED
+    with pytest.raises(ValueError, match="stale or already finalized"):
+        store.finish_attempt(attempt.attempt_id, TransportOutcome.DELIVERED)
+    assert len(store.list_attempts(recipient.recipient_id)) == 1
 
 
 def test_broadcast_recipient_outcomes_remain_independent(tmp_path: Path) -> None:

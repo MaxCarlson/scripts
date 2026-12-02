@@ -26,6 +26,19 @@ MAX_BODY_BYTES = 16 * 1024
 MAX_TTL_SECONDS = 7 * 24 * 60 * 60
 _STORE_SCHEMA_VERSION = 2
 CLAIM_LEASE_SECONDS = 60
+_DELIVERY_CANDIDATE_PAGE_SIZE = 64
+SAFE_DELIVERY_DETAILS = frozenset(
+    {
+        "recipient_identity_changed_before_injection",
+        "claim_expired_before_injection",
+        "agy_provider_consumption_unconfirmed",
+        "transport_result_uncertain",
+        "provider_rejected_request",
+        "provider_acknowledged",
+        "claim_deadline_elapsed",
+        "owner_process_unverifiable",
+    }
+)
 
 
 class DeliveryStatus(StrEnum):
@@ -629,39 +642,57 @@ class MessageStore:
         owner_start_token = _current_owner_start_token()
         with self._transaction() as connection:
             self._expire_due(connection, current)
-            rows = connection.execute(
-                """SELECT r.message_id, r.recipient_id, r.snapshot_json, r.status, m.expires_at,
-                          m.content_sha256, m.body
-                   FROM message_recipients r JOIN messages m USING (message_id)
-                   WHERE r.slot_id = ? AND r.status = ? AND m.expires_at > ?
-                   ORDER BY m.created_at, m.message_id, r.recipient_id LIMIT ?""",
-                (recipient.slot_id, DeliveryStatus.QUEUED.value, _timestamp(current), limit * 8),
-            ).fetchall()
             deliveries: list[QueuedDelivery] = []
-            for row in rows:
-                saved = RecipientSnapshot.from_json(row["snapshot_json"])
-                if not same_recipient_identity(saved, recipient):
-                    continue
-                attempt = self._claim_row(connection, row, recipient, current, owner_start_token)
-                if attempt is None:
-                    continue
-                deliveries.append(
-                    QueuedDelivery(
-                        message_id=row["message_id"],
-                        recipient_id=row["recipient_id"],
-                        snapshot=recipient,
-                        expires_at=_parse_timestamp(row["expires_at"]),
-                        claim_id=attempt.attempt_id,
-                        claim_expires_at=min(
-                            current + timedelta(seconds=CLAIM_LEASE_SECONDS),
-                            _parse_timestamp(row["expires_at"]),
-                        ),
-                        content_sha256=row["content_sha256"],
-                        body=row["body"],
-                    )
-                )
-                if len(deliveries) >= limit:
+            after: tuple[str, str, str] | None = None
+            while len(deliveries) < limit:
+                after_clause = ""
+                parameters: list[object] = [
+                    recipient.slot_id,
+                    DeliveryStatus.QUEUED.value,
+                    _timestamp(current),
+                ]
+                if after is not None:
+                    after_clause = "AND (m.created_at, m.message_id, r.recipient_id) > (?, ?, ?)"
+                    parameters.extend(after)
+                parameters.append(_DELIVERY_CANDIDATE_PAGE_SIZE)
+                rows = connection.execute(
+                    f"""SELECT r.message_id, r.recipient_id, r.snapshot_json, r.status, m.created_at,
+                              m.expires_at, m.content_sha256, m.body
+                       FROM message_recipients r JOIN messages m USING (message_id)
+                       WHERE r.slot_id = ? AND r.status = ? AND m.expires_at > ? {after_clause}
+                       ORDER BY m.created_at, m.message_id, r.recipient_id LIMIT ?""",
+                    parameters,
+                ).fetchall()
+                if not rows:
                     break
+                for row in rows:
+                    after = (row["created_at"], row["message_id"], row["recipient_id"])
+                    try:
+                        saved = RecipientSnapshot.from_json(row["snapshot_json"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if not same_recipient_identity(saved, recipient):
+                        continue
+                    attempt = self._claim_row(connection, row, recipient, current, owner_start_token)
+                    if attempt is None:
+                        continue
+                    deliveries.append(
+                        QueuedDelivery(
+                            message_id=row["message_id"],
+                            recipient_id=row["recipient_id"],
+                            snapshot=recipient,
+                            expires_at=_parse_timestamp(row["expires_at"]),
+                            claim_id=attempt.attempt_id,
+                            claim_expires_at=min(
+                                current + timedelta(seconds=CLAIM_LEASE_SECONDS),
+                                _parse_timestamp(row["expires_at"]),
+                            ),
+                            content_sha256=row["content_sha256"],
+                            body=row["body"],
+                        )
+                    )
+                    if len(deliveries) >= limit:
+                        break
             return deliveries
 
     def claim_recipient(
@@ -754,7 +785,7 @@ class MessageStore:
                 raise KeyError("Delivery attempt not found.")
             if row["outcome"] is not None or row["status"] != DeliveryStatus.DELIVERING.value or row["current_attempt_id"] != attempt_id:
                 raise ValueError("Delivery claim is stale or already finalized.")
-            safe_detail = self._safe_detail(detail, row["body"])
+            safe_detail = self._safe_detail(detail)
             connection.execute(
                 "UPDATE delivery_attempts SET outcome = ?, finished_at = ?, detail = ? WHERE attempt_id = ? AND outcome IS NULL",
                 (TransportOutcome.FAILED.value, _timestamp(released_at), safe_detail, attempt_id),
@@ -790,29 +821,57 @@ class MessageStore:
             ).fetchone()
             if row is None:
                 raise KeyError("Delivery attempt not found.")
-            if row["outcome"] is not None or row["status"] != DeliveryStatus.DELIVERING.value or row["current_attempt_id"] != attempt_id:
+            normal_completion = (
+                row["outcome"] is None
+                and row["status"] == DeliveryStatus.DELIVERING.value
+                and row["current_attempt_id"] == attempt_id
+            )
+            late_completion = (
+                row["outcome"] == TransportOutcome.UNCERTAIN.value
+                and row["status"] == DeliveryStatus.UNCERTAIN.value
+                and row["current_attempt_id"] == attempt_id
+                and row["detail"] == "claim_deadline_elapsed"
+                and resolved_outcome is not TransportOutcome.UNCERTAIN
+                and int(row["owner_pid"]) == os.getpid()
+                and _process_start_token(os.getpid()) == row["owner_start_token"]
+            )
+            if not normal_completion and not late_completion:
                 raise ValueError("Delivery attempt is stale or already finalized.")
-            safe_detail = self._safe_detail(detail, row["body"])
+            safe_detail = self._safe_detail(detail)
             state = DeliveryStatus(resolved_outcome.value)
-            connection.execute(
-                "UPDATE delivery_attempts SET outcome = ?, finished_at = ?, detail = ? WHERE attempt_id = ? AND outcome IS NULL",
-                (resolved_outcome.value, _timestamp(finished), safe_detail, attempt_id),
-            )
-            connection.execute(
-                "UPDATE message_recipients SET status = ?, updated_at = ? WHERE current_attempt_id = ? AND status = ?",
-                (state.value, _timestamp(finished), attempt_id, DeliveryStatus.DELIVERING.value),
-            )
+            if normal_completion:
+                attempt_update = connection.execute(
+                    "UPDATE delivery_attempts SET outcome = ?, finished_at = ?, detail = ? WHERE attempt_id = ? AND outcome IS NULL",
+                    (resolved_outcome.value, _timestamp(finished), safe_detail, attempt_id),
+                )
+                recipient_update = connection.execute(
+                    "UPDATE message_recipients SET status = ?, updated_at = ? WHERE current_attempt_id = ? AND status = ?",
+                    (state.value, _timestamp(finished), attempt_id, DeliveryStatus.DELIVERING.value),
+                )
+            else:
+                attempt_update = connection.execute(
+                    "UPDATE delivery_attempts SET outcome = ?, finished_at = ?, detail = ? "
+                    "WHERE attempt_id = ? AND outcome = ? AND detail = 'claim_deadline_elapsed'",
+                    (resolved_outcome.value, _timestamp(finished), safe_detail, attempt_id, TransportOutcome.UNCERTAIN.value),
+                )
+                recipient_update = connection.execute(
+                    "UPDATE message_recipients SET status = ?, updated_at = ? "
+                    "WHERE current_attempt_id = ? AND status = ?",
+                    (state.value, _timestamp(finished), attempt_id, DeliveryStatus.UNCERTAIN.value),
+                )
+            if attempt_update.rowcount != 1 or recipient_update.rowcount != 1:
+                raise RuntimeError("Delivery attempt and recipient state changed during finalization.")
             final = connection.execute("SELECT * FROM delivery_attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
             return self._attempt_from_row(final)
 
     @staticmethod
-    def _safe_detail(detail: str | None, body: str) -> str | None:
+    def _safe_detail(detail: str | None) -> str | None:
         if detail is None:
             return None
-        safe = " ".join(str(detail).replace("\x00", "").split())[:240]
-        if body:
-            safe = safe.replace(body, "[message content redacted]")
-        return safe or None
+        # Do not normalize provider text and then attempt substring redaction:
+        # whitespace and truncation make that check incomplete. Persist only
+        # internal, bounded reason categories.
+        return detail if isinstance(detail, str) and detail in SAFE_DELIVERY_DETAILS else "transport diagnostic omitted"
 
     def acknowledge_recipient(
         self, recipient_id: str, acknowledgement_id: str, *, now: datetime | None = None
@@ -831,7 +890,7 @@ class MessageStore:
                 return
             if row["status"] != DeliveryStatus.DELIVERED.value or not row["current_attempt_id"]:
                 raise ValueError("Only a delivered recipient can be acknowledged.")
-            detail = self._safe_detail(f"provider acknowledgement: {acknowledgement_id}", "")
+            detail = self._safe_detail("provider_acknowledged")
             connection.execute(
                 "UPDATE delivery_attempts SET outcome = ?, finished_at = ?, detail = ? WHERE attempt_id = ? AND outcome = ?",
                 (
@@ -872,7 +931,7 @@ class MessageStore:
         return self.get_message(message_id)
 
     def recover_abandoned_claims(self, *, now: datetime | None = None) -> list[DeliveryAttempt]:
-        """Convert claims whose exact owner process is gone/unknown into terminal uncertainty."""
+        """Bound in-flight claims by their lease without automatically retrying injection."""
         recovered_at = _as_utc(now)
         recovered: list[DeliveryAttempt] = []
         with self._transaction() as connection:
@@ -884,10 +943,18 @@ class MessageStore:
                 (DeliveryStatus.DELIVERING.value,),
             ).fetchall()
             for row in rows:
-                current_token = _process_start_token(int(row["owner_pid"]))
-                if current_token is not None and current_token == row["owner_start_token"]:
+                if row["current_attempt_id"] != row["attempt_id"]:
                     continue
-                detail = "Delivery owner is no longer verifiably active; outcome is uncertain."
+                current_token = _process_start_token(int(row["owner_pid"]))
+                owner_is_active = current_token is not None and current_token == row["owner_start_token"]
+                lease_deadline = (
+                    _parse_timestamp(row["claim_expires_at"])
+                    if row["claim_expires_at"]
+                    else _parse_timestamp(row["started_at"]) + timedelta(seconds=CLAIM_LEASE_SECONDS)
+                )
+                if owner_is_active and recovered_at < lease_deadline:
+                    continue
+                detail = "claim_deadline_elapsed" if owner_is_active else "owner_process_unverifiable"
                 connection.execute(
                     "UPDATE delivery_attempts SET outcome = ?, finished_at = ?, detail = ? "
                     "WHERE attempt_id = ? AND outcome IS NULL",

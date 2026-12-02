@@ -46,7 +46,7 @@
 - Create: `agent_continuity/messaging.py`
 - Test: `tests/dispatcher_messaging_store_test.py`
 
-**Interfaces:** `MessageStore(home_dir)` provides `create_message`, `list_messages`, `cancel_message`, `claim_recipient(expected_snapshot=...)`, `queued_deliveries_for_slot(exact_snapshot, limit=...)`, `finish_attempt`, and `recover_abandoned_claims`; typed immutable `Message`, activation-bound `RecipientSnapshot`, opaque bounded `QueuedDelivery` claims, `DeliveryAttempt`, and `TransportOutcome` models make states explicit.
+**Interfaces:** `MessageStore(home_dir)` provides `create_message`, `list_messages`, `cancel_message`, `claim_recipient(expected_snapshot=...)`, `queued_deliveries_for_slot(exact_snapshot, limit=...)`, `finish_attempt`, and `recover_abandoned_claims`; typed immutable `Message`, activation-bound `RecipientSnapshot`, opaque bounded `QueuedDelivery` claims, `DeliveryAttempt`, and `TransportOutcome` models make states explicit. Both claim functions are alternate atomic claim entrypoints: `queued_deliveries_for_slot` returns rows already claimed, and consumers must use the returned `claim_id` rather than call `claim_recipient` again.
 
 - [x] Write tests for bounded UTF-8 content, idempotency, TTL, cancellation, status transitions, concurrent claims, partial fan-out, crash uncertainty, and content redaction.
 - [x] Run focused tests to confirm expected failures before implementation, then implement the sidecar SQLite schema and transaction methods without changing dispatcher schema v4.
@@ -101,5 +101,7 @@
 - [x] Run the four messaging test files with xdist at the authorized validator maximum of four workers: **59 passed**. The boundary supports at most four workers; the planned 20-worker run is not available through this interface.
 - [ ] Run the full `agent_continuity` suite, scoped Ruff, and diff hygiene. Latest changed-path consumer selection: **33 passed** across store, transport, and CLI files with four verified workers; receipt `C:\llmd57\.scratch\llmd65-contract-validation\llmtk-20261202T005932-44728916d8434ad289bf6d3b315d6e0c-c8ampbt3`. The earlier broader CLI/messaging selection's two stream-capture failures also reproduce on clean baseline `db576324b3587fa9045ed256121dc5db6dd676c9`; assertions remain unchanged.
 - [x] Run the dedicated recipient-resolution regression on the published implementation: **7 passed** serially at commit `9dd3a58284a2f3debdf8c5ba9411214bc911628f`; receipt `C:\llmd57\.scratch\llmd65-contract-validation\llmtk-20261202T010240-d260ea97ffec43d1961820c1c427fd34-1urra0nf`.
-- [ ] Exercise disposable CLI-to-managed-recipient flow with simulated providers; classify every native provider as qualified/unavailable separately.
+- [x] Exercise disposable CLI-to-managed-recipient flow with a guarded simulated transport; native provider delivery remains unqualified/unavailable.
+- [x] Bound expired live-owner claims as uncertain without retry; permit only a conclusive receipt from the same exact owner process to resolve that same lease-expired attempt.
+- [x] Redact attempt diagnostics using bounded internal categories and include activation ID/sequence in preview-to-apply identity comparisons.
 - [ ] Review task-only diff; commit and push only the LLMD-65 feature branch. Native provider transports remain simulation-only pending Agent #6/Agent-Environment contracts and live authorization.

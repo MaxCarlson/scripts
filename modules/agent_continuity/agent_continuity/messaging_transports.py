@@ -162,22 +162,22 @@ def consume_agy_preinvocation(
         delivery = deliveries[0]
         try:
             revalidate_message_recipient(dispatcher, recipient)
-        except Exception as exc:
+        except Exception:
             store.release_claim_before_injection(
                 delivery.claim_id,
-                detail=f"exact recipient changed before AGY injection ({type(exc).__name__})",
+                detail="recipient_identity_changed_before_injection",
             )
             return None
         if datetime.now(UTC) >= delivery.claim_expires_at:
             store.release_claim_before_injection(
                 delivery.claim_id,
-                detail="AGY injection claim expired before payload creation",
+                detail="claim_expired_before_injection",
             )
             return None
         attempt = store.finish_attempt(
             delivery.claim_id,
             TransportOutcome.UNCERTAIN,
-            detail="AGY injectSteps response does not confirm provider consumption",
+            detail="agy_provider_consumption_unconfirmed",
         )
         if attempt.outcome is not TransportOutcome.UNCERTAIN:
             raise RuntimeError("AGY message claim did not remain explicitly uncertain.")
@@ -271,10 +271,10 @@ def deliver_one(
                 revalidate(dispatcher, recipient.snapshot)
                 if attempt.claim_expires_at is not None and datetime.now(UTC) >= attempt.claim_expires_at:
                     raise ValueError("delivery claim expired before provider request")
-            except Exception as exc:
+            except Exception:
                 store.release_claim_before_injection(
                     attempt.attempt_id,
-                    detail=f"exact recipient changed after claim and before provider request ({type(exc).__name__})",
+                    detail="recipient_identity_changed_before_injection",
                 )
                 return None
     if attempt is None:
@@ -290,9 +290,9 @@ def deliver_one(
             detail=receipt.detail,
             acknowledgement_id=receipt.acknowledgement_id,
         )
-    except Exception as exc:
+    except Exception:
         return store.finish_attempt(
             attempt.attempt_id,
             TransportOutcome.UNCERTAIN,
-            detail=f"transport outcome uncertain ({type(exc).__name__})",
+            detail="transport_result_uncertain",
         )

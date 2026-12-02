@@ -206,7 +206,7 @@ def _recipient_identities(recipients: Any) -> tuple[tuple[object, ...], ...]:
             row.gui_id, row.slot_id, row.agent_name, row.agent_number, row.environment_id,
             row.runtime_kind, row.provider, row.native_session_id, row.terminal_session_id,
             row.terminal_launch_id, row.provider_process_pid, row.provider_process_started_ns,
-            row.provider_process_precision_ns,
+              row.provider_process_precision_ns, row.activation_id, row.activation_sequence,
         )
         for row in recipients
     )

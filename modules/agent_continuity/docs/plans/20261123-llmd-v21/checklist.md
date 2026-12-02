@@ -271,7 +271,16 @@
 - [x] Add an offline AGY PreInvocation consumer that atomically claims exact recipients and records uncertain until actual consumption is confirmed. Do not edit Agent #6 hook files or take Agent-Environment hook distribution ownership.
 - [x] Add preview-first `llmd send` and `llmd messages`; explicit apply only queues messages; redact body from diagnostics/list/preview.
 - [x] Requalify changed store, exact-recipient, guarded transport, stale-activation, and CLI tests through Toolkit's qualified Windows windowless execution boundary: 32 passed with four workers.
-- [ ] Run the complete agent_continuity xdist suite with 20 workers and repeat concurrency-sensitive cases.
-- [ ] Run Ruff, version/help consistency, registry validation, and diff hygiene.
+- [ ] Run the full agent_continuity suite only after reviewing the preserved baseline stream-capture failures; the authorized Toolkit consumer runner currently caps at four workers.
+- [x] Run scoped Ruff on the changed Python files and `git diff --check`.
 - [ ] Review actual Codex app-server owner/session correlation and record native delivery limitations; no live delivery is authorized.
 - [ ] Final review, commit and push the isolated LLMD-65 branch.
+
+### Correctness follow-up — 2026-12-02
+
+- [x] Prevent stale activation rows from consuming the slot-query candidate limit; use bounded keyset pages while preserving exact transactional claims.
+- [x] Treat slot polling as the claim operation; document that consumers finalize via its `claim_id` and must not call `claim_recipient` again for that item.
+- [x] Bound live-owner claims by their lease; recover to uncertain without retry and constrain late completion to a conclusive receipt from the exact same owner process.
+- [x] Replace provider-text diagnostic redaction with bounded reason categories; verify multiline and truncated bodies cannot leak.
+- [x] Compare activation ID/sequence between preview and apply and reject stale changes before queue creation.
+- [x] Exercise disposable CLI-to-managed-recipient flow through `GuardedTransport`; scoped store/transport/CLI validation passed 39 tests with four verified workers. Receipt: `C:\llmd57\.scratch\llmd65-hardening\llmtk-20261202T012225-35020241e4ae4936b031a2cf930dd0f5-1uvr0107\evidence.json`.

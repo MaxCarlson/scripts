@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import uuid
+from dataclasses import replace
+from datetime import UTC, datetime
 from io import StringIO
 from types import SimpleNamespace
 
+import pytest
+
+from agent_continuity.dispatcher import DispatcherService
 from agent_continuity.dispatcher_cli import build_parser, dispatch
 from agent_continuity.messaging import MessageStore, RecipientSnapshot
 from agent_continuity.messaging_cli import handle_messaging_command
+from agent_continuity.messaging_transports import DeliveryReceipt, GuardedTransport, deliver_one
+from agent_continuity.runtime_discovery import EvidenceAvailability, MatchStatus, ProcessIdentity, ProcessLiveness
 
 
 def _recipient() -> RecipientSnapshot:
@@ -68,6 +76,83 @@ def test_send_apply_queues_content_once_but_never_invokes_transport(tmp_path, mo
     assert messages[0].body is None
     assert MessageStore(home).get_message(messages[0].message_id).body == body
     assert "queued only" in output.getvalue()
+
+
+def test_send_apply_rejects_activation_change_after_preview(tmp_path, monkeypatch) -> None:
+    import agent_continuity.messaging_cli as messaging_cli
+
+    dispatcher = SimpleNamespace(home_dir=tmp_path / "llmd")
+    original = _recipient()
+    changed = replace(original, activation_id="activation-2", activation_sequence=2)
+    resolutions = iter((original, changed))
+    monkeypatch.setattr(
+        messaging_cli,
+        "resolve_message_recipients",
+        lambda _dispatcher, _selection: SimpleNamespace(recipients=(next(resolutions),), excluded=()),
+    )
+    args = build_parser().parse_args(["send", "-g", "Research", "-M", "payload", "-a"])
+
+    with pytest.raises(ValueError, match="identities changed after preview"):
+        handle_messaging_command(args, dispatcher, stream=StringIO())
+
+    assert not (dispatcher.home_dir / "messages.sqlite3").exists()
+
+
+def test_cli_queues_actual_managed_recipient_for_guarded_delivery(tmp_path, monkeypatch) -> None:
+    import agent_continuity.dispatcher_cli as dispatcher_cli
+
+    home = tmp_path / "llmd-home"
+    dispatcher = DispatcherService(home_dir=home)
+    dispatcher.create_gui("Research", apply=True)
+    dispatcher.create_slot(gui="Research", name="builder", apply=True)
+    dispatcher.attach_session(gui="Research", name="builder", provider="codex", session_id="thread-cli", apply=True)
+    slot = dispatcher.get_slot(gui="Research", name="builder")
+    activation = slot["current"]
+    dispatcher.record_terminal_launch(
+        {
+            "launch_id": "cli-launch",
+            "terminal_session_id": str(uuid.uuid4()),
+            "slot_id": slot["slot_id"],
+            "slot_name": "builder",
+            "gui_id": slot["gui_id"],
+            "gui_alias": "Research",
+            "provider": "codex",
+            "native_session_id": "thread-cli",
+            "environment_id": activation["environment_id"],
+            "launch_started_at": datetime.now(UTC).isoformat(),
+            "status": "running",
+        }
+    )
+    observation = SimpleNamespace(
+        captured_at=datetime.now(UTC),
+        process_liveness=ProcessLiveness.RUNNING,
+        process_session_match=MatchStatus.EXACT,
+        process_availability=EvidenceAvailability.COMPLETE,
+        identity_conflict=False,
+        evidence_conflict=False,
+        management=None,
+        processes=(SimpleNamespace(identity=ProcessIdentity(808, 123456, 0)),),
+    )
+    dispatcher.observe_runtime_sessions = lambda requests: {key: observation for key in requests}
+    dispatcher.observe_runtime_session = lambda *_args, **_kwargs: observation
+    monkeypatch.setattr(dispatcher_cli, "DispatcherService", lambda **_kwargs: dispatcher)
+    parser = build_parser()
+    args = parser.parse_args(["-H", str(home), "send", "-g", "Research", "-M", "guarded CLI delivery", "-a"])
+    output = StringIO()
+
+    assert dispatch(args, parser, input_stream=StringIO(), output_stream=output) == 0
+    queued = MessageStore(home).list_messages()[0]
+    target = queued.recipients[0]
+    assert target.snapshot.activation_id == activation["activation_id"]
+
+    transport = GuardedTransport(DeliveryReceipt(outcome="delivered", detail="simulated provider acceptance"))
+    result = deliver_one(
+        MessageStore(home), dispatcher, queued.message_id, target.recipient_id, transport
+    )
+
+    assert result is not None and result.outcome.value == "delivered"
+    assert len(transport.calls) == 1
+    assert "queued: 1 exact recipient(s)" in output.getvalue()
 
 
 def test_messages_list_redacts_body_show_is_explicit_and_cancel_defaults_to_preview(tmp_path) -> None:
