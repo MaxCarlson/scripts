@@ -20,3 +20,10 @@
 - [x] Update the existing LLMD v2.1 STATUS/checklist with Rev 1.1 integration evidence while retaining historical entries.
 - [x] Review the task-only diff, commit and push the isolated candidate branch, and verify the remote SHA using normal Git (`99ebd0870ce31bafb8653fd46f7fde0e98808389`).
 - [x] Report offline-qualified capabilities, provider gates, remaining C10 items, receipt paths, and independent AGY-first review readiness.
+
+## Residual corrective handoff — 2026-12-02
+
+- [x] Reproduce expiry recovery during transport return through `deliver_one()` and return only the same persisted uncertain attempt without retrying finalization or delivery.
+- [x] Cover the pre-injection recovery/release race and propagate unrelated SQLite finalization errors.
+- [x] Isolate the recognized-Toolkit-launcher test's import-unavailable branch; retain production resolver behavior and importable-bridge coverage.
+- [x] Run the four focused regressions and all three affected test files through Toolkit's approved serial consumer boundary; **64 passed**. Exact receipts and prior full-suite limitations are in STATUS.

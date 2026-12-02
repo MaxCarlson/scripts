@@ -229,6 +229,25 @@ class GuardedTransport:
         return self.receipt
 
 
+def _recovered_uncertain_attempt(store: MessageStore, attempt: DeliveryAttempt) -> DeliveryAttempt | None:
+    """Return only this claim's persisted terminal uncertainty after a recovery race."""
+    return next(
+        (
+            current
+            for current in store.list_attempts(attempt.recipient_id)
+            if current.attempt_id == attempt.attempt_id and current.outcome is TransportOutcome.UNCERTAIN
+        ),
+        None,
+    )
+
+
+def _is_stale_claim_error(error: ValueError) -> bool:
+    return str(error) in {
+        "Delivery attempt is stale or already finalized.",
+        "Delivery claim is stale or already finalized.",
+    }
+
+
 def deliver_one(
     store: MessageStore,
     dispatcher: Any,
@@ -272,10 +291,18 @@ def deliver_one(
                 if attempt.claim_expires_at is not None and datetime.now(UTC) >= attempt.claim_expires_at:
                     raise ValueError("delivery claim expired before provider request")
             except Exception:
-                store.release_claim_before_injection(
-                    attempt.attempt_id,
-                    detail="recipient_identity_changed_before_injection",
-                )
+                try:
+                    store.release_claim_before_injection(
+                        attempt.attempt_id,
+                        detail="recipient_identity_changed_before_injection",
+                    )
+                except ValueError as exc:
+                    if not _is_stale_claim_error(exc):
+                        raise
+                    recovered = _recovered_uncertain_attempt(store, attempt)
+                    if recovered is None:
+                        raise
+                    return recovered
                 return None
     if attempt is None:
         return None
@@ -298,15 +325,21 @@ def deliver_one(
     try:
         with _mutation_lock(dispatcher.home_dir):
             revalidate(dispatcher, recipient.snapshot)
-            return store.finish_attempt(
-                attempt.attempt_id,
-                outcome,
-                detail=detail,
-                acknowledgement_id=acknowledgement_id,
-            )
     except Exception:
+        outcome = TransportOutcome.UNCERTAIN
+        detail = "recipient_identity_changed_during_injection"
+        acknowledgement_id = None
+    try:
         return store.finish_attempt(
             attempt.attempt_id,
-            TransportOutcome.UNCERTAIN,
-            detail="recipient_identity_changed_during_injection",
+            outcome,
+            detail=detail,
+            acknowledgement_id=acknowledgement_id,
         )
+    except ValueError as exc:
+        if not _is_stale_claim_error(exc):
+            raise
+        recovered = _recovered_uncertain_attempt(store, attempt)
+        if recovered is None:
+            raise
+        return recovered

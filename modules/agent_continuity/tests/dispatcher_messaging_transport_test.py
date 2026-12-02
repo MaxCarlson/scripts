@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import sqlite3
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from threading import Event
 from types import SimpleNamespace
 
@@ -213,6 +214,121 @@ def test_uncertain_delivery_is_terminal_and_never_retried(tmp_path) -> None:
     assert store.get_message(message.message_id).recipients[0].status is DeliveryStatus.UNCERTAIN
     assert deliver_one(store, dispatcher, message.message_id, recipient_id, Uncertain(), revalidate=lambda *_: None) is None
     assert len(store.list_attempts(recipient_id)) == 1
+
+
+def test_recovery_during_transport_returns_existing_uncertainty_without_refinalizing(tmp_path) -> None:
+    store = MessageStore(tmp_path)
+    message = store.enqueue("recover before uncertain return", [_recipient()])
+    recipient_id = message.recipients[0].recipient_id
+    dispatcher = _Dispatcher()
+    dispatcher.home_dir = tmp_path
+    finish_calls = 0
+    original_finish = store.finish_attempt
+
+    def track_finish(*args, **kwargs):
+        nonlocal finish_calls
+        finish_calls += 1
+        return original_finish(*args, **kwargs)
+
+    store.finish_attempt = track_finish
+
+    class RecoverThenReturnUncertain:
+        def __init__(self):
+            self.calls = 0
+
+        def capability(self, _recipient):
+            return TransportCapability(True, "guarded_recovery_race")
+
+        def deliver(self, *_args, **_kwargs):
+            self.calls += 1
+            claimed = store.list_attempts(recipient_id)[0]
+            assert claimed.claim_expires_at is not None
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                recovered = pool.submit(
+                    store.recover_abandoned_claims,
+                    now=claimed.claim_expires_at + timedelta(seconds=1),
+                ).result(timeout=5)
+            assert len(recovered) == 1
+            return DeliveryReceipt(TransportOutcome.UNCERTAIN, "late transport result")
+
+    transport = RecoverThenReturnUncertain()
+    attempt = deliver_one(
+        store, dispatcher, message.message_id, recipient_id, transport,
+        revalidate=lambda *_: None,
+    )
+
+    assert attempt is not None and attempt.outcome is TransportOutcome.UNCERTAIN
+    assert attempt.detail == "claim_deadline_elapsed"
+    assert finish_calls == 1
+    assert transport.calls == 1
+    assert len(store.list_attempts(recipient_id)) == 1
+    assert store.get_message(message.message_id).recipients[0].status is DeliveryStatus.UNCERTAIN
+    assert deliver_one(
+        store, dispatcher, message.message_id, recipient_id, transport,
+        revalidate=lambda *_: None,
+    ) is None
+    assert transport.calls == 1
+
+
+def test_recovery_before_injection_is_returned_when_claim_release_loses_race(tmp_path) -> None:
+    store = MessageStore(tmp_path)
+    message = store.enqueue("recover before injection", [_recipient()])
+    recipient_id = message.recipients[0].recipient_id
+    dispatcher = _Dispatcher()
+    dispatcher.home_dir = tmp_path
+    checks = 0
+    transport = GuardedTransport(DeliveryReceipt(TransportOutcome.DELIVERED, "guarded_acceptance"))
+
+    def recover_then_reject_second_validation(*_args):
+        nonlocal checks
+        checks += 1
+        if checks == 2:
+            claimed = store.list_attempts(recipient_id)[0]
+            assert claimed.claim_expires_at is not None
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                recovered = pool.submit(
+                    store.recover_abandoned_claims,
+                    now=claimed.claim_expires_at + timedelta(seconds=1),
+                ).result(timeout=5)
+            assert len(recovered) == 1
+            raise ValueError("recipient changed before injection")
+
+    attempt = deliver_one(
+        store, dispatcher, message.message_id, recipient_id, transport,
+        revalidate=recover_then_reject_second_validation,
+    )
+
+    assert attempt is not None and attempt.outcome is TransportOutcome.UNCERTAIN
+    assert attempt.detail == "claim_deadline_elapsed"
+    assert not transport.calls
+    assert len(store.list_attempts(recipient_id)) == 1
+    assert store.get_message(message.message_id).recipients[0].status is DeliveryStatus.UNCERTAIN
+
+
+def test_unrelated_persistence_error_during_finalization_propagates(tmp_path) -> None:
+    store = MessageStore(tmp_path)
+    message = store.enqueue("preserve persistence failure", [_recipient()])
+    recipient_id = message.recipients[0].recipient_id
+    dispatcher = _Dispatcher()
+    dispatcher.home_dir = tmp_path
+    finalization_calls = 0
+
+    def fail_finalization(*_args, **_kwargs):
+        nonlocal finalization_calls
+        finalization_calls += 1
+        raise sqlite3.OperationalError("guarded storage failure")
+
+    store.finish_attempt = fail_finalization
+    transport = GuardedTransport(DeliveryReceipt(TransportOutcome.UNCERTAIN, "guarded_uncertainty"))
+
+    with pytest.raises(sqlite3.OperationalError, match="guarded storage failure"):
+        deliver_one(
+            store, dispatcher, message.message_id, recipient_id, transport,
+            revalidate=lambda *_: None,
+        )
+
+    assert finalization_calls == 1
+    assert len(transport.calls) == 1
 
 
 def test_unsupported_transport_does_not_claim_or_start_delivery(tmp_path) -> None:
