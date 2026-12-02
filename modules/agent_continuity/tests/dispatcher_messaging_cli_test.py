@@ -16,6 +16,7 @@ def _recipient() -> RecipientSnapshot:
         environment_id="env-1", runtime_kind="windows", provider="codex", native_session_id="thread-1",
         terminal_session_id="terminal-1", terminal_launch_id="launch-1", provider_process_pid=123,
         provider_process_started_ns=456, provider_process_precision_ns=0,
+        activation_id="activation-1", activation_sequence=1,
         observed_at="2026-12-01T18:00:00Z",
     )
 

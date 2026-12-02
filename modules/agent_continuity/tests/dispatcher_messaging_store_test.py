@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -27,6 +28,8 @@ def _recipient(*, slot_id: str = "slot-1", session_id: str = "thread-1") -> Reci
         native_session_id=session_id,
         terminal_session_id="terminal-1",
         terminal_launch_id="launch-1",
+        activation_id="activation-1",
+        activation_sequence=1,
         provider_process_pid=1234,
         provider_process_started_ns=1700000000000000000,
         provider_process_precision_ns=0,
@@ -47,6 +50,25 @@ def test_message_survives_store_reopen_with_exact_recipient_snapshot(tmp_path: P
     assert message.recipients[0].status is DeliveryStatus.QUEUED
     assert message.expires_at == now + timedelta(seconds=300)
     assert reopened.database_path == tmp_path / "messages.sqlite3"
+
+
+def test_schema_v1_inbox_migrates_claim_deadline_without_losing_messages(tmp_path: Path) -> None:
+    store = MessageStore(tmp_path)
+    message = store.enqueue("preserve across schema migration", [_recipient()])
+    with sqlite3.connect(store.database_path) as connection:
+        connection.execute("ALTER TABLE delivery_attempts DROP COLUMN claim_expires_at")
+        connection.execute("UPDATE messaging_metadata SET value = '1' WHERE key = 'schema_version'")
+
+    migrated = MessageStore(tmp_path)
+
+    assert migrated.get_message(message.message_id).body == "preserve across schema migration"
+    with sqlite3.connect(store.database_path) as connection:
+        version = connection.execute(
+            "SELECT value FROM messaging_metadata WHERE key = 'schema_version'"
+        ).fetchone()[0]
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(delivery_attempts)")}
+    assert version == "2"
+    assert "claim_expires_at" in columns
 
 
 def test_idempotency_key_deduplicates_only_identical_request(tmp_path: Path) -> None:
@@ -76,7 +98,9 @@ def test_concurrent_claimers_create_exactly_one_delivery_attempt(tmp_path: Path)
     recipient_id = message.recipients[0].recipient_id
 
     def claim():
-        return MessageStore(tmp_path).claim_recipient(message.message_id, recipient_id)
+        return MessageStore(tmp_path).claim_recipient(
+            message.message_id, recipient_id, expected_snapshot=_recipient()
+        )
 
     with ThreadPoolExecutor(max_workers=12) as pool:
         claims = list(pool.map(lambda _: claim(), range(12)))
@@ -87,19 +111,51 @@ def test_concurrent_claimers_create_exactly_one_delivery_attempt(tmp_path: Path)
     assert store.get_message(message.message_id).recipients[0].status is DeliveryStatus.DELIVERING
 
 
-def test_provider_boundary_can_query_exact_slot_queue_without_listing_other_recipients(tmp_path: Path) -> None:
+def test_provider_boundary_atomically_claims_only_exact_slot_identity(tmp_path: Path) -> None:
     store = MessageStore(tmp_path)
     first = store.enqueue("first", [_recipient(slot_id="slot-1")])
     other = store.enqueue("other", [_recipient(slot_id="slot-2")])
 
-    queued = store.queued_deliveries_for_slot("slot-1")
+    queued = store.queued_deliveries_for_slot(_recipient(slot_id="slot-1"))
 
     assert [(item.message_id, item.recipient_id) for item in queued] == [
         (first.message_id, first.recipients[0].recipient_id),
     ]
     assert queued[0].body == "first"
+    assert queued[0].claim_id
+    assert queued[0].claim_expires_at > datetime.now(UTC)
     assert other.message_id not in {item.message_id for item in queued}
     assert "first" not in repr(queued[0])
+    assert store.queued_deliveries_for_slot(_recipient(slot_id="slot-1")) == []
+
+
+def test_concurrent_provider_boundary_queries_create_one_exact_claim(tmp_path: Path) -> None:
+    store = MessageStore(tmp_path)
+    message = store.enqueue("single boundary claim", [_recipient()])
+
+    def claim():
+        return MessageStore(tmp_path).queued_deliveries_for_slot(_recipient())
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        results = list(pool.map(lambda _: claim(), range(12)))
+
+    claims = [delivery for result in results for delivery in result]
+    assert len(claims) == 1
+    assert claims[0].message_id == message.message_id
+    assert claims[0].claim_id
+    assert store.get_message(message.message_id).recipients[0].status is DeliveryStatus.DELIVERING
+
+
+def test_claim_requires_exact_persisted_recipient_snapshot(tmp_path: Path) -> None:
+    store = MessageStore(tmp_path)
+    message = store.enqueue("identity-bound", [_recipient()])
+
+    assert store.claim_recipient(
+        message.message_id,
+        message.recipients[0].recipient_id,
+        expected_snapshot=_recipient(session_id="stale-thread"),
+    ) is None
+    assert store.get_message(message.message_id).recipients[0].status is DeliveryStatus.QUEUED
 
 
 def test_expired_and_cancelled_recipients_cannot_be_claimed(tmp_path: Path) -> None:
@@ -109,11 +165,14 @@ def test_expired_and_cancelled_recipients_cannot_be_claimed(tmp_path: Path) -> N
     cancelled = store.enqueue("do not deliver", [_recipient(slot_id="slot-2")], now=now)
 
     assert store.claim_recipient(
-        expired.message_id, expired.recipients[0].recipient_id, now=now + timedelta(seconds=2)
+        expired.message_id, expired.recipients[0].recipient_id, expected_snapshot=_recipient(),
+        now=now + timedelta(seconds=2)
     ) is None
     assert store.get_message(expired.message_id).recipients[0].status is DeliveryStatus.EXPIRED
     store.cancel_message(cancelled.message_id, now=now)
-    assert store.claim_recipient(cancelled.message_id, cancelled.recipients[0].recipient_id) is None
+    assert store.claim_recipient(
+        cancelled.message_id, cancelled.recipients[0].recipient_id, expected_snapshot=_recipient(slot_id="slot-2")
+    ) is None
     assert store.get_message(cancelled.message_id).recipients[0].status is DeliveryStatus.CANCELLED
 
 
@@ -131,7 +190,7 @@ def test_delivery_outcomes_are_attempt_correlated_and_uncertainty_is_terminal(tm
     store = MessageStore(tmp_path)
     message = store.enqueue("status boundary", [_recipient()])
     recipient_id = message.recipients[0].recipient_id
-    attempt = store.claim_recipient(message.message_id, recipient_id)
+    attempt = store.claim_recipient(message.message_id, recipient_id, expected_snapshot=_recipient())
     assert attempt is not None
 
     finished = store.finish_attempt(
@@ -142,7 +201,7 @@ def test_delivery_outcomes_are_attempt_correlated_and_uncertainty_is_terminal(tm
 
     assert finished.outcome is TransportOutcome.UNCERTAIN
     assert store.get_message(message.message_id).recipients[0].status is DeliveryStatus.UNCERTAIN
-    assert store.claim_recipient(message.message_id, recipient_id) is None
+    assert store.claim_recipient(message.message_id, recipient_id, expected_snapshot=_recipient()) is None
     assert len(store.list_attempts(recipient_id)) == 1
     assert "status boundary" not in store.list_attempts(recipient_id)[0].detail
 
@@ -151,7 +210,7 @@ def test_acknowledgement_requires_delivered_attempt_and_provider_evidence(tmp_pa
     store = MessageStore(tmp_path)
     message = store.enqueue("receipt boundary", [_recipient()])
     recipient = message.recipients[0]
-    attempt = store.claim_recipient(message.message_id, recipient.recipient_id)
+    attempt = store.claim_recipient(message.message_id, recipient.recipient_id, expected_snapshot=_recipient())
     assert attempt is not None
 
     with pytest.raises(ValueError, match="provider acknowledgement"):
@@ -169,7 +228,7 @@ def test_abandoned_process_claim_recovers_as_uncertain_not_queued(tmp_path: Path
     recipient_id = message.recipients[0].recipient_id
     code = (
         "import os, sys; from agent_continuity.messaging import MessageStore; "
-        "s=MessageStore(sys.argv[1]); a=s.claim_recipient(sys.argv[2], sys.argv[3]); "
+        "s=MessageStore(sys.argv[1]); a=s.claim_recipient(sys.argv[2], sys.argv[3], expected_snapshot=s.get_message(sys.argv[2]).recipients[0].snapshot); "
         "assert a is not None; os._exit(0)"
     )
     child = subprocess.run(
@@ -196,7 +255,7 @@ def test_broadcast_recipient_outcomes_remain_independent(tmp_path: Path) -> None
         [_recipient(slot_id="slot-1", session_id="session-1"), _recipient(slot_id="slot-2", session_id="session-2")],
     )
     first, second = message.recipients
-    attempt = store.claim_recipient(message.message_id, first.recipient_id)
+    attempt = store.claim_recipient(message.message_id, first.recipient_id, expected_snapshot=first.snapshot)
     assert attempt is not None
     store.finish_attempt(attempt.attempt_id, TransportOutcome.DELIVERED)
 

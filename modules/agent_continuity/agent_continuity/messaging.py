@@ -24,7 +24,8 @@ from pathlib import Path
 
 MAX_BODY_BYTES = 16 * 1024
 MAX_TTL_SECONDS = 7 * 24 * 60 * 60
-_STORE_SCHEMA_VERSION = 1
+_STORE_SCHEMA_VERSION = 2
+CLAIM_LEASE_SECONDS = 60
 
 
 class DeliveryStatus(StrEnum):
@@ -92,6 +93,8 @@ class RecipientSnapshot:
     provider_process_started_ns: int
     provider_process_precision_ns: int
     observed_at: str
+    activation_id: str | None = None
+    activation_sequence: int | None = None
 
     def __post_init__(self) -> None:
         required = (
@@ -111,6 +114,16 @@ class RecipientSnapshot:
             raise ValueError("A recipient snapshot requires complete GUI, slot, environment, runtime, provider, session, terminal, and observation identity.")
         if isinstance(self.agent_number, bool) or not isinstance(self.agent_number, int) or self.agent_number < 1:
             raise ValueError("A recipient snapshot requires a positive LLMD agent number.")
+        if (self.activation_id is None) != (self.activation_sequence is None):
+            raise ValueError("A recipient snapshot activation requires both ID and sequence evidence.")
+        if self.activation_id is not None and (
+            not isinstance(self.activation_id, str)
+            or not self.activation_id.strip()
+            or isinstance(self.activation_sequence, bool)
+            or not isinstance(self.activation_sequence, int)
+            or self.activation_sequence < 1
+        ):
+            raise ValueError("A recipient snapshot activation identity must be exact and positive.")
         if (
             isinstance(self.provider_process_pid, bool)
             or isinstance(self.provider_process_started_ns, bool)
@@ -138,6 +151,8 @@ class RecipientSnapshot:
                 "native_session_id": self.native_session_id,
                 "terminal_session_id": self.terminal_session_id,
                 "terminal_launch_id": self.terminal_launch_id,
+                "activation_id": self.activation_id,
+                "activation_sequence": self.activation_sequence,
                 "provider_process_pid": self.provider_process_pid,
                 "provider_process_started_ns": self.provider_process_started_ns,
                 "provider_process_precision_ns": self.provider_process_precision_ns,
@@ -179,6 +194,7 @@ class DeliveryAttempt:
     recipient_id: str
     outcome: TransportOutcome | None
     started_at: datetime
+    claim_expires_at: datetime | None
     finished_at: datetime | None
     detail: str | None
     body: str | None = field(default=None, repr=False)
@@ -193,6 +209,8 @@ class QueuedDelivery:
     recipient_id: str
     snapshot: RecipientSnapshot
     expires_at: datetime
+    claim_id: str
+    claim_expires_at: datetime
     content_sha256: str
     body: str = field(repr=False)
 
@@ -263,6 +281,55 @@ def _process_start_token(pid: int) -> str | None:
         return None
 
 
+def _current_owner_start_token() -> str:
+    try:
+        token = _process_start_token(os.getpid())
+    except (OSError, AttributeError, ctypes.ArgumentError):
+        token = None
+    if token is None:
+        raise RuntimeError("Delivery owner process identity is unavailable; no attempt was claimed.")
+    return token
+
+
+def same_recipient_identity(left: RecipientSnapshot, right: RecipientSnapshot) -> bool:
+    """Compare immutable destination evidence while ignoring capture timestamp only."""
+    return (
+        left.gui_id,
+        left.gui_alias,
+        left.slot_id,
+        left.agent_name,
+        left.agent_number,
+        left.environment_id,
+        left.runtime_kind,
+        left.provider,
+        left.native_session_id,
+        left.terminal_session_id,
+        left.terminal_launch_id,
+        left.activation_id,
+        left.activation_sequence,
+        left.provider_process_pid,
+        left.provider_process_started_ns,
+        left.provider_process_precision_ns,
+    ) == (
+        right.gui_id,
+        right.gui_alias,
+        right.slot_id,
+        right.agent_name,
+        right.agent_number,
+        right.environment_id,
+        right.runtime_kind,
+        right.provider,
+        right.native_session_id,
+        right.terminal_session_id,
+        right.terminal_launch_id,
+        right.activation_id,
+        right.activation_sequence,
+        right.provider_process_pid,
+        right.provider_process_started_ns,
+        right.provider_process_precision_ns,
+    )
+
+
 class MessageStore:
     """Cross-process durable queue with exclusive, no-retry delivery claims."""
 
@@ -306,6 +373,11 @@ class MessageStore:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS messaging_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
             )
+            current = connection.execute(
+                "SELECT value FROM messaging_metadata WHERE key = 'schema_version'"
+            ).fetchone()
+            if current is not None and int(current[0]) not in {1, _STORE_SCHEMA_VERSION}:
+                raise RuntimeError("Unsupported LLMD message inbox schema; preserve the inbox and upgrade LLMD.")
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS messages (
                     message_id TEXT PRIMARY KEY,
@@ -339,6 +411,7 @@ class MessageStore:
                     owner_pid INTEGER NOT NULL,
                     owner_start_token TEXT,
                     started_at TEXT NOT NULL,
+                    claim_expires_at TEXT,
                     finished_at TEXT,
                     detail TEXT
                 )"""
@@ -349,13 +422,12 @@ class MessageStore:
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_delivery_attempt_recipient ON delivery_attempts(recipient_id, started_at)"
             )
-            current = connection.execute(
-                "SELECT value FROM messaging_metadata WHERE key = 'schema_version'"
-            ).fetchone()
-            if current is not None and int(current[0]) != _STORE_SCHEMA_VERSION:
-                raise RuntimeError("Unsupported LLMD message inbox schema; preserve the inbox and upgrade LLMD.")
+            columns = {row["name"] for row in connection.execute("PRAGMA table_info(delivery_attempts)")}
+            if "claim_expires_at" not in columns:
+                connection.execute("ALTER TABLE delivery_attempts ADD COLUMN claim_expires_at TEXT")
             connection.execute(
-                "INSERT OR IGNORE INTO messaging_metadata(key, value) VALUES ('schema_version', ?)",
+                "INSERT INTO messaging_metadata(key, value) VALUES ('schema_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (str(_STORE_SCHEMA_VERSION),),
             )
 
@@ -401,6 +473,8 @@ class MessageStore:
         for recipient in recipients:
             if not isinstance(recipient, RecipientSnapshot):
                 raise ValueError("Recipients must be exact LLMD identity snapshots.")
+            if recipient.activation_id is None or recipient.activation_sequence is None:
+                raise ValueError("Recipients require exact activation ID and sequence evidence.")
             key = (recipient.slot_id, recipient.provider, recipient.environment_id, recipient.native_session_id)
             if key in unique:
                 raise ValueError("A message cannot contain the same exact session more than once.")
@@ -528,6 +602,7 @@ class MessageStore:
             recipient_id=row["recipient_id"],
             outcome=TransportOutcome(row["outcome"]) if row["outcome"] else None,
             started_at=_parse_timestamp(row["started_at"]),
+            claim_expires_at=_parse_timestamp(row["claim_expires_at"]) if row["claim_expires_at"] else None,
             finished_at=_parse_timestamp(row["finished_at"]) if row["finished_at"] else None,
             detail=row["detail"],
             body=body,
@@ -543,44 +618,64 @@ class MessageStore:
             return [self._attempt_from_row(row) for row in rows]
 
     def queued_deliveries_for_slot(
-        self, slot_id: str, *, now: datetime | None = None
+        self, recipient: RecipientSnapshot, *, now: datetime | None = None, limit: int = 1
     ) -> list[QueuedDelivery]:
-        """Read queued items for one authoritative slot; adapters still revalidate each snapshot."""
-        if not isinstance(slot_id, str) or not slot_id.strip():
-            raise ValueError("An exact slot ID is required to inspect queued delivery items.")
+        """Atomically claim queued items matching one full immutable recipient identity."""
+        if not isinstance(recipient, RecipientSnapshot) or not recipient.activation_id:
+            raise ValueError("An exact activation-bound recipient snapshot is required to claim queued delivery items.")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 32:
+            raise ValueError("Queued delivery claim limit must be between 1 and 32.")
         current = _as_utc(now)
+        owner_start_token = _current_owner_start_token()
         with self._transaction() as connection:
             self._expire_due(connection, current)
             rows = connection.execute(
-                """SELECT r.message_id, r.recipient_id, r.snapshot_json, m.expires_at,
+                """SELECT r.message_id, r.recipient_id, r.snapshot_json, r.status, m.expires_at,
                           m.content_sha256, m.body
                    FROM message_recipients r JOIN messages m USING (message_id)
                    WHERE r.slot_id = ? AND r.status = ? AND m.expires_at > ?
-                   ORDER BY m.created_at, m.message_id, r.recipient_id""",
-                (slot_id, DeliveryStatus.QUEUED.value, _timestamp(current)),
+                   ORDER BY m.created_at, m.message_id, r.recipient_id LIMIT ?""",
+                (recipient.slot_id, DeliveryStatus.QUEUED.value, _timestamp(current), limit * 8),
             ).fetchall()
-            return [
-                QueuedDelivery(
-                    message_id=row["message_id"],
-                    recipient_id=row["recipient_id"],
-                    snapshot=RecipientSnapshot.from_json(row["snapshot_json"]),
-                    expires_at=_parse_timestamp(row["expires_at"]),
-                    content_sha256=row["content_sha256"],
-                    body=row["body"],
+            deliveries: list[QueuedDelivery] = []
+            for row in rows:
+                saved = RecipientSnapshot.from_json(row["snapshot_json"])
+                if not same_recipient_identity(saved, recipient):
+                    continue
+                attempt = self._claim_row(connection, row, recipient, current, owner_start_token)
+                if attempt is None:
+                    continue
+                deliveries.append(
+                    QueuedDelivery(
+                        message_id=row["message_id"],
+                        recipient_id=row["recipient_id"],
+                        snapshot=recipient,
+                        expires_at=_parse_timestamp(row["expires_at"]),
+                        claim_id=attempt.attempt_id,
+                        claim_expires_at=min(
+                            current + timedelta(seconds=CLAIM_LEASE_SECONDS),
+                            _parse_timestamp(row["expires_at"]),
+                        ),
+                        content_sha256=row["content_sha256"],
+                        body=row["body"],
+                    )
                 )
-                for row in rows
-            ]
+                if len(deliveries) >= limit:
+                    break
+            return deliveries
 
     def claim_recipient(
-        self, message_id: str, recipient_id: str, *, now: datetime | None = None
+        self,
+        message_id: str,
+        recipient_id: str,
+        *,
+        expected_snapshot: RecipientSnapshot,
+        now: datetime | None = None,
     ) -> DeliveryAttempt | None:
         claimed_at = _as_utc(now)
-        try:
-            owner_start_token = _process_start_token(os.getpid())
-        except (OSError, AttributeError, ctypes.ArgumentError):
-            owner_start_token = None
-        if owner_start_token is None:
-            raise RuntimeError("Delivery owner process identity is unavailable; no attempt was claimed.")
+        if not isinstance(expected_snapshot, RecipientSnapshot) or not expected_snapshot.activation_id:
+            raise ValueError("An exact activation-bound recipient snapshot is required to claim delivery.")
+        owner_start_token = _current_owner_start_token()
         with self._transaction() as connection:
             row = connection.execute(
                 """SELECT r.*, m.body, m.expires_at FROM message_recipients r
@@ -590,38 +685,84 @@ class MessageStore:
             ).fetchone()
             if row is None or row["status"] != DeliveryStatus.QUEUED.value:
                 return None
+            if not same_recipient_identity(RecipientSnapshot.from_json(row["snapshot_json"]), expected_snapshot):
+                return None
             if claimed_at >= _parse_timestamp(row["expires_at"]):
                 connection.execute(
                     "UPDATE message_recipients SET status = ?, updated_at = ? WHERE recipient_id = ? AND status = ?",
                     (DeliveryStatus.EXPIRED.value, _timestamp(claimed_at), recipient_id, DeliveryStatus.QUEUED.value),
                 )
                 return None
-            attempt_id = str(uuid.uuid4())
+            return self._claim_row(connection, row, expected_snapshot, claimed_at, owner_start_token)
+
+    @staticmethod
+    def _claim_row(
+        connection: sqlite3.Connection,
+        row: sqlite3.Row,
+        expected_snapshot: RecipientSnapshot,
+        claimed_at: datetime,
+        owner_start_token: str,
+    ) -> DeliveryAttempt | None:
+        if row["status"] != DeliveryStatus.QUEUED.value:
+            return None
+        if not same_recipient_identity(RecipientSnapshot.from_json(row["snapshot_json"]), expected_snapshot):
+            return None
+        if claimed_at >= _parse_timestamp(row["expires_at"]):
             connection.execute(
-                """INSERT INTO delivery_attempts
-                   (attempt_id, recipient_id, outcome, owner_pid, owner_start_token, started_at)
-                   VALUES (?, ?, NULL, ?, ?, ?)""",
-                (attempt_id, recipient_id, os.getpid(), owner_start_token, _timestamp(claimed_at)),
+                "UPDATE message_recipients SET status = ?, updated_at = ? WHERE recipient_id = ? AND status = ?",
+                (DeliveryStatus.EXPIRED.value, _timestamp(claimed_at), row["recipient_id"], DeliveryStatus.QUEUED.value),
             )
-            updated = connection.execute(
-                """UPDATE message_recipients SET status = ?, attempt_count = attempt_count + 1,
-                   current_attempt_id = ?, updated_at = ?
-                   WHERE recipient_id = ? AND status = ?""",
-                (
-                    DeliveryStatus.DELIVERING.value,
-                    attempt_id,
-                    _timestamp(claimed_at),
-                    recipient_id,
-                    DeliveryStatus.QUEUED.value,
-                ),
+            return None
+        attempt_id = str(uuid.uuid4())
+        claim_expires_at = min(
+            claimed_at + timedelta(seconds=CLAIM_LEASE_SECONDS), _parse_timestamp(row["expires_at"])
+        )
+        connection.execute(
+            """INSERT INTO delivery_attempts
+               (attempt_id, recipient_id, outcome, owner_pid, owner_start_token, started_at, claim_expires_at)
+               VALUES (?, ?, NULL, ?, ?, ?, ?)""",
+            (attempt_id, row["recipient_id"], os.getpid(), owner_start_token, _timestamp(claimed_at), _timestamp(claim_expires_at)),
+        )
+        updated = connection.execute(
+            """UPDATE message_recipients SET status = ?, attempt_count = attempt_count + 1,
+               current_attempt_id = ?, updated_at = ?
+               WHERE recipient_id = ? AND status = ?""",
+            (DeliveryStatus.DELIVERING.value, attempt_id, _timestamp(claimed_at), row["recipient_id"], DeliveryStatus.QUEUED.value),
+        )
+        if updated.rowcount != 1:
+            raise RuntimeError("Delivery claim lost its exclusive recipient update.")
+        attempt = connection.execute("SELECT * FROM delivery_attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
+        return MessageStore._attempt_from_row(
+            attempt,
+            body=row["body"],
+            recipient=expected_snapshot,
+        )
+
+    def release_claim_before_injection(
+        self, attempt_id: str, *, detail: str = "recipient identity changed before provider injection", now: datetime | None = None
+    ) -> None:
+        """Record a confirmed no-injection attempt and make that recipient claimable again."""
+        released_at = _as_utc(now)
+        with self._transaction() as connection:
+            row = connection.execute(
+                """SELECT a.*, r.status, r.current_attempt_id, m.body
+                   FROM delivery_attempts a JOIN message_recipients r USING (recipient_id)
+                   JOIN messages m USING (message_id) WHERE a.attempt_id = ?""",
+                (attempt_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError("Delivery attempt not found.")
+            if row["outcome"] is not None or row["status"] != DeliveryStatus.DELIVERING.value or row["current_attempt_id"] != attempt_id:
+                raise ValueError("Delivery claim is stale or already finalized.")
+            safe_detail = self._safe_detail(detail, row["body"])
+            connection.execute(
+                "UPDATE delivery_attempts SET outcome = ?, finished_at = ?, detail = ? WHERE attempt_id = ? AND outcome IS NULL",
+                (TransportOutcome.FAILED.value, _timestamp(released_at), safe_detail, attempt_id),
             )
-            if updated.rowcount != 1:
-                raise RuntimeError("Delivery claim lost its exclusive recipient update.")
-            attempt = connection.execute("SELECT * FROM delivery_attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
-            return self._attempt_from_row(
-                attempt,
-                body=row["body"],
-                recipient=RecipientSnapshot.from_json(row["snapshot_json"]),
+            connection.execute(
+                "UPDATE message_recipients SET status = ?, current_attempt_id = NULL, updated_at = ? "
+                "WHERE recipient_id = ? AND current_attempt_id = ? AND status = ?",
+                (DeliveryStatus.QUEUED.value, _timestamp(released_at), row["recipient_id"], attempt_id, DeliveryStatus.DELIVERING.value),
             )
 
     def finish_attempt(
@@ -900,6 +1041,26 @@ def _resolve_message_recipients_locked(
             continue
         row = matching[0]
         process_identity = observation.processes[0].identity
+        authoritative_slot = dispatcher._slot_snapshot_ro(slot_id=str(slot["slot_id"]))
+        activation = authoritative_slot.get("current") if authoritative_slot else None
+        if not activation or (
+            activation.get("provider"),
+            activation.get("environment_id"),
+            activation.get("native_session_id"),
+        ) != (provider, environment_id, session_id):
+            excluded.append(_slot_exclusion(slot, "authoritative activation identity is unavailable or changed"))
+            continue
+        activation_id = activation.get("activation_id")
+        activation_sequence = activation.get("sequence")
+        if (
+            not isinstance(activation_id, str)
+            or not activation_id.strip()
+            or isinstance(activation_sequence, bool)
+            or not isinstance(activation_sequence, int)
+            or activation_sequence < 1
+        ):
+            excluded.append(_slot_exclusion(slot, "authoritative activation ID or sequence is unavailable"))
+            continue
         recipients.append(
             RecipientSnapshot(
                 gui_id=str(slot["gui_id"]),
@@ -917,6 +1078,8 @@ def _resolve_message_recipients_locked(
                 provider_process_started_ns=process_identity.creation_time_ns,
                 provider_process_precision_ns=process_identity.precision_ns,
                 observed_at=observation.captured_at.astimezone(UTC).isoformat(timespec="microseconds"),
+                activation_id=activation_id,
+                activation_sequence=activation_sequence,
             )
         )
     recipients.sort(key=lambda recipient: (recipient.gui_id, recipient.agent_number, recipient.slot_id))
@@ -940,6 +1103,8 @@ def revalidate_message_recipient(dispatcher: object, recipient: RecipientSnapsho
         current = dispatcher._slot_snapshot_ro(slot_id=recipient.slot_id)
         if current is None or current.get("state") != "active" or current.get("gui_id") != recipient.gui_id:
             raise ValueError("Message recipient identity changed; delivery was not attempted.")
+        if current.get("name") != recipient.agent_name or current.get("gui_alias") != recipient.gui_alias:
+            raise ValueError("Message recipient GUI or agent identity changed; delivery was not attempted.")
         activation = current.get("current")
         if not activation or (
             activation.get("provider"),
@@ -947,6 +1112,13 @@ def revalidate_message_recipient(dispatcher: object, recipient: RecipientSnapsho
             activation.get("native_session_id"),
         ) != (recipient.provider, recipient.environment_id, recipient.native_session_id):
             raise ValueError("Message recipient identity changed; delivery was not attempted.")
+        if (
+            recipient.activation_id is None
+            or recipient.activation_sequence is None
+            or activation.get("activation_id") != recipient.activation_id
+            or activation.get("sequence") != recipient.activation_sequence
+        ):
+            raise ValueError("Message recipient activation identity is missing or changed; delivery was not attempted.")
         if current.get("agent_number") != recipient.agent_number:
             raise ValueError("Message recipient identity changed; delivery was not attempted.")
         pending = dispatcher._row(

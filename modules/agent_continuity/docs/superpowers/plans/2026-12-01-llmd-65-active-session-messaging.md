@@ -46,7 +46,7 @@
 - Create: `agent_continuity/messaging.py`
 - Test: `tests/dispatcher_messaging_store_test.py`
 
-**Interfaces:** `MessageStore(home_dir)` provides `create_message`, `list_messages`, `cancel_message`, `claim_recipient`, `finish_attempt`, and `recover_abandoned_claims`; typed immutable `Message`, `RecipientSnapshot`, `DeliveryAttempt`, and `TransportOutcome` models make states explicit.
+**Interfaces:** `MessageStore(home_dir)` provides `create_message`, `list_messages`, `cancel_message`, `claim_recipient(expected_snapshot=...)`, `queued_deliveries_for_slot(exact_snapshot, limit=...)`, `finish_attempt`, and `recover_abandoned_claims`; typed immutable `Message`, activation-bound `RecipientSnapshot`, opaque bounded `QueuedDelivery` claims, `DeliveryAttempt`, and `TransportOutcome` models make states explicit.
 
 - [x] Write tests for bounded UTF-8 content, idempotency, TTL, cancellation, status transitions, concurrent claims, partial fan-out, crash uncertainty, and content redaction.
 - [x] Run focused tests to confirm expected failures before implementation, then implement the sidecar SQLite schema and transaction methods without changing dispatcher schema v4.
@@ -64,6 +64,8 @@
 - [x] Run focused tests to confirm expected fail-closed failures.
 - [x] Implement selection and mutation-locked snapshot revalidation; do not acquire runtime locks held by the active provider process.
 - [x] Run focused exact-recipient and dispatcher-backed guarded delivery regressions through the qualified boundary as part of the 59-test xdist selection.
+- [x] Bind recipient resolution, queue selection, claim, and revalidation to activation ID and sequence; timestamp refresh alone does not invalidate an otherwise identical exact snapshot.
+- [x] Atomically claim only exact snapshots in the sidecar transaction. Revalidate again before provider I/O; release only claims proven not injected. Do not hold the global mutation lock during provider I/O.
 
 ### Task 4: Guarded transport contracts
 
@@ -75,6 +77,8 @@
 - [x] Implement the injected transport protocol and guarded adapter; add Codex request payload construction for an already-injected exact thread owner, without launching a server.
 - [x] Record Codex/AGY/Claude capability gates and Agent #6 hook interface requirements; do not edit shared hooks.
 - [x] Verify simulated transport tests and provider-specific input restrictions through the qualified boundary; native adapters remain unqualified for live use.
+- [x] Require exact Codex method receipts (`turnId`, returned `turn.id`, or documented `thread/inject_items` empty result). Malformed/missing acceptance remains uncertain.
+- [x] Add an offline AGY PreInvocation consumer. It returns one exact-session `injectSteps` payload but records uncertainty because provider consumption is not confirmed. Agent-Environment continues to own hook distribution/receipts.
 
 ### Task 5: CLI and help integration
 
@@ -95,6 +99,6 @@
 - Modify: `docs/plans/20261123-llmd-v21/checklist.md`
 
 - [x] Run the four messaging test files with xdist at the authorized validator maximum of four workers: **59 passed**. The boundary supports at most four workers; the planned 20-worker run is not available through this interface.
-- [ ] Run the full `agent_continuity` suite, scoped Ruff, and diff hygiene. The release-version and public-help assertions passed in a final focused boundary run (2 passed; receipt `C:\llmd57\.scratch\llmd65-final-focused\llmtk-20261202T002008-5cd5d9f0ac174d7f95f9253b8e9fcc84-4nqy1p3l`). The bounded CLI/messaging selection's two failures also reproduce on clean baseline `db576324b3587fa9045ed256121dc5db6dd676c9` and are reported as shared Windows child-stream capture failures; assertions are unchanged.
+- [ ] Run the full `agent_continuity` suite, scoped Ruff, and diff hygiene. Latest changed-path consumer selection: **33 passed** across store, transport, and CLI files with four verified workers; receipt `C:\llmd57\.scratch\llmd65-contract-validation\llmtk-20261202T005932-44728916d8434ad289bf6d3b315d6e0c-c8ampbt3`. The earlier broader CLI/messaging selection's two stream-capture failures also reproduce on clean baseline `db576324b3587fa9045ed256121dc5db6dd676c9`; assertions remain unchanged.
 - [ ] Exercise disposable CLI-to-managed-recipient flow with simulated providers; classify every native provider as qualified/unavailable separately.
 - [ ] Review task-only diff; commit and push only the LLMD-65 feature branch. Native provider transports remain simulation-only pending Agent #6/Agent-Environment contracts and live authorization.

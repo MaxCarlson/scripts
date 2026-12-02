@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -23,6 +24,7 @@ from agent_continuity.messaging_transports import (
     GuardedTransport,
     TransportCapability,
     build_agy_preinvocation_payload,
+    consume_agy_preinvocation,
     deliver_one,
 )
 from agent_continuity.runtime_discovery import EvidenceAvailability, MatchStatus, ProcessIdentity, ProcessLiveness
@@ -42,7 +44,9 @@ class _GuardedSession:
         self.calls.append((method, params))
         if method == "turn/steer":
             return {"turnId": params["expectedTurnId"]}
-        return {"accepted": True}
+        if method == "turn/start":
+            return {"turn": {"id": "turn-new", "status": "inProgress"}}
+        return {"accepted": True, "threadId": params["threadId"]}
 
 
 def _recipient() -> RecipientSnapshot:
@@ -51,6 +55,7 @@ def _recipient() -> RecipientSnapshot:
         environment_id="env-1", runtime_kind="windows", provider="codex", native_session_id="thread-1",
         terminal_session_id="terminal-1", terminal_launch_id="launch-1", provider_process_pid=123,
         provider_process_started_ns=456, provider_process_precision_ns=0,
+        activation_id="activation-1", activation_sequence=1,
         observed_at="2026-12-01T18:00:00Z",
     )
 
@@ -69,6 +74,45 @@ def test_codex_idle_session_injects_without_starting_a_turn() -> None:
         "type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}],
     }
     assert "turn/start" not in [method for method, _ in session.calls]
+
+
+def test_codex_injection_without_exact_acceptance_receipt_is_uncertain() -> None:
+    class Ambiguous(_GuardedSession):
+        def request(self, method, params):
+            self.calls.append((method, params))
+            return {"unexpected": "shape"}
+
+    receipt = CodexAppServerTransport(Ambiguous(thread_id="thread-1")).deliver(
+        _recipient(), "hello", start_idle_turn=False
+    )
+
+    assert receipt.outcome is TransportOutcome.UNCERTAIN
+
+
+def test_codex_injected_items_accepts_documented_empty_method_result() -> None:
+    class EmptyResult(_GuardedSession):
+        def request(self, method, params):
+            self.calls.append((method, params))
+            return {}
+
+    receipt = CodexAppServerTransport(EmptyResult(thread_id="thread-1")).deliver(
+        _recipient(), "hello", start_idle_turn=False
+    )
+
+    assert receipt.outcome is TransportOutcome.DELIVERED
+
+
+def test_codex_turn_start_requires_returned_turn_identity() -> None:
+    class MissingTurn(_GuardedSession):
+        def request(self, method, params):
+            self.calls.append((method, params))
+            return {"turn": {"status": "inProgress"}}
+
+    receipt = CodexAppServerTransport(MissingTurn(thread_id="thread-1")).deliver(
+        _recipient(), "start", start_idle_turn=True
+    )
+
+    assert receipt.outcome is TransportOutcome.UNCERTAIN
 
 
 def test_codex_active_turn_steers_only_the_exact_turn() -> None:
@@ -96,6 +140,46 @@ def test_agy_preinvocation_payload_uses_user_message_without_claiming() -> None:
     }
     with pytest.raises(ValueError, match="non-empty"):
         build_agy_preinvocation_payload(" \n ")
+
+
+def test_agy_consumer_claims_exact_session_but_does_not_claim_provider_consumption(tmp_path, monkeypatch) -> None:
+    from agent_continuity import messaging
+
+    recipient = _recipient()
+    recipient = replace(recipient, provider="agy")
+    store = MessageStore(tmp_path)
+    message = store.enqueue("operator update", [recipient])
+    monkeypatch.setattr(messaging, "revalidate_message_recipient", lambda *_: None)
+
+    result = consume_agy_preinvocation(store, SimpleNamespace(home_dir=tmp_path), recipient)
+
+    assert result.payload == {"injectSteps": [{"userMessage": "operator update"}]}
+    assert result.provider_consumption == "unconfirmed"
+    assert result.claim_id
+    saved = store.get_message(message.message_id).recipients[0]
+    assert saved.status is DeliveryStatus.UNCERTAIN
+    assert consume_agy_preinvocation(store, SimpleNamespace(home_dir=tmp_path), recipient) is None
+
+
+def test_agy_consumer_releases_claim_if_identity_changes_before_payload(tmp_path, monkeypatch) -> None:
+    from agent_continuity import messaging
+
+    recipient = replace(_recipient(), provider="agy")
+    store = MessageStore(tmp_path)
+    message = store.enqueue("operator update", [recipient])
+    observations = iter((None, ValueError("association changed")))
+
+    def revalidate(*_args):
+        result = next(observations)
+        if result:
+            raise result
+
+    monkeypatch.setattr(messaging, "revalidate_message_recipient", revalidate)
+
+    assert consume_agy_preinvocation(store, SimpleNamespace(home_dir=tmp_path), recipient) is None
+    saved = store.get_message(message.message_id).recipients[0]
+    assert saved.status is DeliveryStatus.QUEUED
+    assert len(store.list_attempts(saved.recipient_id)) == 1
 
 
 def test_codex_refuses_mismatched_or_unbound_session_without_request() -> None:
@@ -202,7 +286,7 @@ def test_end_to_end_guarded_delivery_revalidates_actual_dispatcher_identity(tmp_
     assert transport.calls[0][0] == recipient
 
 
-def test_end_to_end_stale_gui_selection_fails_before_claim(tmp_path) -> None:
+def test_end_to_end_stale_activation_selection_fails_before_claim(tmp_path) -> None:
     dispatcher = DispatcherService(home_dir=tmp_path)
     dispatcher.create_gui("Research", apply=True)
     dispatcher.create_slot(gui="Research", name="builder", apply=True)
@@ -230,10 +314,11 @@ def test_end_to_end_stale_gui_selection_fails_before_claim(tmp_path) -> None:
     recipient = resolve_message_recipients(dispatcher, RecipientSelection(gui="Research")).recipients[0]
     message = MessageStore(tmp_path).enqueue("stale", [recipient])
     target = message.recipients[0]
-    dispatcher.attach_session(gui="Research", name="builder", provider="agy", session_id="thread-new", apply=True)
+    dispatcher.attach_session(gui="Research", name="builder", provider="agy", session_id="thread-temporary", apply=True)
+    dispatcher.attach_session(gui="Research", name="builder", provider="codex", session_id="thread-1", apply=True)
     transport = GuardedTransport(DeliveryReceipt(TransportOutcome.DELIVERED))
 
-    with pytest.raises(ValueError, match="identity changed"):
+    with pytest.raises(ValueError, match="activation identity"):
         deliver_one(MessageStore(tmp_path), dispatcher, message.message_id, target.recipient_id, transport)
 
     assert not transport.calls

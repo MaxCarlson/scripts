@@ -8,11 +8,13 @@ session; guarded adapters exercise this contract without provider execution.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from .messaging import (
     DeliveryAttempt,
     MessageStore,
+    QueuedDelivery,
     RecipientSnapshot,
     TransportOutcome,
 )
@@ -96,9 +98,24 @@ class CodexAppServerTransport:
             return DeliveryReceipt(TransportOutcome.UNCERTAIN, "codex_server_returned_no_receipt")
         if isinstance(response, dict) and response.get("error"):
             return DeliveryReceipt(TransportOutcome.FAILED, "codex_server_rejected_request")
-        if method == "turn/steer" and isinstance(response, dict) and response.get("turnId") != turn_id:
-            return DeliveryReceipt(TransportOutcome.UNCERTAIN, "codex_steer_acknowledgement_mismatch")
-        return DeliveryReceipt(TransportOutcome.DELIVERED, f"codex_{method.replace('/', '_')}_accepted")
+        if method == "turn/steer":
+            if isinstance(response, dict) and response.get("turnId") == turn_id:
+                return DeliveryReceipt(TransportOutcome.DELIVERED, "codex_turn_steer_exact_turn_accepted")
+            return DeliveryReceipt(TransportOutcome.UNCERTAIN, "codex_turn_steer_acceptance_unverified")
+        if method == "turn/start":
+            turn = response.get("turn") if isinstance(response, dict) else None
+            if isinstance(turn, dict) and isinstance(turn.get("id"), str) and turn["id"].strip():
+                return DeliveryReceipt(TransportOutcome.DELIVERED, "codex_turn_start_returned_exact_turn")
+            return DeliveryReceipt(TransportOutcome.UNCERTAIN, "codex_turn_start_turn_identity_missing")
+        if isinstance(response, dict) and (
+            response == {}
+            or (
+                response.get("accepted") is True
+                and response.get("threadId") == recipient.native_session_id
+            )
+        ):
+            return DeliveryReceipt(TransportOutcome.DELIVERED, "codex_injected_items_exact_thread_accepted")
+        return DeliveryReceipt(TransportOutcome.UNCERTAIN, "codex_injected_items_acceptance_unverified")
 
 
 def build_agy_preinvocation_payload(body: str) -> dict[str, object]:
@@ -110,6 +127,65 @@ def build_agy_preinvocation_payload(body: str) -> dict[str, object]:
     if not isinstance(body, str) or not body.strip():
         raise ValueError("AGY injected message must be non-empty text.")
     return {"injectSteps": [{"userMessage": body}]}
+
+
+@dataclass(frozen=True, slots=True)
+class AgyInjectionResult:
+    payload: dict[str, object] = field(repr=False)
+    claim_id: str
+    delivery: QueuedDelivery = field(repr=False)
+    provider_consumption: str = "unconfirmed"
+
+
+def consume_agy_preinvocation(
+    store: MessageStore,
+    dispatcher: Any,
+    recipient: RecipientSnapshot,
+) -> AgyInjectionResult | None:
+    """Claim one exact inbox item for AGY and keep delivery explicitly unconfirmed.
+
+    The caller must build ``recipient`` from the current hook invocation and the
+    authoritative LLMD activation. Returning an injectSteps payload is not
+    provider-consumption evidence, so this consumer records terminal uncertainty
+    before exposing the payload and never silently retries it.
+    """
+    if recipient.provider != "agy":
+        raise ValueError("AGY injection requires an exact AGY recipient snapshot.")
+    from .dispatcher import _mutation_lock
+    from .messaging import revalidate_message_recipient
+
+    with _mutation_lock(dispatcher.home_dir):
+        revalidate_message_recipient(dispatcher, recipient)
+        deliveries = store.queued_deliveries_for_slot(recipient, limit=1)
+        if not deliveries:
+            return None
+        delivery = deliveries[0]
+        try:
+            revalidate_message_recipient(dispatcher, recipient)
+        except Exception as exc:
+            store.release_claim_before_injection(
+                delivery.claim_id,
+                detail=f"exact recipient changed before AGY injection ({type(exc).__name__})",
+            )
+            return None
+        if datetime.now(UTC) >= delivery.claim_expires_at:
+            store.release_claim_before_injection(
+                delivery.claim_id,
+                detail="AGY injection claim expired before payload creation",
+            )
+            return None
+        attempt = store.finish_attempt(
+            delivery.claim_id,
+            TransportOutcome.UNCERTAIN,
+            detail="AGY injectSteps response does not confirm provider consumption",
+        )
+        if attempt.outcome is not TransportOutcome.UNCERTAIN:
+            raise RuntimeError("AGY message claim did not remain explicitly uncertain.")
+        return AgyInjectionResult(
+            payload=build_agy_preinvocation_payload(delivery.body),
+            claim_id=delivery.claim_id,
+            delivery=delivery,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,7 +263,20 @@ def deliver_one(
     # between validation and claiming. It is released before provider I/O.
     with _mutation_lock(dispatcher.home_dir):
         revalidate(dispatcher, recipient.snapshot)
-        attempt = store.claim_recipient(message_id, recipient_id)
+        attempt = store.claim_recipient(
+            message_id, recipient_id, expected_snapshot=recipient.snapshot
+        )
+        if attempt is not None:
+            try:
+                revalidate(dispatcher, recipient.snapshot)
+                if attempt.claim_expires_at is not None and datetime.now(UTC) >= attempt.claim_expires_at:
+                    raise ValueError("delivery claim expired before provider request")
+            except Exception as exc:
+                store.release_claim_before_injection(
+                    attempt.attempt_id,
+                    detail=f"exact recipient changed after claim and before provider request ({type(exc).__name__})",
+                )
+                return None
     if attempt is None:
         return None
     try:
