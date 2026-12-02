@@ -534,4 +534,4 @@ def test_release_version_metadata_is_consistent():
 
     module_root = Path(__file__).parents[1]
     package = tomllib.loads((module_root / "pyproject.toml").read_text(encoding="utf-8"))
-    assert package["project"]["version"] == __version__ == "2.5.4"
+    assert package["project"]["version"] == __version__ == "2.6.0"

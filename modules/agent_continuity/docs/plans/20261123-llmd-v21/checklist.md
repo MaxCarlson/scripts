@@ -261,3 +261,16 @@
 - [x] Document exact future Codex disposable-home procedure, expected zero-turn allocation/attach and optional one-turn smoke; keep it unexecuted pending explicit authorization.
 - [ ] Obtain a provider-supported isolated AGY CLI store and a verified pre-turn workspace receipt before live qualification or activation.
 - [ ] Separately authorize and run live provider qualification; keep all production allocation gates closed until evidence is reviewed.
+
+## LLMD-65 active-session messaging foundation
+
+- [x] Verify LLMD-64/65 number availability and record Agent #6 ownership of notification/shared-hook work.
+- [x] Add versioned inbox, recipient snapshots, TTL, deduplication, cancellation, exclusive claims, attempt history, and no-retry uncertainty state.
+- [x] Resolve only exact active managed sessions with complete process identity and terminal-launch evidence; revalidate against dispatcher state before claim.
+- [x] Add guarded Codex app-server request adapter and fake state-machine transport; keep AGY/Claude live delivery unsupported and native allocation disabled.
+- [x] Add preview-first `llmd send` and `llmd messages`; explicit apply only queues messages; redact body from diagnostics/list/preview.
+- [ ] Requalify store, exact-recipient, guarded transport, stale-session, and CLI tests through Toolkit's qualified Windows windowless execution boundary; earlier direct pytest results predate this gate.
+- [ ] Run the complete agent_continuity xdist suite with 20 workers and repeat concurrency-sensitive cases.
+- [ ] Run Ruff, version/help consistency, registry validation, and diff hygiene.
+- [ ] Review actual Codex app-server owner/session correlation and record native delivery limitations; no live delivery is authorized.
+- [ ] Final review, commit and push the isolated LLMD-65 branch.
