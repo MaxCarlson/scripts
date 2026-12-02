@@ -154,6 +154,27 @@ def test_stale_activation_backlog_does_not_hide_current_recipient_messages(tmp_p
     )
 
 
+def test_current_message_is_found_after_multiple_stale_candidate_pages(tmp_path: Path) -> None:
+    store = MessageStore(tmp_path)
+    stale = [
+        store.enqueue(
+            f"old-activation-{index}",
+            [replace(_recipient(), activation_id=f"old-{index}", activation_sequence=index + 2)],
+        )
+        for index in range(130)
+    ]
+    current = store.enqueue("eligible after two pages", [_recipient()])
+
+    deliveries = store.queued_deliveries_for_slot(_recipient(), limit=1)
+
+    assert len(deliveries) == 1
+    assert deliveries[0].message_id == current.message_id
+    assert all(
+        store.get_message(message.message_id).recipients[0].status is DeliveryStatus.QUEUED
+        for message in stale
+    )
+
+
 def test_concurrent_provider_boundary_queries_create_one_exact_claim(tmp_path: Path) -> None:
     store = MessageStore(tmp_path)
     message = store.enqueue("single boundary claim", [_recipient()])
@@ -338,6 +359,97 @@ def test_expired_live_claim_recovers_uncertain_without_retry_and_accepts_same_at
     with pytest.raises(ValueError, match="stale or already finalized"):
         store.finish_attempt(attempt.attempt_id, TransportOutcome.DELIVERED)
     assert len(store.list_attempts(recipient.recipient_id)) == 1
+
+
+@pytest.mark.parametrize("operation", ["finish", "release"])
+def test_claim_cannot_be_finalized_or_released_by_a_different_process_identity(
+    tmp_path: Path, operation: str
+) -> None:
+    store = MessageStore(tmp_path)
+    message = store.enqueue("owner-bound claim", [_recipient()])
+    recipient = message.recipients[0]
+    attempt = store.claim_recipient(message.message_id, recipient.recipient_id, expected_snapshot=recipient.snapshot)
+    assert attempt is not None
+    with sqlite3.connect(store.database_path) as connection:
+        connection.execute(
+            "UPDATE delivery_attempts SET owner_pid = ?, owner_start_token = ? WHERE attempt_id = ?",
+            (os.getpid() + 10000, "different-process-start-token", attempt.attempt_id),
+        )
+
+    with pytest.raises(ValueError, match="claim owner identity mismatch"):
+        if operation == "finish":
+            store.finish_attempt(attempt.attempt_id, TransportOutcome.DELIVERED)
+        else:
+            store.release_claim_before_injection(attempt.attempt_id)
+
+    assert store.get_message(message.message_id).recipients[0].status is DeliveryStatus.DELIVERING
+    assert store.list_attempts(recipient.recipient_id)[0].outcome is None
+
+
+def test_late_receipt_from_wrong_process_cannot_overwrite_recovered_uncertainty(tmp_path: Path) -> None:
+    store = MessageStore(tmp_path)
+    message = store.enqueue("late owner receipt", [_recipient()])
+    recipient = message.recipients[0]
+    attempt = store.claim_recipient(message.message_id, recipient.recipient_id, expected_snapshot=recipient.snapshot)
+    assert attempt is not None and attempt.claim_expires_at is not None
+    deadline = attempt.claim_expires_at + timedelta(seconds=1)
+    recovered = store.recover_abandoned_claims(now=deadline)
+    assert [item.attempt_id for item in recovered] == [attempt.attempt_id]
+    with sqlite3.connect(store.database_path) as connection:
+        connection.execute(
+            "UPDATE delivery_attempts SET owner_pid = ?, owner_start_token = ? WHERE attempt_id = ?",
+            (os.getpid() + 10000, "different-process-start-token", attempt.attempt_id),
+        )
+
+    with pytest.raises(ValueError, match="claim owner identity mismatch"):
+        store.finish_attempt(attempt.attempt_id, TransportOutcome.DELIVERED, now=deadline + timedelta(seconds=1))
+
+    assert store.get_message(message.message_id).recipients[0].status is DeliveryStatus.UNCERTAIN
+    assert store.list_attempts(recipient.recipient_id)[0].outcome is TransportOutcome.UNCERTAIN
+
+
+def test_concurrent_expiry_recovery_and_uncertain_completion_remain_terminal(tmp_path: Path) -> None:
+    store = MessageStore(tmp_path)
+    message = store.enqueue("concurrent uncertain result", [_recipient()])
+    recipient = message.recipients[0]
+    attempt = store.claim_recipient(message.message_id, recipient.recipient_id, expected_snapshot=recipient.snapshot)
+    assert attempt is not None and attempt.claim_expires_at is not None
+    deadline = attempt.claim_expires_at + timedelta(seconds=1)
+    barrier = __import__("threading").Barrier(2)
+
+    def recover():
+        barrier.wait(timeout=5)
+        return MessageStore(tmp_path).recover_abandoned_claims(now=deadline)
+
+    def finish_uncertain():
+        barrier.wait(timeout=5)
+        try:
+            return MessageStore(tmp_path).finish_attempt(
+                attempt.attempt_id, TransportOutcome.UNCERTAIN, detail="transport_result_uncertain", now=deadline
+            )
+        except ValueError as exc:
+            if "stale or already finalized" not in str(exc):
+                raise
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        recovered_future = pool.submit(recover)
+        finish_future = pool.submit(finish_uncertain)
+        recovered = recovered_future.result(timeout=10)
+        finished = finish_future.result(timeout=10)
+
+    final_store = MessageStore(tmp_path)
+    final = final_store.get_message(message.message_id).recipients[0]
+    attempts = final_store.list_attempts(recipient.recipient_id)
+    assert final.status is DeliveryStatus.UNCERTAIN
+    assert len(attempts) == 1
+    assert attempts[0].attempt_id == attempt.attempt_id
+    assert attempts[0].outcome is TransportOutcome.UNCERTAIN
+    assert len(recovered) + int(finished is not None) == 1
+    assert final_store.recover_abandoned_claims(now=deadline + timedelta(seconds=2)) == []
+    assert final_store.claim_recipient(
+        message.message_id, recipient.recipient_id, expected_snapshot=recipient.snapshot, now=deadline
+    ) is None
 
 
 def test_broadcast_recipient_outcomes_remain_independent(tmp_path: Path) -> None:

@@ -12,7 +12,7 @@ import pytest
 
 from agent_continuity.dispatcher import DispatcherService
 from agent_continuity.dispatcher_cli import build_parser, dispatch
-from agent_continuity.messaging import MessageStore, RecipientSnapshot
+from agent_continuity.messaging import MessageStore, RecipientSnapshot, TransportOutcome
 from agent_continuity.messaging_cli import handle_messaging_command
 from agent_continuity.messaging_transports import DeliveryReceipt, GuardedTransport, deliver_one
 from agent_continuity.runtime_discovery import EvidenceAvailability, MatchStatus, ProcessIdentity, ProcessLiveness
@@ -153,6 +153,118 @@ def test_cli_queues_actual_managed_recipient_for_guarded_delivery(tmp_path, monk
     assert result is not None and result.outcome.value == "delivered"
     assert len(transport.calls) == 1
     assert "queued: 1 exact recipient(s)" in output.getvalue()
+
+
+def test_cli_single_gui_global_snapshots_and_partial_guarded_delivery(tmp_path, monkeypatch) -> None:
+    import agent_continuity.dispatcher_cli as dispatcher_cli
+
+    home = tmp_path / "llmd-home"
+    dispatcher = DispatcherService(home_dir=home)
+    entries = (("Research", "builder"), ("Research", "reviewer"), ("Operations", "solver"))
+    observations = {}
+    expected_slots = {}
+    launch_ids = {}
+    working_directories = {}
+    for index, (gui, name) in enumerate(entries, start=1):
+        dispatcher.create_gui(gui, apply=True)
+        dispatcher.create_slot(gui=gui, name=name, apply=True)
+        session_id = f"thread-{name}"
+        dispatcher.attach_session(gui=gui, name=name, provider="codex", session_id=session_id, apply=True)
+        slot = dispatcher.get_slot(gui=gui, name=name)
+        activation = slot["current"]
+        slot_id = slot["slot_id"]
+        expected_slots[(gui, name)] = slot_id
+        launch_id = f"launch-{name}"
+        working_directory = str(tmp_path / f"workspace-{name}")
+        launch_ids[(gui, name)] = launch_id
+        working_directories[(gui, name)] = working_directory
+        dispatcher.record_terminal_launch(
+            {
+                "launch_id": launch_id,
+                "terminal_session_id": str(uuid.uuid4()),
+                "slot_id": slot_id,
+                "slot_name": name,
+                "gui_id": slot["gui_id"],
+                "gui_alias": gui,
+                "provider": "codex",
+                "native_session_id": session_id,
+                "environment_id": activation["environment_id"],
+                "launch_started_at": datetime.now(UTC).isoformat(),
+                "status": "running",
+                "effective_cwd": working_directory,
+                "git_repository": str(tmp_path / "repository"),
+                "git_worktree": working_directory,
+                "git_branch": f"branch-{name}",
+            }
+        )
+        key = ("codex", activation["environment_id"], session_id)
+        observations[key] = SimpleNamespace(
+            captured_at=datetime.now(UTC),
+            process_liveness=ProcessLiveness.RUNNING,
+            process_session_match=MatchStatus.EXACT,
+            process_availability=EvidenceAvailability.COMPLETE,
+            identity_conflict=False,
+            evidence_conflict=False,
+            management=None,
+            processes=(SimpleNamespace(identity=ProcessIdentity(800 + index, 123456 + index, 0)),),
+        )
+    dispatcher.observe_runtime_sessions = lambda requests: {key: observations[key] for key in requests if key in observations}
+    dispatcher.observe_runtime_session = lambda provider, environment, session: observations.get((provider, environment, session))
+    monkeypatch.setattr(dispatcher_cli, "DispatcherService", lambda **_kwargs: dispatcher)
+
+    parser = build_parser()
+    invocations = (
+        (["-g", "Research", "-n", "builder"], {expected_slots[("Research", "builder")]}),
+        (["-g", "Research"], {expected_slots[("Research", "builder")], expected_slots[("Research", "reviewer")]}),
+        (["-G"], set(expected_slots.values())),
+    )
+    queued = []
+    previous_ids: set[str] = set()
+    for index, (target_args, expected) in enumerate(invocations, start=1):
+        args = parser.parse_args(["-H", str(home), "send", *target_args, "-M", f"message-{index}", "-a"])
+        output = StringIO()
+        assert dispatch(args, parser, input_stream=StringIO(), output_stream=output) == 0
+        new_items = [item for item in MessageStore(home).list_messages() if item.message_id not in previous_ids]
+        assert len(new_items) == 1
+        item = new_items[0]
+        previous_ids.add(item.message_id)
+        queued.append(item)
+        assert {recipient.snapshot.slot_id for recipient in item.recipients} == expected
+        for recipient in item.recipients:
+            identity = (recipient.snapshot.gui_alias, recipient.snapshot.agent_name)
+            launch = dispatcher.latest_terminal_launch_for_identity(
+                slot_id=recipient.snapshot.slot_id,
+                provider=recipient.snapshot.provider,
+                environment_id=recipient.snapshot.environment_id,
+                native_session_id=recipient.snapshot.native_session_id,
+            )
+            assert launch is not None and launch["launch_id"] == recipient.snapshot.terminal_launch_id
+            assert launch["launch_id"] == launch_ids[identity]
+            assert launch["effective_cwd"] == working_directories[identity]
+        assert f"queued: {len(expected)} exact recipient(s)" in output.getvalue()
+
+    global_message = queued[-1]
+    store = MessageStore(home)
+    global_recipients = global_message.recipients
+    delivered = deliver_one(
+        store,
+        dispatcher,
+        global_message.message_id,
+        global_recipients[0].recipient_id,
+        GuardedTransport(DeliveryReceipt(TransportOutcome.DELIVERED, "guarded_acceptance")),
+    )
+    failed = deliver_one(
+        store,
+        dispatcher,
+        global_message.message_id,
+        global_recipients[1].recipient_id,
+        GuardedTransport(DeliveryReceipt(TransportOutcome.FAILED, "guarded_rejection")),
+    )
+
+    statuses = [recipient.status.value for recipient in store.get_message(global_message.message_id).recipients]
+    assert delivered is not None and delivered.outcome is TransportOutcome.DELIVERED
+    assert failed is not None and failed.outcome is TransportOutcome.FAILED
+    assert statuses == ["delivered", "failed", "queued"]
 
 
 def test_messages_list_redacts_body_show_is_explicit_and_cancel_defaults_to_preview(tmp_path) -> None:

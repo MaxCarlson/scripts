@@ -304,6 +304,13 @@ def _current_owner_start_token() -> str:
     return token
 
 
+def _claim_owner_matches(row: sqlite3.Row) -> bool:
+    """Confirm that this process still has the identity that created the claim."""
+    pid = os.getpid()
+    token = _process_start_token(pid)
+    return token is not None and int(row["owner_pid"]) == pid and row["owner_start_token"] == token
+
+
 def same_recipient_identity(left: RecipientSnapshot, right: RecipientSnapshot) -> bool:
     """Compare immutable destination evidence while ignoring capture timestamp only."""
     return (
@@ -783,6 +790,8 @@ class MessageStore:
             ).fetchone()
             if row is None:
                 raise KeyError("Delivery attempt not found.")
+            if not _claim_owner_matches(row):
+                raise ValueError("Delivery claim owner identity mismatch.")
             if row["outcome"] is not None or row["status"] != DeliveryStatus.DELIVERING.value or row["current_attempt_id"] != attempt_id:
                 raise ValueError("Delivery claim is stale or already finalized.")
             safe_detail = self._safe_detail(detail)
@@ -821,6 +830,8 @@ class MessageStore:
             ).fetchone()
             if row is None:
                 raise KeyError("Delivery attempt not found.")
+            if not _claim_owner_matches(row):
+                raise ValueError("Delivery claim owner identity mismatch.")
             normal_completion = (
                 row["outcome"] is None
                 and row["status"] == DeliveryStatus.DELIVERING.value

@@ -8,19 +8,20 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from time import perf_counter
 from types import SimpleNamespace
 
 import pytest
 
-from agent_continuity.dispatcher import DispatcherService
-from agent_continuity.messaging import DeliveryStatus, MessageStore, RecipientSelection, resolve_message_recipients
-from agent_continuity.runtime_discovery import EvidenceAvailability, MatchStatus, ProcessIdentity, ProcessLiveness
 from agent_continuity.agy_messaging_hook import (
     MAX_HOOK_INPUT_BYTES,
     HookInputError,
     parse_preinvocation_payload,
     run_stdio_hook,
 )
+from agent_continuity.dispatcher import DispatcherService
+from agent_continuity.messaging import DeliveryStatus, MessageStore, RecipientSelection, resolve_message_recipients
+from agent_continuity.runtime_discovery import EvidenceAvailability, MatchStatus, ProcessIdentity, ProcessLiveness
 
 
 def _add_agy_agent(dispatcher: DispatcherService, *, name: str, conversation_id: str) -> dict[str, object]:
@@ -201,6 +202,11 @@ def test_concurrent_hook_invocations_claim_and_emit_at_most_once(tmp_path, monke
     )
     store = MessageStore(home_dir)
     message = store.enqueue("one-time private message", [recipient])
+    monkeypatch.setattr(
+        MessageStore,
+        "claim_recipient",
+        lambda *_args, **_kwargs: pytest.fail("queued_deliveries_for_slot already claims the returned delivery"),
+    )
 
     def invoke() -> tuple[int, dict[str, object], str]:
         return _run(home_dir, dispatcher, "conversation-1")
@@ -322,9 +328,16 @@ def test_cli_hook_entrypoint_emits_only_provider_control_json(tmp_path, monkeypa
     monkeypatch.setattr(dispatcher_cli.sys, "stdout", stdout)
     monkeypatch.setattr(dispatcher_cli.sys, "stderr", stderr)
 
+    started = perf_counter()
     code = dispatcher_cli.main(["--home", str(home_dir), "agy-preinvocation-hook"])
+    elapsed_seconds = perf_counter() - started
+    (tmp_path / "agy-hook-latency.json").write_text(
+        json.dumps({"elapsed_seconds": elapsed_seconds, "provider_process_spawn_included": False}),
+        encoding="utf-8",
+    )
 
     assert code == 0, f"stdout={stdout.getvalue()!r}, stderr={stderr.getvalue()!r}, code={code}"
+    assert elapsed_seconds < 30, "guarded exact-session handler exceeded the documented 30-second hook budget"
     assert json.loads(stdout.getvalue()) == {"injectSteps": [{"userMessage": "cli private update"}]}, (
         f"stdout={stdout.getvalue()!r}, stderr={stderr.getvalue()!r}, code={code}"
     )

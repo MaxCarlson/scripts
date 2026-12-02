@@ -284,15 +284,29 @@ def deliver_one(
             recipient.snapshot, attempt.body or "", start_idle_turn=start_idle_turn
         )
         outcome = TransportOutcome(receipt.outcome)
-        return store.finish_attempt(
-            attempt.attempt_id,
-            outcome,
-            detail=receipt.detail,
-            acknowledgement_id=receipt.acknowledgement_id,
-        )
+        detail = receipt.detail
+        acknowledgement_id = receipt.acknowledgement_id
+    except Exception:
+        outcome = TransportOutcome.UNCERTAIN
+        detail = "transport_result_uncertain"
+        acknowledgement_id = None
+
+    # The message is bound to the snapshotted native session, but a slot may
+    # switch while the provider request is in flight. Recheck under the short
+    # mutation lock before recording a positive receipt; never hold that lock
+    # across provider I/O.
+    try:
+        with _mutation_lock(dispatcher.home_dir):
+            revalidate(dispatcher, recipient.snapshot)
+            return store.finish_attempt(
+                attempt.attempt_id,
+                outcome,
+                detail=detail,
+                acknowledgement_id=acknowledgement_id,
+            )
     except Exception:
         return store.finish_attempt(
             attempt.attempt_id,
             TransportOutcome.UNCERTAIN,
-            detail="transport_result_uncertain",
+            detail="recipient_identity_changed_during_injection",
         )

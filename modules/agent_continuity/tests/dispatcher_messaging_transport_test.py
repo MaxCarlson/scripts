@@ -247,6 +247,35 @@ def test_successful_guarded_delivery_records_one_attempt(tmp_path) -> None:
     assert len(store.list_attempts(recipient_id)) == 1
 
 
+def test_activation_change_during_transport_io_records_uncertain_outcome(tmp_path) -> None:
+    store = MessageStore(tmp_path)
+    message = store.enqueue("exact-session only", [_recipient()])
+    recipient_id = message.recipients[0].recipient_id
+    dispatcher = _Dispatcher()
+    dispatcher.home_dir = tmp_path
+    checks = 0
+
+    def revalidate(*_args):
+        nonlocal checks
+        checks += 1
+        if checks > 2:
+            raise ValueError("activation changed during provider I/O")
+
+    transport = GuardedTransport(DeliveryReceipt(TransportOutcome.DELIVERED, "guarded_acceptance"))
+
+    attempt = deliver_one(
+        store, dispatcher, message.message_id, recipient_id, transport, revalidate=revalidate,
+    )
+
+    assert attempt.outcome is TransportOutcome.UNCERTAIN
+    assert checks == 3
+    assert len(transport.calls) == 1
+    assert store.get_message(message.message_id).recipients[0].status is DeliveryStatus.UNCERTAIN
+    assert store.claim_recipient(
+        message.message_id, recipient_id, expected_snapshot=transport.calls[0][0]
+    ) is None
+
+
 def test_end_to_end_guarded_delivery_revalidates_actual_dispatcher_identity(tmp_path) -> None:
     dispatcher = DispatcherService(home_dir=tmp_path)
     dispatcher.create_gui("Research", apply=True)

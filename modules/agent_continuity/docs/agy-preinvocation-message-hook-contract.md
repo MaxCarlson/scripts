@@ -45,7 +45,7 @@ The adapter requires `hookEventName="PreInvocation"`, non-negative integer `invo
 - One claimed message: `{"injectSteps":[{"userMessage":"<queued message body>"}]}`.
 - Invalid payload or unavailable identity/storage: `{}` and a fixed diagnostic code on stderr. No prompt, transcript, message body, session ID, path or exception text is written to stderr.
 - Input is capped at 64 KiB; LLMD message bodies already have a 16 KiB limit.
-- `consume_agy_preinvocation` performs the atomic slot claim and final exact revalidation. It finalizes injection as `uncertain` before returning the native output. Antigravity does not confirm consumption of that output, so later hook calls do not automatically re-inject it. Do not add a second claim, inbox, acknowledgment or retry path.
+- `consume_agy_preinvocation` performs the atomic slot claim and final exact revalidation. The store's `queued_deliveries_for_slot` returns rows that are already claimed; consumers must use the returned `claim_id` and must not call `claim_recipient` for those rows. It finalizes injection as `uncertain` before returning the native output. Antigravity does not confirm consumption of that output, so later hook calls do not automatically re-inject it. Do not add a second claim, inbox, acknowledgment or retry path.
 
 The command is strictly a message-delivery consumer. It does not publish a `ProviderObservationEvent`, call the notification broker, alter permissions or start a model turn.
 

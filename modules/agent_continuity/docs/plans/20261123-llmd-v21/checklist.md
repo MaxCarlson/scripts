@@ -276,6 +276,20 @@
 - [ ] Review actual Codex app-server owner/session correlation and record native delivery limitations; no live delivery is authorized.
 - [ ] Final review, commit and push the isolated LLMD-65 branch.
 
+## Rev 1.1 D1/D2 integration candidate
+
+- [x] Verify current Rev 1.1 planning inputs and start a clean isolated integration candidate from refreshed main.
+- [x] Integrate the AGY hook descendant once and the reviewed D1 runtime-diagnostics and terminal-invocation correlation corrections.
+- [x] Enforce exact process ownership on claim finalization and pre-injection release; conservatively mark activation changes during transport uncertain.
+- [x] Cover >64 stale activation rows, concurrent claim recovery with uncertain completion, wrong-owner/late finalization, and one atomic claim per AGY consumer call.
+- [x] Focused store/transport/AGY hook qualification: receipt `C:\llmd57\.scratch\llmd-rev11-hardening\llmtk-20261202T072001-a99302c3b6e345e0bfc12b6545ef04d4-53jasbih\evidence.json`, four workers, exit 0.
+- [x] Complete focused D1/D2/CLI selections: 114 passed with four workers; both D1 diagnostic nodes also passed serially.
+- [x] Measure guarded exact-session AGY hook handling at 0.1823 seconds excluding process startup; no provider activity occurred.
+- [x] Verify cwd/worktree provenance via the exact terminal launch ID and authoritative existing terminal launch record.
+- [x] Complete scripts_help (72 passed, 1 environment-dependent skip), terminal_launcher (79 passed), and all 39 agent_continuity files (692 passed, 4 failed), with the managed Toolkit boundary. Ruff, version consistency, registry coverage, import provenance, and diff hygiene were checked.
+- [x] Classify the two additional full-suite failures on both the candidate and clean `origin/main`: workflow launcher test assumes the Toolkit bridge is unavailable, and workspace ownership test times out waiting on its guarded relay. Both exact selectors failed on both trees. The two stream-capture timeout parameter cases remain the previously documented baseline failures; no unchanged rerun was made.
+- [ ] Publish only the isolated integration feature branch after final review. No main merge, install, hook activation or live provider use.
+
 ### Correctness follow-up — 2026-12-02
 
 - [x] Prevent stale activation rows from consuming the slot-query candidate limit; use bounded keyset pages while preserving exact transactional claims.
