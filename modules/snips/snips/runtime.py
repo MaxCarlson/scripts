@@ -228,7 +228,11 @@ def runtime_status(runtime_dir: Path) -> dict[str, Any]:
     if state == "running" and pid:
         try:
             result = subprocess.run(
-                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=4
+                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=4,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             rows = list(csv.reader(io.StringIO(result.stdout))) if result.returncode == 0 else []
             running = any(
