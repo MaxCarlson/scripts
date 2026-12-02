@@ -291,3 +291,18 @@ llmd doctor -g "LLM-Dispatcher" -n "shared-python-integration" -j
 llmd recover -g "LLM-Dispatcher" -n "shared-python-integration"
 llmd recover -g "LLM-Dispatcher" -n "shared-python-integration" -a
 ```
+
+## Active-session messaging inbox (LLMD 2.7.0 foundation)
+
+`llmd send` snapshots only currently running, exact managed sessions. It previews without reading the selected message source; `-a/--apply` stores the bounded message (16 KiB UTF-8) in the LLMD inbox. This foundation queues messages only; the CLI does not invoke a provider transport. Broadcast membership is fixed at queue time, and stale sessions are not retargeted.
+
+```powershell
+llmd send -g Research -M "Please report your current status" -d
+llmd send -g Research -n Builder -F .\status.txt -a
+llmd send -G -Q -t 1800 -a
+llmd messages list -j
+llmd messages show <message-id>
+llmd messages cancel <message-id> -a
+```
+
+Message bodies are omitted from previews, JSON listings, and delivery diagnostics. `messages show` explicitly displays content. Cancellation previews by default and affects queued recipients only. Provider transport adapters are experimental guarded components: no live delivery is enabled. Codex requires an injected exact existing app-server owner; AGY requires the separately owned invocation hook; Claude requires preconfigured Channels. No terminal input automation or replacement server is used.
