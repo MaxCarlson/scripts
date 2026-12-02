@@ -249,6 +249,11 @@ def build_parser() -> argparse.ArgumentParser:
     register_workspace_subcommands(sub)
     register_messaging_subcommands(sub)
 
+    sub.add_parser(
+        "agy-preinvocation-hook",
+        help="Handle one AGY PreInvocation message for an exact managed conversation.",
+    )
+
     profile = sub.add_parser("profile", help="Manage persistent, provider-scoped launch profiles.")
     profile_sub = profile.add_subparsers(dest="profile_command")
     profile_list = profile_sub.add_parser("list", help="List launch profiles.")
@@ -5157,6 +5162,10 @@ def _resolve_profile_invocation(dispatcher: DispatcherService, args: argparse.Na
 
 
 def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *, input_stream: TextIO, output_stream: TextIO) -> int:
+    if args.command == "agy-preinvocation-hook":
+        from .agy_messaging_hook import run_stdio_hook
+
+        return run_stdio_hook(input_stream, output_stream, sys.stderr, home_dir=args.home)
     if args.command is None:
         if not (input_stream.isatty() and output_stream.isatty()):
             parser.print_help(file=output_stream)

@@ -292,7 +292,7 @@ llmd recover -g "LLM-Dispatcher" -n "shared-python-integration"
 llmd recover -g "LLM-Dispatcher" -n "shared-python-integration" -a
 ```
 
-## Active-session messaging inbox (LLMD 2.6.0 foundation)
+## Active-session messaging inbox (LLMD 2.7.0 foundation)
 
 `llmd send` snapshots only currently running, exact managed sessions. It previews without reading the selected message source; `-a/--apply` stores the bounded message (16 KiB UTF-8) in the LLMD inbox. This foundation queues messages only; the CLI does not invoke a provider transport. Broadcast membership is fixed at queue time, and stale sessions are not retargeted.
 
