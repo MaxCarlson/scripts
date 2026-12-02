@@ -2,6 +2,8 @@
 
 ## Active Plan
 
+- [`20261201-llmd-64-skill-observability/`](./20261201-llmd-64-skill-observability/STATUS.md) — passive, content-free skill evidence normalization, historical activation attribution, cursor/replay foundations, and coverage-aware CLI; provider ingestion and execution qualification remain pending.
+
 - [`20261201-llmd-v253-lifecycle-preflight/`](./20261201-llmd-v253-lifecycle-preflight/STATUS.md) — reconcile current AGY launch corrections and validate pending-session recovery and inherited workflow resources before state mutation.
 
 - [`20261201-llmd-workflow-resource-reliability/`](./20261201-llmd-workflow-resource-reliability/STATUS.md) — resolve workflow resources from the installed Toolkit bridge runtime, report accurate preflight status, and gate new-session initialization before launch reservation.

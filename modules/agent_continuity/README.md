@@ -46,6 +46,19 @@ llmd agent-number Project LegacyAgent 12 --source "verified handoff record 2026-
 
 `standard`, `handoff`, and `goal` are descriptive workflow metadata only; legacy slots remain untyped until explicitly changed. Each slot receives an immutable `slot_id` and each GUI membership a positive, monotonically allocated `#agent_number`. Numbers are allocated atomically with slot creation, never consumed by dry-run, and never reused. Existing numbers are retained; importing independently verified legacy numbers requires the explicit `agent-number --source` command. JSON keeps its existing schema version and adds optional identity/profile metadata fields.
 
+## Skill-usage evidence (LLMD-64 foundation)
+
+`llmd skills` queries compact observations keyed to provider, environment, exact native session, skill identity/revision, and historical LLMD activation. Filters include GUI, agent, provider, skill, ISO-8601 time bounds, grouping, and JSON. Evidence categories remain distinct: explicit activation, successful instruction read, supporting-resource access, and explicitly attributable procedure execution. The command reports observations only; it does not assess compliance.
+
+```powershell
+llmd skills --provider codex --since 2026-12-01T00:00:00Z -j
+llmd skills --group-by skill
+llmd skills coverage
+llmd skills sync --apply
+```
+
+Provider record ingestion is not yet qualified. Current Claude transcript and Codex rollout layouts are reported unsupported/version-limited, and AGY's available summary index does not expose skill evidence. `sync` therefore reports this coverage gap and does not persist observations until a native reader is qualified. Unknown record shapes, name mentions, failed tool calls, prompts, transcripts, and command bodies are not evidence.
+
 Release review boundaries: persistent profiles are the v2.2.0 slice; workflow types and stable numbering ship together as v2.3.0 because they form checkpoint-ready identity metadata. This branch combines all three for qualification. Checkpoints, runtime discovery, terminal ownership and transfer remain separately owned roadmap work.
 
 ## Portable launch context (LLMD v2.4.0 candidate)
