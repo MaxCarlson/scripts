@@ -2666,7 +2666,16 @@ class DispatcherService:
         self, *, slot_id: str, launch_id: str | None, return_code: int, outcome: str,
         detail: str | None = None, native_session_id: str | None = None,
         session_identity: tuple[str, str, str] | None = None,
+        terminal_launch_id: str | None = None,
     ) -> None:
+        """Record a provider process result with separate pending and terminal IDs.
+
+        ``launch_id`` identifies a pending session-creation operation. A terminal
+        invocation has its own ID and may be correlated only after validating the
+        exact slot/provider/environment/native-session identity.
+        """
+        if terminal_launch_id is not None and (not isinstance(terminal_launch_id, str) or not terminal_launch_id):
+            raise ContinuityError(ErrorCode.INVALID_INPUT, "Terminal launch ID must be a non-empty string.")
         slot = self.get_slot_by_id(slot_id)
         current = slot["current"]
         pending = None
@@ -2689,6 +2698,20 @@ class DispatcherService:
             return
         with _mutation_lock(self.home_dir):
             self._sync()
+            if terminal_launch_id is not None:
+                terminal = self._row(
+                    """SELECT slot_id, provider, environment_id, native_session_id
+                       FROM dispatcher_terminal_launches WHERE launch_id = ?""",
+                    (terminal_launch_id,),
+                )
+                if terminal is None or (
+                    terminal["slot_id"], terminal["provider"], terminal["environment_id"],
+                    terminal["native_session_id"],
+                ) != (slot_id, provider, environment_id, session_id):
+                    raise ContinuityError(
+                        ErrorCode.ASSOCIATION_CONFLICT,
+                        "Terminal launch correlation identity mismatch; process event was not recorded.",
+                    )
             if launch_id and self._row(
                 """SELECT 1 FROM activity_events WHERE event_type = ?
                    AND json_extract(payload_json, '$.launch_id') = ?
@@ -2698,13 +2721,26 @@ class DispatcherService:
                 (EventType.DISPATCHER_PROCESS_OBSERVED.value, launch_id, outcome, return_code, native_session_id),
             ):
                 return
+            if terminal_launch_id and self._row(
+                """SELECT 1 FROM activity_events WHERE event_type = ?
+                   AND json_extract(payload_json, '$.terminal_launch_id') = ?
+                   AND json_extract(payload_json, '$.outcome') = ?
+                   AND json_extract(payload_json, '$.return_code') = ? LIMIT 1""",
+                (EventType.DISPATCHER_PROCESS_OBSERVED.value, terminal_launch_id, outcome, return_code),
+            ):
+                return
+            payload = {
+                "slot_id": slot_id, "launch_id": launch_id, "return_code": return_code,
+                "outcome": outcome, "detail": detail, "native_session_id": native_session_id,
+            }
+            if terminal_launch_id is not None:
+                payload["terminal_launch_id"] = terminal_launch_id
             event = self._event(
                 EventType.DISPATCHER_PROCESS_OBSERVED,
                 environment_id=environment_id,
                 provider=provider,
                 session_id=session_id,
-                payload={"slot_id": slot_id, "launch_id": launch_id, "return_code": return_code,
-                         "outcome": outcome, "detail": detail, "native_session_id": native_session_id},
+                payload=payload,
             )
             self.continuity._emit_and_materialize([event])
 

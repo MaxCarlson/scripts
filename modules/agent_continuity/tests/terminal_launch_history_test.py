@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -699,3 +700,70 @@ def test_last_text_output_marks_unavailable_provenance_explicitly() -> None:
     rendered = output.getvalue()
     assert "session ID not captured" not in rendered
     assert "unavailable" in rendered.casefold()
+
+
+def test_process_observation_correlates_terminal_invocation_separately_from_pending_launch(tmp_path: Path) -> None:
+    dispatcher = DispatcherService(home_dir=tmp_path / "registry")
+    dispatcher.register(gui="Terminal history", name="Agent", provider="codex", session_id="exact-session", apply=True)
+    slot = dispatcher.get_slot(gui="Terminal history", name="Agent")
+    environment_id = slot["current"]["environment_id"]
+    terminal_launch_id = "tlaunch-invocation"
+    dispatcher.record_terminal_launch({
+        "launch_id": terminal_launch_id,
+        "terminal_session_id": str(uuid4()),
+        "slot_id": slot["slot_id"],
+        "slot_name": slot["name"],
+        "provider": "codex",
+        "environment_id": environment_id,
+        "native_session_id": "exact-session",
+        "launch_started_at": "2026-12-02T00:00:00+00:00",
+        "status": "launching",
+        "settings": {},
+    })
+
+    dispatcher.record_process_observation(
+        slot_id=slot["slot_id"],
+        launch_id=None,
+        return_code=17,
+        outcome="nonzero_exit",
+        session_identity=("codex", environment_id, "exact-session"),
+        terminal_launch_id=terminal_launch_id,
+    )
+    dispatcher.record_process_observation(
+        slot_id=slot["slot_id"],
+        launch_id=None,
+        return_code=17,
+        outcome="nonzero_exit",
+        session_identity=("codex", environment_id, "exact-session"),
+        terminal_launch_id=terminal_launch_id,
+    )
+
+    [event] = dispatcher._rows(
+        """SELECT payload_json, provider, environment_id, native_session_id FROM activity_events
+           WHERE event_type = 'dispatcher.process_observed'
+           AND json_extract(payload_json, '$.outcome') = 'nonzero_exit'"""
+    )
+    payload = json.loads(event["payload_json"])
+    assert payload["launch_id"] is None
+    assert payload["terminal_launch_id"] == terminal_launch_id
+    assert payload["slot_id"] == slot["slot_id"]
+    assert (event["provider"], event["environment_id"], event["native_session_id"]) == (
+        "codex", environment_id, "exact-session",
+    )
+
+    other = dispatcher.register(
+        gui="Terminal history", name="Other", provider="agy", session_id="other-session", apply=True,
+    )
+    with pytest.raises(ContinuityError, match="Terminal launch correlation identity mismatch"):
+        dispatcher.record_process_observation(
+            slot_id=other["details"]["slot_id"],
+            launch_id=None,
+            return_code=17,
+            outcome="nonzero_exit",
+            session_identity=("agy", environment_id, "other-session"),
+            terminal_launch_id=terminal_launch_id,
+        )
+    [only_event] = dispatcher._rows(
+        "SELECT payload_json FROM activity_events WHERE event_type = 'dispatcher.process_observed'"
+    )
+    assert json.loads(only_event["payload_json"])["slot_id"] == slot["slot_id"]

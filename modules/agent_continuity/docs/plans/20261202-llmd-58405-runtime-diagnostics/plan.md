@@ -26,3 +26,11 @@ Package metadata and both `scripts_help` entrypoints are advanced to 2.5.5.
 ## Remaining boundary
 
 The prior `UNKNOWN` snapshot cannot be reconstructed from the present database because that runtime observation was not persisted. The two older launch rows remain unresolved until exact same-launch exit evidence or a separately validated reconciliation rule exists. The measured full process inventory is slow; changing enumeration strategy needs a separate completeness-preserving performance qualification.
+
+## Launch-ID correlation follow-up
+
+The IDs belong to two different identity domains. `launch_id` identifies a pending session-creation operation; `dispatcher_terminal_launches.launch_id` identifies one terminal invocation. A resumed invocation may have no pending launch ID, so a process exit could previously be recorded without a reference to its own terminal row. That is a correlation gap in new event provenance, not permission to associate the exit with an older invocation merely because its slot and native session match.
+
+The continuation change adds a distinct `terminal_launch_id` to process-observation events when the exact terminal invocation is known. Before recording the event, LLMD checks that the terminal row matches the same slot, provider, environment and native session. The pending `launch_id` remains independent. The event does not close or rewrite older launch rows, and absence of a process remains insufficient evidence that a session exited.
+
+The earlier `UNKNOWN` runtime observation was not persisted and is unrecoverable. Current runtime evidence and historical lifecycle evidence must therefore remain separate; this follow-up does not reconstruct the missing observation from a newer snapshot.

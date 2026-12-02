@@ -1,6 +1,6 @@
 # Status
 
-- Branch: `fix/llmd-58405-runtime-diagnostics`
+- Branch: `fix/llmd-58405-launch-id-correlation` (continuation from `fd63c57b5b3d25ddd3e83084eff4890a5fab7690`)
 - Base: `origin/main` at `db576324b3587fa9045ed256121dc5db6dd676c9`
 - State: Runtime doctor now exposes safe reasons for indeterminate assessments; package, README, and both help registry entries identify version 2.5.5.
 - Incident inspection: Exact read-only registry and source-event results are summarized in `plan.md`. Fresh runtime evidence matched both exact Claude sessions as running; older open launch rows have no matching launch-ID exit evidence and remain untouched.
@@ -8,5 +8,7 @@
 - Runner provenance: Toolkit candidate `465eb909666f5f01ee117b5d6abeb26c258cb068`; interpreter `C:\Users\mcarls\src\llm-agent-toolkit\.venv\Scripts\python.exe`, Python 3.12.10, pytest 9.2.0; invocation used the approved `llmtk run-consumer-python` windowless boundary with `pytest.main()` in-process and temporary basetemp. Run `llmtk-20261202T005402-63bd1a5c53eb4a4bbd15590dc127b32e-wgl_cwmd`.
 - Static hygiene: `git diff --check` passed.
 - Gates: No production registry mutation, live provider execution, Toolkit write, v2.5.4 release integration, or main merge.
-- Remaining: Full Agent Continuity qualification was not run; only the focused no-child regression set was qualified. The earlier `UNKNOWN` snapshot cannot be reconstructed because that observation was not persisted. The two old open launch records remain unresolved until exact same-launch exit evidence or an independently validated reconciliation rule exists. Full process inventory measured about 20 seconds and was partial; enumeration optimization needs separate completeness-preserving qualification.
-- Next: Review task-only diff, commit and publish the task branch. Do not install or activate hooks.
+- Launch correlation follow-up: Added an optional, separately named `terminal_launch_id` to process observations. New terminal invocation references are checked against exact slot/provider/environment/native-session identity; pending session-creation `launch_id` semantics are unchanged. Earlier open launch rows are not rewritten or inferred closed. Details are in `plan.md`.
+- Qualification follow-up: The new regression function passed through Toolkit `run-consumer-python` using an isolated temporary registry and no provider execution (exit 0; `llmtk-20261202T014657-216d5e7e8f384cef9555d47a70cff1ec-t5dlfydw`). It covers separate pending/terminal IDs, duplicate-exit suppression, exact session provenance and cross-slot/provider rejection. Baseline RED evidence is `llmtk-20261202T013836-2994155551b24713aa96c96dd3799d85-cofyddz1` (`TypeError`: baseline API rejected `terminal_launch_id`). The pytest wrapper attempts did not complete, so this direct invocation is not a pytest-suite result.
+- Remaining: Full Agent Continuity qualification was not run. The earlier `UNKNOWN` snapshot cannot be reconstructed because that observation was not persisted. The two old open launch records remain unresolved until exact same-invocation exit evidence exists. Full process inventory measured about 20 seconds and was partial; enumeration optimization needs separate completeness-preserving qualification. Ruff is unavailable in the approved Toolkit virtual environment (`ruff.exe` and `site-packages\ruff` absent).
+- Next: Review task-only diff and preserve the continuation branch. Do not install or activate hooks.
