@@ -36,3 +36,15 @@
 - Broad qualification is incomplete: one notifications test module cannot collect without `pyotp` in the approved interpreter, and the full Agent Continuity suite has 15 failures including reproduced runner-dependent failures.
 - The host and existing task XML definitions were inspected, but Task Scheduler registration/runtime status remains unknown.
 - No installation, token creation in production, provider-hook activation, external notification delivery, or Toolkit write has occurred.
+
+## 2026-12-02 reconciliation follow-up
+
+- [x] Reconcile the feature candidate with latest fetched `origin/main`; preserve unrelated `snips`/`.gitignore` changes.
+- [x] Review Agent #3 messaging candidate `d5afb20bee22f0c828464c1e595cc13aba171e8c` for shared-path compatibility without merging it or making it a release prerequisite.
+- [x] Correct Codex retry-attempt failure classification and remove/clean up its obsolete `PostModelRequest` notification hook; preserve unrelated provider hooks.
+- [x] Correct Antigravity max-invocation/token-budget termination classification and document native Goal Mode evidence limits.
+- [x] Independently check current Claude task, background notification, turn-failure, and session-end semantics; explicitly leave global goal completion unsupported.
+- [x] Run focused provider lifecycle and reversible installer regressions through the Toolkit windowless boundary: 30 passed, imports verified; Ruff and `git diff --check` pass.
+- [ ] Run complete notifications suite after `pyotp>=2.9.0` is available in the approved Toolkit environment. It is declared in the package dev extra; no installation was authorized, and the synthetic end-to-end test also imports `remote_control` and `scheduler` packages.
+- [ ] Re-run full Agent Continuity suite only after Toolkit owner resolves the already-recorded runner/process failures; do not repeat the unchanged failing run or relax consumer tests.
+- [ ] Windows setup/Notification Center acceptance remains a separately authorized activation requirement; no package refresh, task registration, hook activation, or delivery occurred.

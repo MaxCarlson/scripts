@@ -17,11 +17,12 @@ from agent_continuity.lifecycle_notifications import (
     ("provider", "payload", "expected"),
     [
         ("codex", {"hook_event_name": "PermissionRequest"}, "approval_required"),
-        ("codex", {"hook_event_name": "PostModelRequest", "status": "failed"}, "execution_failure"),
         ("codex", {"hook_event_name": "SessionEnd"}, "session_exit"),
         ("codex", {"hook_event_name": "UserPromptSubmit"}, "resumed"),
         ("agy", {"hookEventName": "Stop", "fullyIdle": True, "terminationReason": "error"}, "execution_failure"),
         ("agy", {"hookEventName": "Stop", "fullyIdle": True}, "response_finished"),
+        ("agy", {"hookEventName": "Stop", "fullyIdle": True, "terminationReason": "MAX_INVOCATIONS"}, "response_finished"),
+        ("agy", {"hookEventName": "Stop", "fullyIdle": True, "terminationReason": "MAX_TOKEN_BUDGET_EXCEEDED"}, "response_finished"),
         ("agy", {"hookEventName": "PostToolUse", "error": "exit status 1"}, "execution_failure"),
         ("codex", {"hook_event_name": "Stop", "stop_hook_active": False}, "response_finished"),
         ("claude", {"hook_event_name": "Notification", "notification_type": "permission_prompt"}, "approval_required"),
@@ -59,6 +60,10 @@ def test_suppresses_premature_completion_during_continuation_or_background_work(
 
 def test_model_request_success_is_not_treated_as_resume_or_idle():
     assert classify_hook_status("codex", {"hook_event_name": "PostModelRequest", "status": "completed"}) is None
+
+
+def test_codex_failed_model_attempt_is_not_reported_as_terminal_execution_failure():
+    assert classify_hook_status("codex", {"hook_event_name": "PostModelRequest", "status": "failed"}) is None
 
 
 def _registry_db(path: Path) -> None:

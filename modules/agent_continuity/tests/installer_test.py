@@ -15,7 +15,21 @@ def test_codex_hook_install_preserves_unrelated_hooks_and_legacy_notify(tmp_path
     (codex_dir / "config.toml").write_text('notify = ["pwsh", "notify.ps1"]\n', encoding="utf-8")
     original_hooks = {
         "description": "Preserve this label",
-        "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo existing-stop"}]}]},
+        "hooks": {
+            "Stop": [{"hooks": [{"type": "command", "command": "echo existing-stop"}]}],
+            "PostModelRequest": [
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "agents hook-notify -p codex",
+                            "_managed_by": "agent_continuity",
+                        },
+                        {"type": "command", "command": "echo existing-model-hook"},
+                    ]
+                }
+            ],
+        },
     }
     (codex_dir / "hooks.json").write_text(json.dumps(original_hooks, indent=2), encoding="utf-8")
 
@@ -39,7 +53,9 @@ def test_codex_hook_install_preserves_unrelated_hooks_and_legacy_notify(tmp_path
     assert len(data["hooks"]["UserPromptSubmit"]) == 1
     assert len(data["hooks"]["UserPromptSubmit"][0]["hooks"]) == 2
     assert len(data["hooks"]["PermissionRequest"][0]["hooks"]) == 1
-    assert len(data["hooks"]["PostModelRequest"][0]["hooks"]) == 1
+    assert data["hooks"]["PostModelRequest"] == [
+        {"hooks": [{"type": "command", "command": "echo existing-model-hook"}]}
+    ]
     assert res2["applied"] is True
 
     st = inspect_hooks_status("codex", config_dir=codex_dir)
@@ -58,7 +74,10 @@ def test_codex_hook_install_preserves_unrelated_hooks_and_legacy_notify(tmp_path
     uninst = uninstall_hooks("codex", config_dir=codex_dir, apply=True)
     assert uninst["changed"] is True
     after_uninst = json.loads((codex_dir / "hooks.json").read_text(encoding="utf-8"))
-    assert after_uninst == original_hooks
+    assert after_uninst["hooks"]["PostModelRequest"] == [
+        {"hooks": [{"type": "command", "command": "echo existing-model-hook"}]}
+    ]
+    assert after_uninst["hooks"]["Stop"] == original_hooks["hooks"]["Stop"]
 
     # Rollback restores backup
     rb = rollback_hooks("codex", config_dir=codex_dir, backup_path=res1["backup_path"], apply=True)

@@ -146,7 +146,8 @@ def _build_codex_hooks(
         "Stop": ({"hooks": [handler, notification_handler]},),
         "SessionEnd": ({"hooks": [handler, notification_handler]},),
         "PermissionRequest": ({"hooks": [notification_handler]},),
-        "PostModelRequest": ({"hooks": [notification_handler]},),
+        # Remove obsolete LLMD attempt-failure hooks without disturbing user hooks.
+        "PostModelRequest": (),
     }
     for event_name, entries in managed_events.items():
         current = hooks.get(event_name, [])
@@ -160,7 +161,10 @@ def _build_codex_hooks(
             if stripped is not None:
                 cleaned.append(stripped)
         cleaned.extend(dict(item) for item in entries)
-        hooks[event_name] = cleaned
+        if cleaned:
+            hooks[event_name] = cleaned
+        else:
+            hooks.pop(event_name, None)
     updated["hooks"] = hooks
     return updated
 

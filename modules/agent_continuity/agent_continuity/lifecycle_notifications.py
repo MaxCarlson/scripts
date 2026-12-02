@@ -60,9 +60,6 @@ def classify_hook_status(provider: str, payload: dict[str, Any]) -> str | None:
     if provider == "codex":
         if native_event == "PermissionRequest":
             return "approval_required"
-        if native_event == "PostModelRequest":
-            status = str(payload.get("status") or "").lower()
-            return "execution_failure" if status == "failed" else None
         if native_event == "Stop":
             return None if payload.get("stop_hook_active") is True else "response_finished"
         if native_event == "SessionEnd":
@@ -80,9 +77,6 @@ def classify_hook_status(provider: str, payload: dict[str, Any]) -> str | None:
                 "error",
                 "failed",
                 "execution_error",
-                "max_invocations",
-                "max_forced_invocations",
-                "max_token_budget_exceeded",
             }:
                 return "execution_failure"
             if reason == "user_canceled":
