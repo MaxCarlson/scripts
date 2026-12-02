@@ -27,3 +27,9 @@
 - [x] Cover the pre-injection recovery/release race and propagate unrelated SQLite finalization errors.
 - [x] Isolate the recognized-Toolkit-launcher test's import-unavailable branch; retain production resolver behavior and importable-bridge coverage.
 - [x] Run the four focused regressions and all three affected test files through Toolkit's approved serial consumer boundary; **64 passed**. Exact receipts and prior full-suite limitations are in STATUS.
+
+## Receipt-finalization atomicity correction — 2026-12-02
+
+- [x] Keep the dispatcher mutation lock released during provider transport and continuously held from final identity revalidation through durable receipt finalization.
+- [x] Verify a competing activation mutation cannot acquire the lock during paused finalization; retain the existing proof that it can acquire the lock during provider I/O.
+- [x] Pass the focused lock-boundary/lifecycle regressions and the final affected-file suite (**65 passed**) through Toolkit's approved serial consumer boundary; pass scoped Ruff and diff hygiene.

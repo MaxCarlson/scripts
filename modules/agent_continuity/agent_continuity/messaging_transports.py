@@ -7,10 +7,12 @@ session; guarded adapters exercise this contract without provider execution.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
+from .errors import ContinuityError
 from .messaging import (
     DeliveryAttempt,
     MessageStore,
@@ -248,6 +250,30 @@ def _is_stale_claim_error(error: ValueError) -> bool:
     }
 
 
+def _finish_attempt_or_return_existing_uncertainty(
+    store: MessageStore,
+    attempt: DeliveryAttempt,
+    outcome: TransportOutcome,
+    *,
+    detail: str | None,
+    acknowledgement_id: str | None,
+) -> DeliveryAttempt:
+    try:
+        return store.finish_attempt(
+            attempt.attempt_id,
+            outcome,
+            detail=detail,
+            acknowledgement_id=acknowledgement_id,
+        )
+    except ValueError as exc:
+        if not _is_stale_claim_error(exc):
+            raise
+        recovered = _recovered_uncertain_attempt(store, attempt)
+        if recovered is None:
+            raise
+        return recovered
+
+
 def deliver_one(
     store: MessageStore,
     dispatcher: Any,
@@ -322,24 +348,33 @@ def deliver_one(
     # switch while the provider request is in flight. Recheck under the short
     # mutation lock before recording a positive receipt; never hold that lock
     # across provider I/O.
+    lock_scope = ExitStack()
     try:
-        with _mutation_lock(dispatcher.home_dir):
-            revalidate(dispatcher, recipient.snapshot)
-    except Exception:
+        lock_scope.enter_context(_mutation_lock(dispatcher.home_dir))
+    except ContinuityError:
+        # If the lock cannot be acquired after provider I/O, no positive
+        # receipt is safe; persist uncertainty without inventing revalidation.
         outcome = TransportOutcome.UNCERTAIN
         detail = "recipient_identity_changed_during_injection"
         acknowledgement_id = None
-    try:
-        return store.finish_attempt(
-            attempt.attempt_id,
+        return _finish_attempt_or_return_existing_uncertainty(
+            store,
+            attempt,
             outcome,
             detail=detail,
             acknowledgement_id=acknowledgement_id,
         )
-    except ValueError as exc:
-        if not _is_stale_claim_error(exc):
-            raise
-        recovered = _recovered_uncertain_attempt(store, attempt)
-        if recovered is None:
-            raise
-        return recovered
+    with lock_scope:
+        try:
+            revalidate(dispatcher, recipient.snapshot)
+        except Exception:
+            outcome = TransportOutcome.UNCERTAIN
+            detail = "recipient_identity_changed_during_injection"
+            acknowledgement_id = None
+        return _finish_attempt_or_return_existing_uncertainty(
+            store,
+            attempt,
+            outcome,
+            detail=detail,
+            acknowledgement_id=acknowledgement_id,
+        )

@@ -442,6 +442,54 @@ def test_dispatcher_mutation_lock_is_released_during_transport_io(tmp_path) -> N
     assert attempt is not None and attempt.outcome is TransportOutcome.DELIVERED
 
 
+def test_dispatcher_mutation_lock_is_held_through_receipt_finalization(tmp_path) -> None:
+    from agent_continuity.dispatcher import _mutation_lock
+    from agent_continuity.errors import ContinuityError
+
+    store = MessageStore(tmp_path)
+    message = store.enqueue("revalidate through receipt", [_recipient()])
+    recipient_id = message.recipients[0].recipient_id
+    dispatcher = _Dispatcher()
+    dispatcher.home_dir = tmp_path
+    finish_entered = Event()
+    release_finish = Event()
+    original_finish = store.finish_attempt
+
+    def block_finish_until_checked(*args, **kwargs):
+        finish_entered.set()
+        if not release_finish.wait(timeout=5):
+            raise TimeoutError("guarded finalization test release timed out")
+        return original_finish(*args, **kwargs)
+
+    store.finish_attempt = block_finish_until_checked
+    transport = GuardedTransport(DeliveryReceipt(TransportOutcome.DELIVERED, "guarded_acceptance"))
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        delivery = pool.submit(
+            deliver_one,
+            store,
+            dispatcher,
+            message.message_id,
+            recipient_id,
+            transport,
+            revalidate=lambda *_args: None,
+        )
+        assert finish_entered.wait(timeout=5)
+        mutation_acquired = False
+        try:
+            with _mutation_lock(tmp_path, blocking=False):
+                mutation_acquired = True
+        except ContinuityError:
+            pass
+        finally:
+            release_finish.set()
+
+        attempt = delivery.result(timeout=10)
+
+    assert not mutation_acquired, "dispatcher mutation lock was released before receipt finalization"
+    assert attempt is not None and attempt.outcome is TransportOutcome.DELIVERED
+
+
 def test_end_to_end_guarded_delivery_revalidates_actual_dispatcher_identity(tmp_path) -> None:
     dispatcher = DispatcherService(home_dir=tmp_path)
     dispatcher.create_gui("Research", apply=True)
