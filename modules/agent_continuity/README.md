@@ -62,6 +62,8 @@ The v2.5.3 maintenance candidate validates pending-session cwd and provider sett
 
 The v2.5.4 maintenance candidate binds post-exit lifecycle actions to the exact provider session that ran and exited. It refreshes the slot after bootstrap/exit reconciliation, refuses menu actions if the selected session changed, and carries only invocation-scoped arguments (not injected profile settings) into provider-switch choices. Lifecycle state updates compare the expected native session under registry and slot locks.
 
+The v2.5.5 maintenance update makes `llmd doctor` explain indeterminate runtime observations, including skipped local discovery, absent exact observations, partial process inventories, and unavailable evidence sources. `NOT OBSERVED` explicitly does not establish that a provider session exited. Diagnostic evidence includes only safe component codes and counts.
+
 ```powershell
 llmd start Project Agent -p codex -N -I .\AGENTS.md --instructions-file .\review\rules.md -d
 llmd start Project Agent -p codex -N -Y -I .\AGENTS.md -a
