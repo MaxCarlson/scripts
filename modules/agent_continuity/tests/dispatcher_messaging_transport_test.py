@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -274,6 +276,54 @@ def test_activation_change_during_transport_io_records_uncertain_outcome(tmp_pat
     assert store.claim_recipient(
         message.message_id, recipient_id, expected_snapshot=transport.calls[0][0]
     ) is None
+
+
+def test_dispatcher_mutation_lock_is_released_during_transport_io(tmp_path) -> None:
+    from agent_continuity.dispatcher import _mutation_lock
+    from agent_continuity.errors import ContinuityError
+
+    store = MessageStore(tmp_path)
+    message = store.enqueue("bounded guarded delivery", [_recipient()])
+    recipient_id = message.recipients[0].recipient_id
+    dispatcher = _Dispatcher()
+    dispatcher.home_dir = tmp_path
+    entered_transport = Event()
+    release_transport = Event()
+
+    class BlockingTransport:
+        def capability(self, _recipient):
+            return TransportCapability(True, "guarded_blocking_test")
+
+        def deliver(self, *_args, **_kwargs):
+            entered_transport.set()
+            if not release_transport.wait(timeout=5):
+                raise TimeoutError("guarded transport test release timed out")
+            return DeliveryReceipt(TransportOutcome.DELIVERED, "guarded_acceptance")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        delivery = pool.submit(
+            deliver_one,
+            store,
+            dispatcher,
+            message.message_id,
+            recipient_id,
+            BlockingTransport(),
+            revalidate=lambda *_args: None,
+        )
+        assert entered_transport.wait(timeout=5)
+        mutation_acquired = False
+        try:
+            with _mutation_lock(tmp_path, blocking=False):
+                mutation_acquired = True
+        except ContinuityError:
+            pass
+        finally:
+            release_transport.set()
+
+        attempt = delivery.result(timeout=10)
+
+    assert mutation_acquired, "dispatcher mutation lock remained held during provider I/O"
+    assert attempt is not None and attempt.outcome is TransportOutcome.DELIVERED
 
 
 def test_end_to_end_guarded_delivery_revalidates_actual_dispatcher_identity(tmp_path) -> None:

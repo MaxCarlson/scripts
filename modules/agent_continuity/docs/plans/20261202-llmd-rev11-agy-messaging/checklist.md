@@ -8,9 +8,14 @@
 - [x] Add regressions for cross-page stale backlog, recovery/uncertain concurrency, wrong-owner completion/release/late receipt, transport-time activation drift, and one-shot AGY claim use.
 - [x] Confirm a red run against the pre-fix candidate and a green focused run through Toolkit's approved consumer validator.
 - [x] Run the full D1/D2 focused changed-path selection, including CLI recipient scopes and D1 diagnostic/correlation tests: 114 passed, four workers, exit 0.
+- [x] Requalify the focused D1/D2 selection with the lock-during-I/O regression: 115 passed, four workers, exit 0 (193.50 seconds); the exact lock node also passed serially.
 - [x] Measure exact-session AGY hook latency using disposable registries and guarded evidence only: 0.1823 sec in-process; executable startup and a live AGY hook remain unqualified.
+- [x] Publish D2-06 provider eligibility, route availability, turn behavior, receipt levels and independent operational gates in `docs/messaging-capability-matrix.md`.
+- [x] Run an actual subprocess CLI smoke through Toolkit's managed runner: candidate import path, version 2.7.0, redacted queue-only dry-run on a disposable home, no message-store creation. Exact-recipient/partial outcomes remain covered by guarded parser/dispatch tests, not a native provider run.
 - [x] Review additional D1 gaps in final path review; no changes to legacy routes were needed.
+- [x] Reconcile D1-01 baseline compatibility and D1-02 identity deltas with integrated tests for CLI/schema/history/replay, runtime evidence, mixed-version recovery and terminal-invocation correlation.
 - [x] Run applicable full `agent_continuity`, `terminal_launcher`, and `scripts_help` validation through the approved boundary; classify only evidence-backed baseline or runner failures. `agent_continuity` is 692 passed/4 baseline failures; terminal launcher 79 passed; scripts_help 72 passed/1 environment-dependent skip. Exact matched baseline receipts and the two previously documented stream timeout cases are recorded in STATUS.
+- [x] Record the four full-suite failures as unresolved release blockers, not a waiver. This branch is qualified for independent offline review, not for release approval.
 - [x] Run scoped Ruff/static checks, version/help checks, import provenance, and diff hygiene. One test import-order issue was corrected, then Ruff and that test passed.
 - [x] Update the existing LLMD v2.1 STATUS/checklist with Rev 1.1 integration evidence while retaining historical entries.
 - [x] Review the task-only diff, commit and push the isolated candidate branch, and verify the remote SHA using normal Git (`99ebd0870ce31bafb8653fd46f7fde0e98808389`).
