@@ -270,3 +270,9 @@ experiments/qwen_runtime_investigation/evidence/*.sqlite*
 experiments/qwen_runtime_investigation/evidence/*.db
 experiments/qwen_runtime_investigation/evidence/*.wal
 experiments/qwen_runtime_investigation/evidence/*.shm
+
+
+*.sqlite3-shm
+*.sqlite3-wal
+
+diagnostics/
