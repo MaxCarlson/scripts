@@ -261,3 +261,10 @@
 - [x] Document exact future Codex disposable-home procedure, expected zero-turn allocation/attach and optional one-turn smoke; keep it unexecuted pending explicit authorization.
 - [ ] Obtain a provider-supported isolated AGY CLI store and a verified pre-turn workspace receipt before live qualification or activation.
 - [ ] Separately authorize and run live provider qualification; keep all production allocation gates closed until evidence is reviewed.
+
+## LLMD-64 native evidence follow-up
+
+- [x] Preserve recorded historical revisions and require exact packaged resource-ID matches before using current bridge metadata.
+- [x] Distinguish deterministic procedure start, success, and failure outcomes in normalized evidence.
+- [x] Survey bounded, sanitized metadata from existing local Codex, Claude, and AGY records; keep provider coverage unsupported because no native skill schema was verified.
+- [x] Qualify changed skill observation/CLI tests through Toolkit consumer validation: 24 passed with four workers; receipt is recorded in the LLMD-64 `STATUS.md`.

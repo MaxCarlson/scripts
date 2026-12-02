@@ -267,3 +267,11 @@
 - The separately authorized Codex disposable-home procedure and zero/one-turn expectations are documented in `docs/llmd-60-startup-performance.md`; it was not run. AGY live qualification remains blocked pending a verified isolated authenticated CLI store and supported pre-turn workspace receipt. No provider command, login, model turn, production registry, install, or shutdown was run in this qualification pass.
 - Published the offline qualification candidate on `feature/llmd-57-portable-launch-context-20261127` at `4e10971af743ba39023e9602ed9e016d52bb4f94`; the remote ref was verified at that SHA. The worktree is clean. Main was not changed.
 - Next: request separate authorization before any live provider login, allocation, exact-session attach, or model turn. Keep native dispatcher gates disabled until provider-specific evidence is reviewed.
+
+### LLMD-64 native-evidence follow-up — 2026-12-02
+
+- Preserved historical skill revisions: currently packaged content no longer substitutes for the digest recorded by a native event, and absent historical revisions remain unknown. Current bridge metadata verifies a stable resource ID only when the event names that exact ID.
+- Normalized procedure evidence now distinguishes explicit `started`, `succeeded`, and `failed` outcomes; a false success boolean alone is not treated as evidence of a failed procedure.
+- Read-only bounded metadata survey sampled at most four recent JSON/JSONL files per Codex, Claude, and AGY store (each <=512 KiB; <=40 records/file). No explicit skill-evidence schema appeared. Generic Claude command/tool-use fields are insufficient to infer skill use or procedure outcome. Transcript and instruction text were not emitted.
+- Focused skill observability and CLI tests: **24 passed** with four verified workers using Toolkit consumer validation at `a9d587b8fba030d8c6d050eb57e82b0792adcade`. Receipt: `C:\llmd57\.scratch\llmd64-provenance-validation\llmtk-20261202T005207-2c3f713634194421aa1737828c7bef8c-qofusvn7`.
+- Native Codex/Claude/AGY readers remain unsupported; no reader was added without native schema and sanitized fixture evidence. Historical attribution continues to use immutable activation history independent of the slot's current activation. The full module suite's shared validation failures and missing Ruff remain unresolved.

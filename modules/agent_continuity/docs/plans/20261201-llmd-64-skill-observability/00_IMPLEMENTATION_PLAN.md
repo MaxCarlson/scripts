@@ -11,11 +11,11 @@ Accepted evidence categories:
 - `explicit_activation`: the provider record identifies a skill activation by canonical skill identity.
 - `instruction_read`: the record shows a successful read/delivery of the canonical `SKILL.md` resource.
 - `supporting_resource_access`: a successful read of a resource belonging to the canonical skill bundle.
-- `procedure_execution`: only when a native record explicitly associates an executed procedure with that skill.
+- `procedure_execution`: only when a native record explicitly associates an executed procedure with that skill. Preserve `started`, `succeeded`, and `failed` as separate outcomes only when the source encodes each outcome deterministically; a boolean failure flag without a documented meaning is not evidence of failure.
 
 Do not infer use from a prompt, skill name mention, model prose, a tool call without a successful result, or temporal proximity. Do not infer compliance. Store no prompt, transcript, command, source bytes or secret values.
 
-Packaged resources resolve through the existing `local_agent_bridge` metadata (`resource_id`, resource digest, canonical name). External resources use a provider-scoped identity only when an explicit native record identifies them. Unresolved identities remain unresolved instead of being merged by display name. Revision is a separate identity attribute; different content digests are not silently collapsed.
+Packaged resources resolve through the existing `local_agent_bridge` metadata (`resource_id`, resource digest, canonical name) only when the native record contains the same stable resource ID. The current package digest must never replace a historical record's revision; if historical revision is absent, report it as unknown. External resources use a provider-scoped identity only when an explicit native record identifies them. Unresolved identities remain unresolved instead of being merged by display name. Revision is a separate identity attribute; different content digests are not silently collapsed.
 
 ## Persistence and recovery
 

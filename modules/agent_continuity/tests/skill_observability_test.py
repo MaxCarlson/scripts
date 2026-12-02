@@ -97,6 +97,56 @@ def test_normalizer_ignores_mentions_failed_tool_results_and_unknown_schemas():
     ) is None
 
 
+@pytest.mark.parametrize("outcome", ["started", "succeeded", "failed"])
+def test_procedure_evidence_preserves_deterministic_outcome(outcome: str):
+    record = _record("procedure_execution", succeeded=False)
+    record["skill_evidence"]["outcome"] = outcome
+    observation = normalize_native_skill_record(
+        "codex", "env-1", "session-1", record,
+        source_key="source", byte_offset=0, raw_line=json.dumps(record).encode() + b"\n",
+    )
+
+    assert observation is not None
+    assert observation.procedure_outcome == outcome
+
+
+def test_historical_skill_revision_is_not_replaced_by_current_package_digest(monkeypatch):
+    import agent_continuity.skill_observability as skill_observability
+
+    old_revision = "a" * 64
+    current_revision = "b" * 64
+    monkeypatch.setattr(
+        skill_observability,
+        "_packaged_skill_metadata",
+        lambda *_: ("codex.custom-skill.review-helpers", current_revision),
+    )
+    record = _record()
+    record["skill_evidence"]["skill"]["resource_id"] = "codex.custom-skill.review-helpers"
+    record["skill_evidence"]["revision"] = old_revision
+    observation = normalize_native_skill_record(
+        "codex", "env-1", "session-1", record,
+        source_key="source", byte_offset=0, raw_line=json.dumps(record).encode() + b"\n",
+    )
+
+    assert observation is not None
+    assert observation.skill_id == "local-agent-bridge:codex.custom-skill.review-helpers"
+    assert observation.revision == old_revision
+
+
+def test_current_packaged_skill_digest_is_not_used_as_historical_revision(monkeypatch):
+    import agent_continuity.skill_observability as skill_observability
+
+    monkeypatch.setattr(skill_observability, "_packaged_skill_metadata", lambda *_: ("current-id", "b" * 64))
+    record = _record()
+    observation = normalize_native_skill_record(
+        "codex", "env-1", "session-1", record,
+        source_key="source", byte_offset=0, raw_line=json.dumps(record).encode() + b"\n",
+    )
+
+    assert observation is not None
+    assert observation.revision is None
+
+
 def test_unresolved_same_name_skills_are_not_merged():
     record = _record()
     record["skill_evidence"]["skill"].pop("skill_id")
@@ -144,6 +194,25 @@ def test_historical_attribution_ends_when_slot_activates_a_different_session():
     assert attribute_historical_activation(observation, [_activation(), later]).attribution_status == (
         AttributionStatus.UNATTRIBUTED.value
     )
+
+
+def test_historical_event_keeps_prior_activation_after_current_slot_changed():
+    record = _record()
+    record["timestamp"] = "2026-12-01T11:15:00Z"
+    observation = normalize_native_skill_record(
+        "claude", "env-1", "session-1", record,
+        source_key="source", byte_offset=0, raw_line=json.dumps(record).encode() + b"\n",
+    )
+    assert observation is not None
+    current = _activation(
+        activation_id="activation-2", sequence=2, provider="codex", native_session_id="session-2",
+        activated_at="2026-12-01T11:30:00Z",
+    )
+
+    attributed = attribute_historical_activation(observation, [_activation(), current])
+
+    assert attributed.attribution_status == AttributionStatus.EXACT.value
+    assert attributed.activation_id == "activation-1"
 
 
 def test_jsonl_cursor_advances_only_after_complete_records_and_replay_is_idempotent(tmp_path: Path):

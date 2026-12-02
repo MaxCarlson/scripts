@@ -32,6 +32,12 @@ class SkillEvidenceKind(StrEnum):
     PROCEDURE_EXECUTION = "procedure_execution"
 
 
+class ProcedureOutcome(StrEnum):
+    STARTED = "started"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+
+
 class AttributionStatus(StrEnum):
     EXACT = "exact"
     UNATTRIBUTED = "unattributed"
@@ -68,6 +74,7 @@ class SkillObservation:
     gui_alias: str | None = None
     agent_number: int | None = None
     agent_name: str | None = None
+    procedure_outcome: str | None = None
 
     def to_payload(self) -> dict[str, Any]:
         return asdict(self)
@@ -197,7 +204,17 @@ def normalize_native_skill_record(
     if not isinstance(evidence, dict) or evidence.get("schema_version") != 1:
         return None
     kind = evidence.get("kind")
-    if kind not in {entry.value for entry in SkillEvidenceKind} or evidence.get("succeeded") is not True:
+    if kind not in {entry.value for entry in SkillEvidenceKind}:
+        return None
+    procedure_outcome = None
+    if kind == SkillEvidenceKind.PROCEDURE_EXECUTION.value:
+        raw_outcome = evidence.get("outcome")
+        if raw_outcome is None and evidence.get("succeeded") is True:
+            raw_outcome = ProcedureOutcome.SUCCEEDED.value
+        if raw_outcome not in {entry.value for entry in ProcedureOutcome}:
+            return None
+        procedure_outcome = str(raw_outcome)
+    elif evidence.get("succeeded") is not True:
         return None
     skill = evidence.get("skill")
     if not isinstance(skill, dict) or not isinstance(skill.get("name"), str):
@@ -207,11 +224,12 @@ def normalize_native_skill_record(
         skill.get("resource_id") or skill.get("skill_id")
     ):
         return None
-    revision = evidence.get("revision")
+    revision = evidence.get("revision") or skill.get("revision")
     packaged = _packaged_skill_metadata(provider_name, skill["name"])
-    resource_id = packaged[0] if packaged else None
-    if packaged:
-        revision = packaged[1]
+    recorded_resource_id = skill.get("resource_id") if isinstance(skill.get("resource_id"), str) else None
+    # Current files may verify a stable resource ID, but their digest is not
+    # historical evidence. Name-only matching must never rewrite provenance.
+    resource_id = recorded_resource_id if packaged and recorded_resource_id == packaged[0] else None
     native_skill_id = skill.get("skill_id") if isinstance(skill.get("skill_id"), str) else None
     if resource_id or native_skill_id:
         skill_id, verified_revision = canonical_skill_identity(
@@ -252,6 +270,7 @@ def normalize_native_skill_record(
         source_timestamp=source_time.isoformat().replace("+00:00", "Z"),
         source_event_type="provider_skill_record",
         attribution_status=AttributionStatus.UNATTRIBUTED.value,
+        procedure_outcome=procedure_outcome,
     )
 
 
