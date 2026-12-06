@@ -3776,6 +3776,10 @@ class DispatcherService:
         project: str | None = None,
         principal_id: str | None = None,
         policy_id: str | None = None,
+        policy_digest: str | None = None,
+        grant_digest: str | None = None,
+        canonical_repo_path: str | None = None,
+        bound_repo_path: str | None = None,
         status: str,
         reason_codes: Sequence[str] = (),
         chars_used: int = 0,
@@ -3799,6 +3803,10 @@ class DispatcherService:
                 "project": None if status in {"scope_denied", "revoked"} else project,
                 "principal_id": principal_id,
                 "policy_id": policy_id,
+                "policy_digest": policy_digest,
+                "grant_digest": grant_digest,
+                "canonical_repo_path": canonical_repo_path,
+                "bound_repo_path": bound_repo_path,
                 "chars_used": chars_used,
                 "framing_chars": framing_chars,
                 "total_delivered_chars": total_delivered_chars,
@@ -3825,13 +3833,20 @@ class DispatcherService:
         expected_project: str | None = None,
         expected_bound_repo: str | None = None,
         expected_policy_id: str | None = None,
+        expected_policy_digest: str | None = None,
+        expected_grant_digest: str | None = None,
         expected_principal_id: str | None = None,
         require_canonical_repo: Path | None = None,
     ) -> tuple[dict[str, Any] | None, str | None, tuple[str, ...]]:
         """Validate live slot, launch, assignment, repo binding, and policy under mutation lock."""
         from .project_card_host import SUPPORTED_PROJECT_CARD_PROVIDERS, canonicalize_repo_path
 
-        is_reauth = expected_project is not None or expected_policy_id is not None
+        is_reauth = (
+            expected_project is not None
+            or expected_policy_id is not None
+            or expected_policy_digest is not None
+            or expected_grant_digest is not None
+        )
         normalized_provider = str(provider or "").strip().casefold()
         if normalized_provider not in SUPPORTED_PROJECT_CARD_PROVIDERS:
             return None, "unsupported", ("unsupported_provider_delivery_path",)
@@ -3845,6 +3860,8 @@ class DispatcherService:
             )
         if expected_policy_id is not None and current_policy.policy_id != expected_policy_id:
             return None, "revoked", ("policy_replaced",)
+        if expected_policy_digest is not None and current_policy.policy_digest != expected_policy_digest:
+            return None, "revoked", ("policy_grant_changed",)
 
         principal_id = self.project_card_principal(slot_id=slot_id, provider=normalized_provider)
         if expected_principal_id is not None and principal_id != expected_principal_id:
@@ -3918,17 +3935,21 @@ class DispatcherService:
                 "revoked" if is_reauth else "scope_denied",
                 auth_reasons or ("authorization_denied",),
             )
+        if expected_grant_digest is not None and grant.grant_digest != expected_grant_digest:
+            return None, "revoked", ("policy_grant_changed",)
 
         return (
             {
                 "policy": current_policy,
                 "policy_id": current_policy.policy_id,
+                "policy_digest": current_policy.policy_digest,
                 "provider": normalized_provider,
                 "principal_id": principal_id,
                 "project": assigned_project,
                 "canonical_repo": canonical_repo,
                 "bound_repo": str(bound_repo) if bound_repo is not None else None,
                 "grant": grant,
+                "grant_digest": grant.grant_digest,
             },
             None,
             (),
@@ -4063,11 +4084,13 @@ class DispatcherService:
 
             active_policy = scope["policy"]
             policy_id = scope["policy_id"]
+            policy_digest = scope["policy_digest"]
             principal_id = scope["principal_id"]
             assigned_project = scope["project"]
             canonical_repo = scope["canonical_repo"]
             bound_repo = scope["bound_repo"]
             grant = scope["grant"]
+            grant_digest = scope["grant_digest"]
 
             # Atomically reserve the single disclosure opportunity BEFORE calling Memory.
             self._emit_project_card_metadata_event(
@@ -4080,6 +4103,10 @@ class DispatcherService:
                 project=assigned_project,
                 principal_id=principal_id,
                 policy_id=policy_id,
+                policy_digest=policy_digest,
+                grant_digest=grant_digest,
+                canonical_repo_path=str(canonical_repo),
+                bound_repo_path=bound_repo,
                 status="reserved",
             )
 
@@ -4224,6 +4251,8 @@ class DispatcherService:
                 expected_project=assigned_project,
                 expected_bound_repo=bound_repo,
                 expected_policy_id=policy_id,
+                expected_policy_digest=policy_digest,
+                expected_grant_digest=grant_digest,
                 expected_principal_id=principal_id,
                 require_canonical_repo=canonical_repo,
             )
@@ -4239,6 +4268,10 @@ class DispatcherService:
                     project=assigned_project,
                     principal_id=principal_id,
                     policy_id=policy_id,
+                    policy_digest=policy_digest,
+                    grant_digest=grant_digest,
+                    canonical_repo_path=str(canonical_repo),
+                    bound_repo_path=bound_repo,
                     status=reauth_status or "revoked",
                     reason_codes=reasons,
                 )
@@ -4260,6 +4293,10 @@ class DispatcherService:
                 project=assigned_project,
                 principal_id=principal_id,
                 policy_id=policy_id,
+                policy_digest=reauth_scope["policy_digest"],
+                grant_digest=reauth_scope["grant_digest"],
+                canonical_repo_path=str(reauth_scope["canonical_repo"]),
+                bound_repo_path=reauth_scope["bound_repo"],
                 status="fresh",
                 reason_codes=disclosure.reason_codes,
                 chars_used=disclosure.chars_used,
@@ -4282,8 +4319,12 @@ class DispatcherService:
             total_delivered_chars=total_chars,
             delivery_prompt=composed_prompt,
             advisory_block=advisory_block,
-            canonical_repo_path=str(canonical_repo),
-            bound_repo_path=bound_repo,
+            canonical_repo_path=str(reauth_scope["canonical_repo"]),
+            bound_repo_path=reauth_scope["bound_repo"],
+            slot_id=slot_id,
+            environment_id=environment_id,
+            policy_digest=reauth_scope["policy_digest"],
+            grant_digest=reauth_scope["grant_digest"],
         )
 
     def mark_project_card_submitted(
@@ -4298,9 +4339,16 @@ class DispatcherService:
         policy: Any = None,
         status: str = "submitted_uncertain",
     ) -> bool:
-        """Revalidate exact current authorization and durably record submission before spawn."""
-        if advisory_result is not None and not getattr(advisory_result, "applied", False):
+        """Revalidate exact prepared disclosure and live authorization before submission."""
+        from .project_card_host import canonicalize_repo_path
+
+        if advisory_result is not None and (
+            not getattr(advisory_result, "applied", False)
+            or getattr(advisory_result, "status", None) != "fresh"
+        ):
             return False
+
+        normalized_provider = str(provider or "").strip().casefold()
 
         with _mutation_lock(self.home_dir):
             self._sync()
@@ -4314,32 +4362,121 @@ class DispatcherService:
             if any(str(ev["payload"].get("outcome") or "") in terminal_outcomes for ev in prior_events):
                 return False
 
-            prepared_payload: dict[str, Any] = {}
-            for ev in reversed(prior_events):
-                if ev["payload"].get("outcome") in {"p3d_card_disclosure_prepared", "p3d_card_disclosure_reserved"}:
-                    prepared_payload = ev["payload"]
-                    break
+            reserved_ev: dict[str, Any] | None = None
+            prepared_ev: dict[str, Any] | None = None
+            for ev in prior_events:
+                payload = ev["payload"]
+                outcome = payload.get("outcome")
+                if outcome == "p3d_card_disclosure_reserved":
+                    reserved_ev = ev
+                elif outcome == "p3d_card_disclosure_prepared":
+                    prepared_ev = ev
 
-            expected_project = getattr(advisory_result, "project", None) or prepared_payload.get("project")
-            expected_principal_id = getattr(advisory_result, "principal_id", None) or prepared_payload.get("principal_id")
-            expected_policy_id = getattr(advisory_result, "policy_id", None) or prepared_payload.get("policy_id")
-            confirmed_native_session_id = getattr(advisory_result, "confirmed_native_session_id", None)
-            effective_repo = repo_path or getattr(advisory_result, "canonical_repo_path", None)
-            if effective_repo is None:
-                pending = self._row(
-                    "SELECT cwd FROM dispatcher_pending_launches WHERE launch_id = ? AND slot_id = ?",
-                    (launch_id, slot_id),
+            if reserved_ev is None or prepared_ev is None:
+                self._emit_project_card_metadata_event(
+                    outcome="p3d_card_disclosure_omitted",
+                    slot_id=slot_id,
+                    launch_id=launch_id,
+                    provider=normalized_provider,
+                    environment_id=environment_id,
+                    confirmed_native_session_id=getattr(advisory_result, "confirmed_native_session_id", None),
+                    status="revoked",
+                    reason_codes=("prepared_disclosure_missing",),
                 )
-                if pending and pending.get("cwd"):
-                    effective_repo = pending["cwd"]
+                return False
 
-            if advisory_result is not None:
-                expected_bound_repo = getattr(advisory_result, "bound_repo_path", None)
-            else:
-                current_assignment = self.get_slot_project_assignment(slot_id)
-                expected_bound_repo = current_assignment.get("canonical_repo_path") if current_assignment else None
+            reserved_payload = reserved_ev["payload"]
+            prepared_payload = prepared_ev["payload"]
+            expected_project = prepared_payload.get("project")
+            expected_principal_id = prepared_payload.get("principal_id")
+            expected_policy_id = prepared_payload.get("policy_id")
+            expected_policy_digest = prepared_payload.get("policy_digest")
+            expected_grant_digest = prepared_payload.get("grant_digest")
+            expected_canonical_repo = prepared_payload.get("canonical_repo_path")
+            expected_bound_repo = prepared_payload.get("bound_repo_path")
+            confirmed_native_session_id = prepared_payload.get("confirmed_native_session_id")
 
-            normalized_provider = str(provider or "").strip().casefold()
+            # Verify exact binding between reserved/prepared records, submission arguments, and advisory_result.
+            prepared_matches = (
+                reserved_payload.get("slot_id") == slot_id
+                and reserved_payload.get("launch_id") == launch_id
+                and str(reserved_ev.get("provider") or "").strip().casefold() == normalized_provider
+                and reserved_ev.get("environment_id") == environment_id
+                and prepared_payload.get("slot_id") == slot_id
+                and prepared_payload.get("launch_id") == launch_id
+                and str(prepared_ev.get("provider") or "").strip().casefold() == normalized_provider
+                and prepared_ev.get("environment_id") == environment_id
+                and prepared_payload.get("status") == "fresh"
+                and bool(expected_canonical_repo)
+                and bool(expected_policy_digest)
+                and bool(expected_grant_digest)
+            )
+            if prepared_matches and advisory_result is not None:
+                adv_slot = getattr(advisory_result, "slot_id", None)
+                adv_env = getattr(advisory_result, "environment_id", None)
+                prepared_matches = (
+                    getattr(advisory_result, "host_reservation_id", None) == launch_id
+                    and (adv_slot is None or adv_slot == slot_id)
+                    and (adv_env is None or adv_env == environment_id)
+                    and str(getattr(advisory_result, "provider", "") or "").strip().casefold() == normalized_provider
+                    and getattr(advisory_result, "project", None) == expected_project
+                    and getattr(advisory_result, "principal_id", None) == expected_principal_id
+                    and getattr(advisory_result, "policy_id", None) == expected_policy_id
+                    and getattr(advisory_result, "policy_digest", None) == expected_policy_digest
+                    and getattr(advisory_result, "grant_digest", None) == expected_grant_digest
+                    and self._norm_repo_path(getattr(advisory_result, "canonical_repo_path", None))
+                    == self._norm_repo_path(expected_canonical_repo)
+                    and self._norm_repo_path(getattr(advisory_result, "bound_repo_path", None))
+                    == self._norm_repo_path(expected_bound_repo)
+                    and getattr(advisory_result, "confirmed_native_session_id", None) == confirmed_native_session_id
+                )
+
+            if not prepared_matches:
+                self._emit_project_card_metadata_event(
+                    outcome="p3d_card_disclosure_omitted",
+                    slot_id=slot_id,
+                    launch_id=launch_id,
+                    provider=normalized_provider,
+                    environment_id=environment_id,
+                    confirmed_native_session_id=confirmed_native_session_id,
+                    project=expected_project,
+                    principal_id=expected_principal_id,
+                    policy_id=expected_policy_id,
+                    policy_digest=expected_policy_digest,
+                    grant_digest=expected_grant_digest,
+                    canonical_repo_path=expected_canonical_repo,
+                    bound_repo_path=expected_bound_repo,
+                    status="revoked",
+                    reason_codes=("prepared_disclosure_mismatch",),
+                )
+                return False
+
+            effective_repo: Path | None = None
+            if repo_path is not None:
+                try:
+                    effective_repo = canonicalize_repo_path(repo_path)
+                except (TypeError, ValueError):
+                    effective_repo = None
+                if effective_repo is None or self._norm_repo_path(effective_repo) != self._norm_repo_path(expected_canonical_repo):
+                    self._emit_project_card_metadata_event(
+                        outcome="p3d_card_disclosure_omitted",
+                        slot_id=slot_id,
+                        launch_id=launch_id,
+                        provider=normalized_provider,
+                        environment_id=environment_id,
+                        confirmed_native_session_id=confirmed_native_session_id,
+                        project=expected_project,
+                        principal_id=expected_principal_id,
+                        policy_id=expected_policy_id,
+                        policy_digest=expected_policy_digest,
+                        grant_digest=expected_grant_digest,
+                        canonical_repo_path=expected_canonical_repo,
+                        bound_repo_path=expected_bound_repo,
+                        status="revoked",
+                        reason_codes=("prepared_disclosure_mismatch",),
+                    )
+                    return False
+
             if confirmed_native_session_id and self._has_confirmed_session_disclosure(
                 slot_id=slot_id,
                 provider=normalized_provider,
@@ -4356,6 +4493,10 @@ class DispatcherService:
                     project=expected_project,
                     principal_id=expected_principal_id,
                     policy_id=expected_policy_id,
+                    policy_digest=expected_policy_digest,
+                    grant_digest=expected_grant_digest,
+                    canonical_repo_path=expected_canonical_repo,
+                    bound_repo_path=expected_bound_repo,
                     status="budget_exhausted",
                     reason_codes=("session_disclosure_already_consumed",),
                 )
@@ -4366,12 +4507,15 @@ class DispatcherService:
                 launch_id=launch_id,
                 provider=normalized_provider,
                 environment_id=environment_id,
-                repo_path=effective_repo,
+                repo_path=effective_repo or expected_canonical_repo,
                 policy=policy,
                 expected_project=expected_project,
                 expected_bound_repo=expected_bound_repo,
                 expected_policy_id=expected_policy_id,
+                expected_policy_digest=expected_policy_digest,
+                expected_grant_digest=expected_grant_digest,
                 expected_principal_id=expected_principal_id,
+                require_canonical_repo=effective_repo,
             )
             if scope is None:
                 self._emit_project_card_metadata_event(
@@ -4384,6 +4528,10 @@ class DispatcherService:
                     project=expected_project,
                     principal_id=expected_principal_id,
                     policy_id=expected_policy_id,
+                    policy_digest=expected_policy_digest,
+                    grant_digest=expected_grant_digest,
+                    canonical_repo_path=expected_canonical_repo,
+                    bound_repo_path=expected_bound_repo,
                     status=deny_status or "revoked",
                     reason_codes=deny_reasons or ("reauthorization_failed",),
                 )
@@ -4399,6 +4547,10 @@ class DispatcherService:
                 project=scope["project"],
                 principal_id=scope["principal_id"],
                 policy_id=scope["policy_id"],
+                policy_digest=scope["policy_digest"],
+                grant_digest=scope["grant_digest"],
+                canonical_repo_path=str(scope["canonical_repo"]),
+                bound_repo_path=scope["bound_repo"],
                 status=status,
                 chars_used=getattr(advisory_result, "chars_used", 0),
                 framing_chars=getattr(advisory_result, "framing_chars", 0),

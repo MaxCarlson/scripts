@@ -914,3 +914,150 @@ def test_cli_agy_native_allocation_omits_card_and_codex_native_alloc_accounts_su
         "p3d_card_disclosure_confirmed",
     ]
     assert p3d_events[-1]["confirmed_native_session_id"] == "codex-native-222"
+
+
+def test_narrowed_grants_with_same_policy_id_and_exact_prepared_binding(
+    tmp_path: Path, memory_api: dict[str, Any]
+) -> None:
+    repo_a = _init_git_repo(tmp_path / "repo-a")
+    repo_b = _init_git_repo(tmp_path / "repo-b")
+    memory_root = tmp_path / "memory"
+    marker = "EXACT_BINDING_MARKER"
+    _note_a, repo_a_id = _create_synthetic_card(
+        memory_api, memory_root=memory_root, repo_path=repo_a, project="proj-exact", secret_marker=marker
+    )
+    _note_b, repo_b_id = _create_synthetic_card(
+        memory_api, memory_root=memory_root, repo_path=repo_b, project="proj-exact", secret_marker=marker
+    )
+
+    home = tmp_path / "llmd-home"
+    disp, slot_id, launch1, env_id = _setup_slot_and_launch(home, provider="codex", cwd=repo_a)
+    principal = disp.project_card_principal(slot_id=slot_id, provider="codex")
+    broad_policy = HostProjectCardPolicy(
+        policy_id="pol-same-id",
+        memory_root=memory_root,
+        grants=(
+            HostProjectCardGrant(
+                project="proj-exact",
+                providers=("codex",),
+                principals=(principal,),
+                repository_ids=(repo_a_id, repo_b_id),
+                worktree_paths=(str(repo_a), str(repo_b)),
+            ),
+        ),
+    )
+    # Same policy_id, but repository_ids narrowed (still includes repo_a_id)
+    narrowed_policy = HostProjectCardPolicy(
+        policy_id="pol-same-id",
+        memory_root=memory_root,
+        grants=(
+            HostProjectCardGrant(
+                project="proj-exact",
+                providers=("codex",),
+                principals=(principal,),
+                repository_ids=(repo_a_id,),
+                worktree_paths=(str(repo_a),),
+            ),
+        ),
+    )
+    assert broad_policy.policy_id == narrowed_policy.policy_id
+    assert broad_policy.policy_digest != narrowed_policy.policy_digest
+
+    disp.project_card_policy = broad_policy
+    disp.assign_slot_project(slot_id=slot_id, project="proj-exact", canonical_repo_path=repo_a, apply=True)
+
+    # 1. Narrowing repository grants during retrieval with identical policy_id fails reauthorization
+    res_narrow_reauth = disp.prepare_execution_project_card_advisory(
+        slot_id=slot_id,
+        launch_id=launch1,
+        provider="codex",
+        environment_id=env_id,
+        repo_path=repo_a,
+        session_hook=lambda _s: setattr(disp, "project_card_policy", narrowed_policy),
+    )
+    assert not res_narrow_reauth.applied
+    assert res_narrow_reauth.status == "revoked"
+    assert "policy_grant_changed" in res_narrow_reauth.reason_codes
+    assert marker not in (res_narrow_reauth.delivery_prompt or "")
+
+    # 2. Narrowing repository grants between prepare and submit with identical policy_id fails submission
+    disp.mark_launch_failed(launch_id=launch1, detail="reset", apply=True)
+    disp.project_card_policy = broad_policy
+    launch2 = disp.begin_launch(
+        gui="P3D-GUI", name="worker-1", provider="codex", environment_selector=env_id, cwd=str(repo_a), apply=True
+    )["details"]["launch_id"]
+    prepared2 = disp.prepare_execution_project_card_advisory(
+        slot_id=slot_id,
+        launch_id=launch2,
+        provider="codex",
+        environment_id=env_id,
+        repo_path=repo_a,
+    )
+    assert prepared2.applied is True
+    assert prepared2.grant_digest is not None
+    assert prepared2.policy_digest == broad_policy.policy_digest
+
+    disp.project_card_policy = narrowed_policy
+    assert disp.mark_project_card_submitted(
+        slot_id=slot_id,
+        launch_id=launch2,
+        provider="codex",
+        environment_id=env_id,
+        advisory_result=prepared2,
+        repo_path=repo_a,
+    ) is False
+    events2 = disp._project_card_events_for_launch(launch2)
+    assert events2[-1]["payload"]["outcome"] == "p3d_card_disclosure_omitted"
+    assert "policy_grant_changed" in events2[-1]["payload"]["reason_codes"]
+
+    # 3. Missing preparation is rejected at submission
+    disp.mark_launch_failed(launch_id=launch2, detail="reset", apply=True)
+    disp.project_card_policy = broad_policy
+    launch3 = disp.begin_launch(
+        gui="P3D-GUI", name="worker-1", provider="codex", environment_selector=env_id, cwd=str(repo_a), apply=True
+    )["details"]["launch_id"]
+    assert disp.mark_project_card_submitted(
+        slot_id=slot_id,
+        launch_id=launch3,
+        provider="codex",
+        environment_id=env_id,
+        repo_path=repo_a,
+    ) is False
+    events3 = disp._project_card_events_for_launch(launch3)
+    assert events3[-1]["payload"]["outcome"] == "p3d_card_disclosure_omitted"
+    assert "prepared_disclosure_missing" in events3[-1]["payload"]["reason_codes"]
+
+    # 4. Cross-launch substitution is rejected even when target launch has its own prepared disclosure
+    disp.mark_launch_failed(launch_id=launch3, detail="reset", apply=True)
+    launch4 = disp.begin_launch(
+        gui="P3D-GUI", name="worker-1", provider="codex", environment_selector=env_id, cwd=str(repo_a), apply=True
+    )["details"]["launch_id"]
+    prepared4 = disp.prepare_execution_project_card_advisory(
+        slot_id=slot_id,
+        launch_id=launch4,
+        provider="codex",
+        environment_id=env_id,
+        repo_path=repo_a,
+    )
+    assert prepared4.applied is True
+    # Substitute prepared2 (from launch2) into launch4 submission
+    assert disp.mark_project_card_submitted(
+        slot_id=slot_id,
+        launch_id=launch4,
+        provider="codex",
+        environment_id=env_id,
+        advisory_result=prepared2,
+        repo_path=repo_a,
+    ) is False
+    events4 = disp._project_card_events_for_launch(launch4)
+    assert events4[-1]["payload"]["outcome"] == "p3d_card_disclosure_omitted"
+    assert "prepared_disclosure_mismatch" in events4[-1]["payload"]["reason_codes"]
+    # Consumed/omitted launch4 cannot subsequently be submitted even with prepared4
+    assert disp.mark_project_card_submitted(
+        slot_id=slot_id,
+        launch_id=launch4,
+        provider="codex",
+        environment_id=env_id,
+        advisory_result=prepared4,
+        repo_path=repo_a,
+    ) is False

@@ -14,6 +14,8 @@ It is execution-only, default-deny, and read-only with respect to Memory:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 from collections.abc import Mapping, Sequence
@@ -123,6 +125,23 @@ class HostProjectCardGrant:
         if not isinstance(self.environment_ids, tuple):
             raise TypeError("environment_ids must be a tuple of strings")
 
+    @property
+    def grant_digest(self) -> str:
+        """Return an immutable SHA-256 digest of this grant's normalized scope."""
+        payload = {
+            "project": self.project,
+            "providers": sorted(self.providers),
+            "principals": sorted(self.principals),
+            "repository_ids": sorted(self.repository_ids),
+            "worktree_paths": sorted(
+                os.path.normcase(os.path.normpath(p)) for p in self.worktree_paths
+            ),
+            "environment_ids": sorted(self.environment_ids),
+        }
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
 
 @dataclass(frozen=True)
 class HostProjectCardPolicy:
@@ -166,6 +185,21 @@ class HostProjectCardPolicy:
             or self.total_delivered_context_budget_chars < self.per_call_card_chars
         ):
             raise ValueError("total_delivered_context_budget_chars must be >= per_call_card_chars")
+
+    @property
+    def policy_digest(self) -> str:
+        """Return an immutable SHA-256 digest of the policy ID, root, budgets, and grants."""
+        payload = {
+            "policy_id": self.policy_id,
+            "memory_root": os.path.normcase(os.path.normpath(str(self.memory_root))),
+            "total_delivered_context_budget_chars": self.total_delivered_context_budget_chars,
+            "per_call_card_chars": self.per_call_card_chars,
+            "session_card_budget_chars": self.session_card_budget_chars,
+            "grants": [g.grant_digest for g in self.grants],
+        }
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
 
     def authorize(
         self,
@@ -223,6 +257,10 @@ class ProjectCardAdvisoryResult:
     advisory_block: str | None = None
     canonical_repo_path: str | None = None
     bound_repo_path: str | None = None
+    slot_id: str | None = None
+    environment_id: str | None = None
+    policy_digest: str | None = None
+    grant_digest: str | None = None
 
     def metadata_dict(self) -> dict[str, Any]:
         """Return non-body metadata safe for registry events, receipts, and diagnostics."""
@@ -236,6 +274,8 @@ class ProjectCardAdvisoryResult:
             "provider": self.provider,
             "principal_id": self.principal_id,
             "policy_id": self.policy_id,
+            "policy_digest": self.policy_digest,
+            "grant_digest": self.grant_digest,
             "chars_used": self.chars_used,
             "framing_chars": self.framing_chars,
             "total_delivered_chars": self.total_delivered_chars,
