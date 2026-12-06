@@ -667,11 +667,11 @@ def test_untranslatable_agy_sandbox_fails_before_new_provider_reservation(tmp_pa
                 "-p", "codex", "-N", "-a",
             ]), parser, input_stream=StringIO(), output_stream=StringIO())
     else:
-        with pytest.raises(ContinuityError, match="AGY terminal sandbox"):
-            _switch_after_exit(
-                dispatcher, dispatcher.get_slot(gui="AgentImprovement", name="AgentPerf"), "codex",
-                input_stream=StringIO("y\n"), output_stream=StringIO(),
-            )
+        result = _switch_after_exit(
+            dispatcher, dispatcher.get_slot(gui="AgentImprovement", name="AgentPerf"), "codex",
+            input_stream=StringIO("y\n"), output_stream=StringIO(),
+        )
+        assert result is None
     assert dispatcher.get_slot(gui="AgentImprovement", name="AgentPerf")["current"]["native_session_id"] == "agy-source"
     assert dispatcher.list_pending_launches() == []
     assert bootstraps == []

@@ -1,0 +1,11 @@
+# LLMD-66 Checklist
+
+- [x] Verify `LLMD-66` feature-ID availability and reconcile Rev 1.4 planning context.
+- [x] Unify cross-provider resolution in `launch_context.py` and `dispatcher_cli.py` across all 6 directed pairs (`codex`, `agy`, `claude`).
+- [x] Translate compatible settings (`reasoning_effort`, `additional_directories`) individually and discard incompatible non-material options with diagnostics.
+- [x] Keep `filesystem`, `approval`, `network`, `agy_terminal_sandbox`, and `permission_mode` distinct and fail closed without explicit authorization.
+- [x] Add `-D` / `--accept-destination-defaults` (`--destination-defaults`) to `switch` and `start -N`, make interactive option 4 acceptance effective, and return safely to exit menu on cancel/recoverable incompatibility.
+- [x] Ensure `-d` / `-d -j` previews never fail on material portability conflicts and pass resolved context through reservation and `_run_pane` without reconstructing discarded settings.
+- [x] Add wrapper-exit `detached_still_running` safeguard and document shared-daemon detachment blocker.
+- [x] Add guarded regression suite `tests/provider_switching_test.py` and run Toolkit `test-consumer` qualification.
+- [x] Update `README.md`, `20261123-llmd-v21` register, `HANDOFF.md`, and `STATUS.md`.

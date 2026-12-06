@@ -32,7 +32,12 @@ from .environment import (
 )
 from .errors import ContinuityError, ErrorCode
 from .identifiers import generate_id, now_utc_iso
-from .launch_context import VERIFIED_CAPABILITIES, provider_settings_argv, resolve_portable_launch_context
+from .launch_context import (
+    MATERIAL_PORTABILITY_KEYS,
+    VERIFIED_CAPABILITIES,
+    provider_settings_argv,
+    resolve_portable_launch_context,
+)
 from .terminal_format import (
     clip_display,
     color_enabled,
@@ -457,6 +462,9 @@ def build_parser() -> argparse.ArgumentParser:
                              help="Add a custom instruction file for a new session; may be repeated.")
         command.add_argument("-Y", "--replace-instructions", action="store_true",
                              help="Authorize changed instruction contents to replace the saved snapshot.")
+        command.add_argument("-D", "--accept-destination-defaults", "--destination-defaults",
+                             dest="accept_destination_defaults", action="store_true",
+                             help="Authorize destination provider defaults when source material permission settings are unsupported or incompatible.")
         _add_launch_prompt_options(command)
         _add_execution_options(command)
         if command_name == "start":
@@ -1480,10 +1488,39 @@ def _validate_cwd_override(dispatcher: DispatcherService, environment_id: str, c
         raise ContinuityError(ErrorCode.INVALID_INPUT, f"Working directory does not exist: {cwd}")
 
 
+def _destination_policy_summary(
+    portability_preview: Sequence[Mapping[str, Any]],
+    *,
+    accepted_destination_defaults: bool = False,
+) -> dict[str, Any]:
+    material_unresolved = [
+        item for item in portability_preview
+        if item.get("key") in MATERIAL_PORTABILITY_KEYS and item.get("status") in {"conflicting", "unsupported"}
+    ]
+    discarded_material = [
+        item for item in portability_preview
+        if item.get("key") in MATERIAL_PORTABILITY_KEYS and item.get("status") == "discarded"
+    ]
+    discarded_non_material = [
+        item for item in portability_preview
+        if item.get("key") not in MATERIAL_PORTABILITY_KEYS
+        and item.get("status") in {"unsupported", "discarded"}
+        and item.get("key") not in {"repository_commit"}
+    ]
+    return {
+        "authorization_required": bool(material_unresolved),
+        "authorized": bool(accepted_destination_defaults),
+        "material_conflicts": [dict(item) for item in material_unresolved],
+        "discarded_material": [dict(item) for item in discarded_material],
+        "discarded_non_material": [dict(item) for item in discarded_non_material],
+    }
+
+
 def _launch_preview(dispatcher: DispatcherService, provider: str, session_id: str, environment_id: str,
                     cwd: str | None, native_args: Sequence[str], *, allow_native_unknown: bool = False,
                     source_slot_id: str | None = None,
-                    expected_source: tuple[str, str, str | None] | None = None) -> dict[str, Any]:
+                    expected_source: tuple[str, str, str | None] | None = None,
+                    accept_destination_defaults: bool = False) -> dict[str, Any]:
     environment = _resolve_environment(dispatcher, environment_id)
     environment_id = environment.environment_id
     slot_ref = dispatcher._row(
@@ -1504,6 +1541,7 @@ def _launch_preview(dispatcher: DispatcherService, provider: str, session_id: st
             dispatcher, slot=slot, destination_provider=provider, destination_environment_id=environment_id,
             destination_session_id=session_id, native_args=native_args, cwd_override=cwd,
             transition_source=transition_source, fail_on_material_conflict=False,
+            accept_destination_defaults=accept_destination_defaults,
         )
         cwd = portable_cwd or cwd
     argv = _native_argv(dispatcher, provider, session_id, environment_id=environment_id, cwd=cwd,
@@ -1546,6 +1584,10 @@ def _launch_preview(dispatcher: DispatcherService, provider: str, session_id: st
         "requested_settings": _safe_launch_settings(provider, native_args, allow_unknown=allow_native_unknown),
         "portable_launch_context": preview_context or dataclasses.asdict(portable),
         "portability_preview": portability_preview or [dataclasses.asdict(item) for item in portability],
+        "destination_policy": _destination_policy_summary(
+            portability_preview or [dataclasses.asdict(item) for item in portability],
+            accepted_destination_defaults=accept_destination_defaults,
+        ),
         "unknown_native_authorization": {"enabled": allow_native_unknown,
                                          "options": _unknown_native_option_names(provider, native_args)},
         "process_environment": "inherited for this invocation; no environment overrides are persisted",
@@ -1585,7 +1627,8 @@ def _render_launch_preview(preview: dict[str, Any], stream: TextIO, color: str |
 
 def _new_launch_preview(dispatcher: DispatcherService, provider: str, environment_id: str, cwd: str | None,
                         native_args: Sequence[str], *, allow_native_unknown: bool = False,
-                        source_slot_id: str | None = None) -> dict[str, Any]:
+                        source_slot_id: str | None = None,
+                        accept_destination_defaults: bool = False) -> dict[str, Any]:
     environment = _resolve_environment(dispatcher, environment_id)
     environment_id = environment.environment_id
     portable_context = None
@@ -1597,6 +1640,7 @@ def _new_launch_preview(dispatcher: DispatcherService, provider: str, environmen
             destination_environment_id=environment_id, destination_session_id=None,
             native_args=native_args, cwd_override=cwd, transition_source=None,
             fail_on_material_conflict=False,
+            accept_destination_defaults=accept_destination_defaults,
         )
         cwd = portable_cwd or cwd
     requested = _requested_permission_settings(provider, native_args, allow_unknown=allow_native_unknown)
@@ -1654,6 +1698,10 @@ def _new_launch_preview(dispatcher: DispatcherService, provider: str, environmen
         "requested_settings": safe_settings,
         "portable_launch_context": portable_context or dataclasses.asdict(launch_context),
         "portability_preview": portability_preview or [dataclasses.asdict(item) for item in portability],
+        "destination_policy": _destination_policy_summary(
+            portability_preview or [dataclasses.asdict(item) for item in portability],
+            accepted_destination_defaults=accept_destination_defaults,
+        ),
         "unknown_native_authorization": {"enabled": allow_native_unknown,
                                          "options": _unknown_native_option_names(provider, native_args)},
         "process_environment": "inherited for this invocation; no environment overrides are persisted",
@@ -1906,6 +1954,7 @@ def _portable_invocation(
     cwd_override: str | None,
     transition_source: dict[str, Any] | None,
     fail_on_material_conflict: bool = True,
+    accept_destination_defaults: bool = False,
 ) -> tuple[list[str], str | None, dict[str, Any] | None, list[dict[str, Any]]]:
     explicit_cwd_override = cwd_override
     recent_launches = dispatcher.list_recent_terminal_launches(limit=1000)
@@ -1968,13 +2017,6 @@ def _portable_invocation(
                           and item.get("native_session_id") == source_session["native_session_id"]), None)
     recorded_settings = dict(launch_record.get("settings") or {}) if launch_record else {}
     source_settings = {**source_profile, **recorded_settings}
-    if source_provider == "agy" and destination_provider != "agy" and source_settings.get("sandbox") is True:
-        raise ContinuityError(
-            ErrorCode.INVALID_INPUT,
-            "AGY terminal sandbox cannot be translated to this provider's filesystem sandbox; launch the destination explicitly.",
-            {"portability_preview": [{"key": "agy_terminal_sandbox", "status": "unsupported",
-                                      "reason": "AGY terminal sandbox and destination filesystem sandbox have different contracts."}]},
-        )
     explicit_settings = _safe_launch_settings(destination_provider, native_args)
     saved_source_context = dispatcher.get_portable_launch_context(
         slot_id=source_slot["slot_id"], provider=source_provider,
@@ -1986,6 +2028,10 @@ def _portable_invocation(
         if source_provider == "agy" and "sandbox" not in source_settings and isinstance(saved_filesystem, bool):
             source_settings["sandbox"] = saved_filesystem
             saved_semantics.pop("filesystem", None)
+        if source_provider == "agy" and saved_semantics.get("agy_terminal_sandbox") is True:
+            source_settings.setdefault("sandbox", True)
+        if source_provider == "claude" and saved_semantics.get("permission_mode") is not None:
+            source_settings.setdefault("permission_mode", saved_semantics["permission_mode"])
         source_settings.update({
             "reasoning_effort": saved_semantics.get("reasoning_effort", source_settings.get("reasoning_effort")),
             "sandbox": (source_settings.get("sandbox") if source_provider == "agy"
@@ -2039,7 +2085,9 @@ def _portable_invocation(
             key: value for key, value in (
                 ("reasoning_effort", source_settings.get("reasoning_effort")),
                 ("filesystem", source_settings.get("sandbox") if source_provider == "codex" else None),
+                ("agy_terminal_sandbox", True if source_provider == "agy" and source_settings.get("sandbox") is True else None),
                 ("approval", source_settings.get("approval_policy")),
+                ("permission_mode", source_settings.get("permission_mode") if source_provider == "claude" else None),
                 ("search", source_settings.get("search")),
             ) if value is not None
         },
@@ -2067,18 +2115,24 @@ def _portable_invocation(
         destination_runtime={"environment_id": destination_environment_id,
                              "runtime_kind": destination_environment.runtime_kind,
                              "distro": destination_environment.distro},
+        accept_destination_defaults=accept_destination_defaults,
     )
     preview_items = [dataclasses.asdict(item) for item in items]
-    conflicts = [item for item in items if item.status == "conflicting"]
-    material_unsupported = [item for item in items if item.status == "unsupported"
-                            and item.key in {"filesystem", "approval", "network"}]
-    if fail_on_material_conflict and (conflicts or material_unsupported):
-        details = [dataclasses.asdict(item) for item in (*conflicts, *material_unsupported)]
-        raise ContinuityError(
-            ErrorCode.INVALID_INPUT,
-            "Portable launch context has incompatible or unsupported material settings; resolve the preview before launching.",
-            {"portability_preview": details},
-        )
+    if fail_on_material_conflict:
+        conflicts = [item for item in items if item.status == "conflicting"]
+        material_unsupported = [
+            item for item in items
+            if item.status == "unsupported" and item.key in MATERIAL_PORTABILITY_KEYS
+        ]
+        if conflicts or material_unsupported:
+            details = [dataclasses.asdict(item) for item in (*conflicts, *material_unsupported)]
+            if material_unsupported and not conflicts:
+                _raise_material_portability_conflicts(details)
+            raise ContinuityError(
+                ErrorCode.INVALID_INPUT,
+                "Portable launch context has incompatible or unsupported material settings; resolve the preview before launching.",
+                {"portability_preview": details},
+            )
 
     # Explicit destination options remain authoritative. Source model/profile preferences
     # are provider-specific and are intentionally never copied across providers.
@@ -2131,14 +2185,22 @@ def _portable_invocation(
     portable_snapshot["authorized_directories"] = list(dict.fromkeys(
         [*portable.authorized_directories, *explicit_settings.get("additional_directories", [])]
     ))
-    normalized_settings = dict(portable.semantic_settings)
+    supported_destination = VERIFIED_CAPABILITIES.get(destination_provider, frozenset())
+    normalized_settings = {
+        key: value for key, value in portable.semantic_settings.items()
+        if key not in MATERIAL_PORTABILITY_KEYS or key in supported_destination
+    }
     for source_key, target_key in (
         ("reasoning_effort", "reasoning_effort"), ("sandbox", "filesystem"),
-        ("approval_policy", "approval"), ("search", "search"),
+        ("approval_policy", "approval"), ("search", "search"), ("permission_mode", "permission_mode"),
     ):
         if explicit_settings.get(source_key) is not None:
-            normalized_settings[target_key] = explicit_settings[source_key]
-    if effective_settings.get("sandbox") is not None:
+            if source_key == "sandbox" and destination_provider == "agy":
+                if explicit_settings[source_key] is True:
+                    normalized_settings["agy_terminal_sandbox"] = True
+            else:
+                normalized_settings[target_key] = explicit_settings[source_key]
+    if effective_settings.get("sandbox") is not None and destination_provider == "codex":
         normalized_settings["filesystem"] = effective_settings["sandbox"]
     if effective_settings.get("approval_policy") is not None:
         normalized_settings["approval"] = effective_settings["approval_policy"]
@@ -2147,6 +2209,15 @@ def _portable_invocation(
     if effective_settings.get("search") is not None:
         normalized_settings["search"] = effective_settings["search"]
     portable_snapshot["semantic_settings"] = normalized_settings
+    discarded_material = [
+        item["key"] for item in preview_items
+        if item.get("key") in MATERIAL_PORTABILITY_KEYS and item.get("status") == "discarded"
+    ]
+    if accept_destination_defaults or discarded_material:
+        portable_snapshot["destination_policy"] = {
+            "accepted_destination_defaults": bool(accept_destination_defaults),
+            "discarded_material_settings": discarded_material,
+        }
     terminal_settings = dict(portable.terminal_settings)
     terminal_settings.update({key: explicit_settings[key] for key in
                               ("no_alt_screen", "no_daemon", "strict_config") if key in explicit_settings})
@@ -2176,12 +2247,31 @@ def _portable_invocation(
 
 
 def _raise_material_portability_conflicts(preview: Sequence[Mapping[str, Any]]) -> None:
-    material = [item for item in preview if item.get("key") in {"filesystem", "approval", "network"}
-                and item.get("status") in {"conflicting", "unsupported"}]
+    conflicts = [
+        item for item in preview
+        if item.get("key") in MATERIAL_PORTABILITY_KEYS and item.get("status") == "conflicting"
+    ]
+    material_unsupported = [
+        item for item in preview
+        if item.get("key") in MATERIAL_PORTABILITY_KEYS and item.get("status") == "unsupported"
+    ]
+    material = [*conflicts, *material_unsupported]
     if material:
+        if any(item.get("key") == "agy_terminal_sandbox" for item in material_unsupported):
+            message = (
+                "AGY terminal sandbox cannot be translated to this provider's filesystem sandbox; "
+                "pass -D/--accept-destination-defaults to authorize destination defaults or launch the destination explicitly."
+            )
+        elif material_unsupported and not conflicts:
+            message = (
+                "Portable launch context has unsupported material permission settings; "
+                "preview with -d/--dry-run or pass -D/--accept-destination-defaults to authorize destination defaults."
+            )
+        else:
+            message = "Portable launch context has incompatible or unsupported material settings; resolve the preview before launching."
         raise ContinuityError(
             ErrorCode.INVALID_INPUT,
-            "Portable launch context has incompatible or unsupported material settings; resolve the preview before launching.",
+            message,
             {"portability_preview": material},
         )
 
@@ -2298,6 +2388,9 @@ def _run_pane(
     attempt: int | None = None,
     reservation_launch_id: str | None = None,
     pane_id: str | None = None,
+    accept_destination_defaults: bool = False,
+    resolved_portable_context: dict[str, Any] | None = None,
+    portable_context_resolved: bool = False,
 ) -> int:
     from .dispatcher import _slot_runtime_lock
 
@@ -2337,6 +2430,9 @@ def _run_pane(
                 attempt=attempt,
                 reservation_launch_id=reservation_launch_id,
                 pane_id=pane_id,
+                accept_destination_defaults=accept_destination_defaults,
+                resolved_portable_context=resolved_portable_context,
+                portable_context_resolved=portable_context_resolved,
             )
     finally:
         _ONE_TIME_PROMPT.reset(prompt_token)
@@ -2382,6 +2478,9 @@ def _run_pane_locked(
     attempt: int | None = None,
     reservation_launch_id: str | None = None,
     pane_id: str | None = None,
+    accept_destination_defaults: bool = False,
+    resolved_portable_context: dict[str, Any] | None = None,
+    portable_context_resolved: bool = False,
 ) -> int | dict[str, Any]:
     dispatcher._sync()
     slot = dispatcher.get_slot_by_id(slot_id, state_already_synced=True)
@@ -2463,8 +2562,8 @@ def _run_pane_locked(
         pane_id=pane_id,
         consume=False,
     )
-    portable_context_snapshot: dict[str, Any] | None = None
-    if not reservation_id:
+    portable_context_snapshot: dict[str, Any] | None = resolved_portable_context
+    if not reservation_id and not portable_context_resolved:
         native_args, portable_cwd, portable_context_snapshot, _portability_preview = _portable_invocation(
             dispatcher,
             slot=slot,
@@ -2474,6 +2573,7 @@ def _run_pane_locked(
             native_args=native_args,
             cwd_override=cwd_override,
             transition_source=transition_source,
+            accept_destination_defaults=accept_destination_defaults,
         )
         if portable_cwd and cwd_override is None:
             cwd_override = portable_cwd
@@ -3232,16 +3332,47 @@ def _run_pane_locked(
                 file=output_stream,
             )
             return 1
+    still_running_after_wrapper_exit = False
+    if result.returncode == 0 and session_id and not claude_launch_outcome_recorded:
+        from .runtime_discovery import ProcessLiveness
+
+        try:
+            post_exit_observation = dispatcher.observe_runtime_session(provider, environment_id, session_id)
+        except Exception:
+            post_exit_observation = None
+        if post_exit_observation is not None and (
+            getattr(post_exit_observation, "process_liveness", None) is ProcessLiveness.RUNNING
+            or getattr(post_exit_observation, "known_process_liveness", None) is ProcessLiveness.RUNNING
+        ):
+            still_running_after_wrapper_exit = True
     if not claude_launch_outcome_recorded:
+        exit_outcome = (
+            "detached_still_running" if still_running_after_wrapper_exit
+            else ("normal_exit" if result.returncode == 0 else "nonzero_exit")
+        )
+        exit_detail = (
+            f"{provider} wrapper exited with code 0, but the native session process is still running; "
+            "keeping slot active and withholding terminal-exit lifecycle transitions."
+            if still_running_after_wrapper_exit
+            else None
+        )
         try:
             dispatcher.record_process_observation(
                 slot_id=slot_id, launch_id=launch_id, return_code=result.returncode,
-                outcome="normal_exit" if result.returncode == 0 else "nonzero_exit",
+                outcome=exit_outcome,
+                detail=exit_detail,
                 session_identity=(provider, environment_id, session_id) if session_id else None,
             )
         except ContinuityError as exc:
             raise ContinuityError(ErrorCode.METADATA_INACCESSIBLE,
                 f"{provider} process exited with code {result.returncode}, but LLMD could not record the result. Do not relaunch blindly; run `llmd doctor` and inspect provider state.") from exc
+    if still_running_after_wrapper_exit:
+        print(
+            f"{provider.upper()} wrapper exited 0, but session {session_id} is still running in the background; "
+            "keeping slot active and withholding completion/switch actions.",
+            file=output_stream,
+        )
+        return 0
     if result.returncode != 0:
         if launch_id and provider != "claude":
             dispatcher.mark_launch_failed(launch_id=launch_id, detail=f"provider exited with {result.returncode}", apply=True)
@@ -3317,10 +3448,14 @@ def _run_post_exit_menu(
             target_provider, switch_input = _choose_exit_switch_provider(
                 input_stream, output_stream, default_provider=opposite_provider
             )
-            result = _switch_after_exit(dispatcher, slot, target_provider,
-                                        input_stream=switch_input, output_stream=output_stream,
-                                        native_args=native_args, cwd_override=cwd_override,
-                                        launcher_terminal_context=launcher_terminal_context)
+            try:
+                result = _switch_after_exit(dispatcher, slot, target_provider,
+                                            input_stream=switch_input, output_stream=output_stream,
+                                            native_args=native_args, cwd_override=cwd_override,
+                                            launcher_terminal_context=launcher_terminal_context)
+            except ContinuityError as exc:
+                print(f"Provider switch could not proceed: {exc}", file=output_stream)
+                continue
             if result is None:
                 continue
             if show_summary:
@@ -3364,6 +3499,69 @@ def _render_scoped_summary(dispatcher: DispatcherService, slot: dict[str, Any], 
     _render_listing(_listing(dispatcher, args), stream, _current_color_mode(), dispatcher=dispatcher)
 
 
+def _translate_post_exit_native_args(
+    source_provider: str,
+    destination_provider: str,
+    native_args: Sequence[str],
+) -> tuple[list[str] | None, list[str], bool]:
+    """Translate compatible invocation args individually and classify incompatible ones."""
+    if not native_args:
+        return [], [], False
+    if source_provider == destination_provider:
+        try:
+            return _validated_native_args(destination_provider, native_args), [], False
+        except ContinuityError:
+            return None, [], True
+    try:
+        source_settings = _safe_launch_settings(source_provider, native_args)
+    except ContinuityError:
+        return None, [], True
+    compatible: dict[str, Any] = {}
+    if source_settings.get("reasoning_effort") is not None:
+        compatible["reasoning_effort"] = source_settings["reasoning_effort"]
+    if source_settings.get("additional_directories"):
+        compatible["additional_directories"] = list(source_settings["additional_directories"])
+    translated_args = provider_settings_argv(destination_provider, compatible)
+    discarded_non_material = [
+        key for key in (
+            "model", "provider_profile", "search", "no_alt_screen", "no_daemon",
+            "strict_config", "enabled_features", "disabled_features",
+            "configuration_keys", "unclassified_native_options",
+        )
+        if source_settings.get(key)
+    ]
+    has_material = bool(
+        (source_provider == "codex" and (source_settings.get("sandbox") is not None or source_settings.get("approval_policy") is not None))
+        or (source_provider == "agy" and source_settings.get("sandbox") is True)
+        or (source_provider == "claude" and source_settings.get("permission_mode") is not None)
+    )
+    return translated_args, discarded_non_material, has_material
+
+
+def _prompt_material_destination_defaults(
+    source_provider: str,
+    destination_provider: str,
+    portability_preview: Sequence[Mapping[str, Any]],
+    *,
+    input_stream: TextIO,
+    output_stream: TextIO,
+) -> bool:
+    unsupported_material = [
+        item for item in portability_preview
+        if item.get("key") in MATERIAL_PORTABILITY_KEYS and item.get("status") == "unsupported"
+    ]
+    if not unsupported_material:
+        return False
+    labels = ", ".join(str(item.get("key")) for item in unsupported_material)
+    print(
+        f"Material permission settings from {source_provider.upper()} ({labels}) are not supported by "
+        f"{destination_provider.upper()}. Continue with {destination_provider.upper()} destination defaults? [y/N] ",
+        end="", file=output_stream, flush=True,
+    )
+    answer = input_stream.readline().strip().casefold()
+    return answer in {"y", "yes"}
+
+
 def _switch_after_exit(
     dispatcher: DispatcherService,
     slot: dict[str, Any],
@@ -3380,6 +3578,7 @@ def _switch_after_exit(
     if expected_current is None:
         raise ContinuityError(ErrorCode.INVALID_INPUT,
                               "Provider switch requires an exact current session; no launch was reserved.")
+    source_provider = expected_current[0]
     sessions = dispatcher.sessions_for_provider(gui=slot["gui_alias"], name=slot["name"], provider=provider)
     target = None
     if sessions:
@@ -3402,22 +3601,84 @@ def _switch_after_exit(
         print("Provider switch canceled; current selection and history were unchanged.", file=output_stream)
         return None
 
-    if target:
-        _provider_environment(dispatcher, target["environment_id"])
-        destination = {"provider": target["provider"], "environment_id": target["environment_id"],
-                       "native_session_id": target["native_session_id"]}
+    def _resolve_invocation_overrides(environment_id: str, recorded_cwd: str | None) -> tuple[list[str], str | None, bool] | None:
+        if not native_args and cwd_override is None:
+            return [], None, False
+        translated_args, discarded_non_material, has_material = _translate_post_exit_native_args(
+            source_provider, provider, native_args
+        )
+        if discarded_non_material:
+            print(
+                f"Discarding incompatible non-material {source_provider.upper()} options for {provider.upper()}: "
+                + ", ".join(discarded_non_material),
+                file=output_stream,
+            )
+        if translated_args is None or has_material:
+            details = []
+            if cwd_override is not None:
+                details.append(f"-C {cwd_override}")
+            if native_args:
+                details.append("provider argv " + repr(list(native_args)))
+            print("The departing session's " + " and ".join(details)
+                  + f" cannot be applied to {provider.upper()}. The destination keeps its recorded working directory "
+                    "and provider defaults. Continue with those defaults? [y/N] ",
+                  end="", file=output_stream, flush=True)
+            answer = input_stream.readline().strip().casefold()
+            if answer not in {"y", "yes"}:
+                print("Provider switch canceled; current selection and history were unchanged.", file=output_stream)
+                return None
+            return (list(translated_args) if translated_args else []), None, True
         overrides = _select_post_exit_overrides(
-            dispatcher, provider=target["provider"], environment_id=target["environment_id"],
-            recorded_cwd=_current_native_cwd(dispatcher, destination), native_args=native_args,
+            dispatcher, provider=provider, environment_id=environment_id,
+            recorded_cwd=recorded_cwd, native_args=translated_args,
             cwd_override=cwd_override, input_stream=input_stream, output_stream=output_stream,
         )
         if overrides is None:
             return None
-        destination_args, destination_cwd = overrides
+        return overrides[0], overrides[1], False
+
+    if target:
+        _provider_environment(dispatcher, target["environment_id"])
+        destination = {"provider": target["provider"], "environment_id": target["environment_id"],
+                       "native_session_id": target["native_session_id"]}
+        recorded_cwd = _current_native_cwd(dispatcher, destination)
+        resolved_overrides = _resolve_invocation_overrides(target["environment_id"], recorded_cwd)
+        if resolved_overrides is None:
+            return None
+        destination_args, destination_cwd, accepted_defaults = resolved_overrides
         if destination_cwd:
             _validate_cwd_override(dispatcher, target["environment_id"], destination_cwd)
+        destination_args, portable_cwd, portable_context, portability_preview = _portable_invocation(
+            dispatcher, slot=slot, destination_provider=target["provider"],
+            destination_environment_id=target["environment_id"],
+            destination_session_id=target["native_session_id"],
+            native_args=destination_args, cwd_override=destination_cwd,
+            transition_source=None, fail_on_material_conflict=False,
+            accept_destination_defaults=accepted_defaults,
+        )
+        if not accepted_defaults and any(
+            item.get("key") in MATERIAL_PORTABILITY_KEYS and item.get("status") == "unsupported"
+            for item in portability_preview
+        ):
+            if not _prompt_material_destination_defaults(
+                source_provider, target["provider"], portability_preview,
+                input_stream=input_stream, output_stream=output_stream,
+            ):
+                print("Provider switch canceled; current selection and history were unchanged.", file=output_stream)
+                return None
+            accepted_defaults = True
+            destination_args, portable_cwd, portable_context, portability_preview = _portable_invocation(
+                dispatcher, slot=slot, destination_provider=target["provider"],
+                destination_environment_id=target["environment_id"],
+                destination_session_id=target["native_session_id"],
+                native_args=destination_args, cwd_override=destination_cwd,
+                transition_source=None, fail_on_material_conflict=False,
+                accept_destination_defaults=True,
+            )
+        _raise_material_portability_conflicts(portability_preview)
         preview = _launch_preview(dispatcher, target["provider"], target["native_session_id"], target["environment_id"],
-                                  destination_cwd or _current_native_cwd(dispatcher, destination), destination_args)
+                                  destination_cwd or recorded_cwd, destination_args,
+                                  accept_destination_defaults=accepted_defaults)
         if destination_args:
             _render_launch_preview(preview, output_stream)
         dispatcher.attach_session(
@@ -3432,32 +3693,50 @@ def _switch_after_exit(
                          native_args=destination_args, cwd_override=destination_cwd,
                          expected_session_identity=(target["provider"], target["environment_id"],
                                                     target["native_session_id"]),
-                         launcher_terminal_context=launcher_terminal_context)
+                         launcher_terminal_context=launcher_terminal_context,
+                         accept_destination_defaults=accepted_defaults,
+                         resolved_portable_context=portable_context,
+                         portable_context_resolved=True)
 
     environment_id = expected_current[1]
     _provider_environment(dispatcher, environment_id)
     native = dispatcher.materializer.get_session(*expected_current)
     cwd = native.cwd_native if native else None
-    overrides = _select_post_exit_overrides(
-        dispatcher, provider=provider, environment_id=environment_id, recorded_cwd=cwd,
-        native_args=native_args, cwd_override=cwd_override,
-        input_stream=input_stream, output_stream=output_stream,
-    )
-    if overrides is None:
+    resolved_overrides = _resolve_invocation_overrides(environment_id, cwd)
+    if resolved_overrides is None:
         return None
-    destination_args, destination_cwd = overrides
+    destination_args, destination_cwd, accepted_defaults = resolved_overrides
     effective_cwd = destination_cwd or cwd
     if destination_cwd:
         _validate_cwd_override(dispatcher, environment_id, destination_cwd)
-    destination_args, portable_cwd, _portable_context, portability_preview = _portable_invocation(
+    destination_args, portable_cwd, portable_context, portability_preview = _portable_invocation(
         dispatcher, slot=slot, destination_provider=provider, destination_environment_id=environment_id,
         destination_session_id=None, native_args=destination_args, cwd_override=effective_cwd,
         transition_source=None, fail_on_material_conflict=False,
+        accept_destination_defaults=accepted_defaults,
     )
+    if not accepted_defaults and any(
+        item.get("key") in MATERIAL_PORTABILITY_KEYS and item.get("status") == "unsupported"
+        for item in portability_preview
+    ):
+        if not _prompt_material_destination_defaults(
+            source_provider, provider, portability_preview,
+            input_stream=input_stream, output_stream=output_stream,
+        ):
+            print("Provider switch canceled; current selection and history were unchanged.", file=output_stream)
+            return None
+        accepted_defaults = True
+        destination_args, portable_cwd, portable_context, portability_preview = _portable_invocation(
+            dispatcher, slot=slot, destination_provider=provider, destination_environment_id=environment_id,
+            destination_session_id=None, native_args=destination_args, cwd_override=effective_cwd,
+            transition_source=None, fail_on_material_conflict=False,
+            accept_destination_defaults=True,
+        )
     _raise_material_portability_conflicts(portability_preview)
     effective_cwd = portable_cwd or effective_cwd
     preview = _new_launch_preview(dispatcher, provider, environment_id, effective_cwd, destination_args,
-                                  source_slot_id=slot["slot_id"])
+                                  source_slot_id=slot["slot_id"],
+                                  accept_destination_defaults=accepted_defaults)
     _add_instruction_preview(
         dispatcher, preview, provider=provider, workflow_selection=slot.get("workflow_type"),
         instruction_paths=(), replacement_authorized=False,
@@ -3473,7 +3752,11 @@ def _switch_after_exit(
     )
     return _run_pane(dispatcher, slot_id=slot["slot_id"], launch_id=launch["details"]["launch_id"],
                      input_stream=input_stream, output_stream=output_stream, show_summary=False,
-                     native_args=destination_args, launcher_terminal_context=launcher_terminal_context)
+                     native_args=destination_args, cwd_override=destination_cwd,
+                     launcher_terminal_context=launcher_terminal_context,
+                     accept_destination_defaults=accepted_defaults,
+                     resolved_portable_context=portable_context,
+                     portable_context_resolved=True)
 
 
 def _select_post_exit_overrides(
@@ -5384,6 +5667,7 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
                        allow_native_unknown=allow_native_unknown)
     elif args.command == "switch":
         reuse = args.command == "switch" and args.reuse_previous
+        accept_destination_defaults = bool(getattr(args, "accept_destination_defaults", False))
         if (reuse and (getattr(args, "instruction_files", ()) or getattr(args, "replace_instructions", False)
                       or getattr(args, "workflow", None) is not None)):
             raise ContinuityError(
@@ -5406,11 +5690,21 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
                 _guard_current_session_change(dispatcher, expected_current, target_identity)
             if args.cwd:
                 _validate_cwd_override(dispatcher, old["environment_id"], args.cwd)
+            resolved_native_args, portable_cwd, portable_snapshot, portability_preview = _portable_invocation(
+                dispatcher, slot=current_slot, destination_provider=old["provider"],
+                destination_environment_id=old["environment_id"],
+                destination_session_id=old["native_session_id"],
+                native_args=native_args, cwd_override=args.cwd,
+                transition_source={"slot_id": current_slot["slot_id"], "expected_source": expected_current},
+                fail_on_material_conflict=False,
+                accept_destination_defaults=accept_destination_defaults,
+            )
             preview = _launch_preview(dispatcher, old["provider"], old["native_session_id"],
-                                      old["environment_id"], args.cwd, native_args,
+                                      old["environment_id"], args.cwd or portable_cwd, native_args,
                                       allow_native_unknown=allow_native_unknown,
                                       source_slot_id=current_slot["slot_id"],
-                                      expected_source=expected_current)
+                                      expected_source=expected_current,
+                                      accept_destination_defaults=accept_destination_defaults)
             if not args.apply:
                 result = {"action": "switch", "applied": False,
                           "summary": f"Dry-run: would resume historical {old['provider']} session {old['native_session_id']}.",
@@ -5419,9 +5713,10 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
                     _render_launch_preview(preview, output_stream)
                     return 0
             if args.apply:
+                _raise_material_portability_conflicts(portability_preview)
                 if _session_in_use(dispatcher, *target_identity):
                     raise ContinuityError(ErrorCode.INVALID_INPUT, "Requested session is already in use.")
-                if native_args:
+                if resolved_native_args:
                     _render_launch_preview(preview, output_stream)
                 _startup_progress("validating and reserving exact historical session activation")
                 result = dispatcher.attach_session(
@@ -5434,9 +5729,12 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
                 slot = dispatcher.get_slot(gui=args.gui, name=args.agent_name)
                 return _run_pane(dispatcher, slot_id=slot["slot_id"], launch_id=None,
                                  input_stream=input_stream, output_stream=output_stream,
-                                 native_args=native_args, cwd_override=args.cwd,
+                                 native_args=resolved_native_args, cwd_override=args.cwd or portable_cwd,
                                  expected_session_identity=target_identity,
-                                 allow_native_unknown=allow_native_unknown)
+                                 allow_native_unknown=allow_native_unknown,
+                                 accept_destination_defaults=accept_destination_defaults,
+                                 resolved_portable_context=portable_snapshot,
+                                 portable_context_resolved=True)
         else:
             current_slot = dispatcher.get_slot(gui=args.gui, name=args.agent_name)
             current = current_slot["current"]
@@ -5451,13 +5749,16 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
                 environment = _resolve_environment(dispatcher, environment_selector, persist_local=True)
             environment_id = environment.environment_id
             launch_environment_selector = environment_id if args.apply else environment_selector
+            portable_snapshot: dict[str, Any] | None = None
+            portability_preview: list[dict[str, Any]] = []
             if current:
-                native_args, portable_cwd, _portable_snapshot, portability_preview = _portable_invocation(
+                native_args, portable_cwd, portable_snapshot, portability_preview = _portable_invocation(
                     dispatcher, slot=current_slot, destination_provider=args.provider,
                     destination_environment_id=environment_id, destination_session_id=None,
                     native_args=native_args, cwd_override=args.cwd, transition_source=None,
+                    fail_on_material_conflict=False,
+                    accept_destination_defaults=accept_destination_defaults,
                 )
-                _raise_material_portability_conflicts(portability_preview)
             else:
                 portable_cwd = None
             effective_cwd = args.cwd or portable_cwd or _current_native_cwd(dispatcher, current)
@@ -5466,6 +5767,7 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
                 effective_cwd, native_args,
                 allow_native_unknown=allow_native_unknown,
                 source_slot_id=current_slot["slot_id"],
+                accept_destination_defaults=accept_destination_defaults,
             )
             _add_instruction_preview(
                 dispatcher, new_preview, provider=args.provider,
@@ -5475,6 +5777,7 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
                 source_slot_id=current_slot["slot_id"], expected_source=expected_current,
             )
             if args.apply:
+                _raise_material_portability_conflicts(portability_preview)
                 _require_instruction_preview_ready(new_preview)
                 if native_args or "session_instructions" in new_preview:
                     _render_launch_preview(new_preview, output_stream)
@@ -5488,10 +5791,14 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
                 return _run_pane(dispatcher, slot_id=result["details"]["slot_id"],
                                  launch_id=result["details"]["launch_id"],
                                  input_stream=input_stream, output_stream=output_stream,
-                                 native_args=native_args, allow_native_unknown=allow_native_unknown,
+                                 native_args=native_args, cwd_override=args.cwd or portable_cwd,
+                                 allow_native_unknown=allow_native_unknown,
                                  workflow_selection=getattr(args, "workflow", None),
                                  custom_instruction_paths=getattr(args, "instruction_files", ()),
-                                 allow_instruction_replacement=getattr(args, "replace_instructions", False))
+                                 allow_instruction_replacement=getattr(args, "replace_instructions", False),
+                                 accept_destination_defaults=accept_destination_defaults,
+                                 resolved_portable_context=portable_snapshot,
+                                 portable_context_resolved=bool(current))
             else:
                 result["launch_preview"] = new_preview
                 preview_environment_id = new_preview["environment"]["id"]
@@ -5851,14 +6158,19 @@ def _start(
     if args.cwd:
         _validate_cwd_override(dispatcher, environment.environment_id, args.cwd)
     native_args = getattr(args, "native_args", [])
+    accept_destination_defaults = bool(getattr(args, "accept_destination_defaults", False))
+    portable_context_snapshot: dict[str, Any] | None = None
+    portability_preview: list[dict[str, Any]] = []
     if slot and args.new:
-        native_args, portable_cwd, _portable_context, portability_preview = _portable_invocation(
+        native_args, portable_cwd, portable_context_snapshot, portability_preview = _portable_invocation(
             dispatcher, slot=slot, destination_provider=args.provider,
             destination_environment_id=environment.environment_id, destination_session_id=None,
             native_args=native_args, cwd_override=args.cwd, transition_source=None,
             fail_on_material_conflict=False,
+            accept_destination_defaults=accept_destination_defaults,
         )
-        _raise_material_portability_conflicts(portability_preview)
+        if args.apply:
+            _raise_material_portability_conflicts(portability_preview)
         if portable_cwd and not args.cwd:
             args.cwd = portable_cwd
     if args.apply:
@@ -5869,7 +6181,8 @@ def _start(
                                       environment_id if args.apply else environment_selector, args.cwd,
                                       native_args,
                                       allow_native_unknown=getattr(args, "allow_native_unknown", False),
-                                      source_slot_id=slot["slot_id"] if slot and args.new else None)
+                                      source_slot_id=slot["slot_id"] if slot and args.new else None,
+                                      accept_destination_defaults=accept_destination_defaults)
     _add_instruction_preview(
         dispatcher, new_preview, provider=args.provider,
         workflow_selection=getattr(args, "workflow", None) or (slot.get("workflow_type") if slot else None),
@@ -5881,7 +6194,7 @@ def _start(
     if args.apply:
         _require_instruction_preview_ready(new_preview)
     _startup_progress("environment and provider executable discovery completed")
-    if args.apply and (getattr(args, "native_args", []) or "session_instructions" in new_preview):
+    if args.apply and (native_args or "session_instructions" in new_preview):
         _render_launch_preview(new_preview, output_stream)
 
     _startup_progress("reserving the pending launch under the registry lock")
@@ -5901,11 +6214,14 @@ def _start(
         return _run_pane(dispatcher, slot_id=result["details"]["slot_id"],
                          launch_id=result["details"]["launch_id"],
                          input_stream=input_stream, output_stream=output_stream,
-                         native_args=getattr(args, "native_args", []),
+                         native_args=native_args,
                          allow_native_unknown=getattr(args, "allow_native_unknown", False),
                          workflow_selection=getattr(args, "workflow", None),
                          custom_instruction_paths=getattr(args, "instruction_files", ()),
-                         allow_instruction_replacement=getattr(args, "replace_instructions", False))
+                         allow_instruction_replacement=getattr(args, "replace_instructions", False),
+                         accept_destination_defaults=accept_destination_defaults,
+                         resolved_portable_context=portable_context_snapshot,
+                         portable_context_resolved=bool(slot and args.new))
     result["launch_preview"] = new_preview
     if not args.apply:
         preview_environment_id = new_preview["environment"]["id"]
