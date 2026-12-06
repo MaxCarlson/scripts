@@ -2,6 +2,8 @@
 
 ## Active Plan
 
+- [`20261206-llmd-66-provider-switching/`](./20261206-llmd-66-provider-switching/STATUS.md) — cross-provider launch-context translation, explicit destination-policy authorization (`-D/--accept-destination-defaults`), exit-menu option 4 parity, and Codex detachment safeguard (`LLMD-INC-20261206-01`).
+
 - [`20261201-llmd-v253-lifecycle-preflight/`](./20261201-llmd-v253-lifecycle-preflight/STATUS.md) — reconcile current AGY launch corrections and validate pending-session recovery and inherited workflow resources before state mutation.
 
 - [`20261201-llmd-workflow-resource-reliability/`](./20261201-llmd-workflow-resource-reliability/STATUS.md) — resolve workflow resources from the installed Toolkit bridge runtime, report accurate preflight status, and gate new-session initialization before launch reservation.
