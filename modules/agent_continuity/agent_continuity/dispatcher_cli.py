@@ -273,6 +273,8 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("-b", "--since", help="Include evidence at or after this ISO-8601 timestamp.")
         command.add_argument("-u", "--until", help="Include evidence at or before this ISO-8601 timestamp.")
         command.add_argument("-G", "--group-by", choices=("gui", "agent", "provider", "skill", "day"))
+        command.add_argument("--limit", type=int, help="Maximum observations to return per page.")
+        command.add_argument("--cursor", help="Opaque pagination cursor returned by a prior --limit query.")
         command.add_argument("-j", "--json", dest="json_output", action="store_true", default=argparse.SUPPRESS)
 
     add_skill_filters(skills)

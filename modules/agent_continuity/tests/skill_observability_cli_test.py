@@ -57,3 +57,43 @@ def test_read_only_query_does_not_invent_skill_activity():
     output = StringIO()
     assert handle_skills_command(args, _EmptyDispatcher(), stream=output) == 0
     assert json.loads(output.getvalue()) == []
+
+
+def test_skills_cli_pagination_reports_has_more_and_next_cursor():
+    rows = [
+        {
+            "event_id": f"evt-{idx}",
+            "provider": "claude",
+            "environment_id": "env-1",
+            "native_session_id": f"session-{idx}",
+            "source_timestamp": f"2026-12-01T12:0{idx}:00Z",
+            "observed_timestamp": f"2026-12-01T12:0{idx}:00Z",
+            "payload_json": json.dumps({
+                "skill_name": "Review Helpers",
+                "skill_id": "claude:native:abc",
+                "evidence_kind": "explicit_activation",
+                "attribution_status": "unattributed",
+            }),
+        }
+        for idx in range(3)
+    ]
+
+    class _PagedDispatcher:
+        materializer = _ReadOnlyMaterializer()
+
+        def _rows(self, _sql, _params=()):
+            return rows
+
+    parser = build_parser()
+    page1_out = StringIO()
+    args1 = parser.parse_args(["skills", "list", "--limit", "2", "-j"])
+    assert handle_skills_command(args1, _PagedDispatcher(), stream=page1_out) == 0
+    page1 = json.loads(page1_out.getvalue())
+    assert len(page1["items"]) == 2
+    assert page1["has_more"] is True
+    assert isinstance(page1["next_cursor"], str)
+
+    text_out = StringIO()
+    args_text = parser.parse_args(["skills", "list", "--limit", "2"])
+    assert handle_skills_command(args_text, _PagedDispatcher(), stream=text_out) == 0
+    assert "More results available; pass --cursor" in text_out.getvalue()

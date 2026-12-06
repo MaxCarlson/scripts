@@ -43,15 +43,17 @@ def handle_skills_command(args: Any, dispatcher: Any, *, stream: TextIO) -> int:
                 print(f"  {provider}: {entry['status']} — {entry['detail']}", file=stream)
         return 0
 
-    rows = service.query(
-        gui=getattr(args, "gui", None),
-        agent=getattr(args, "agent", None),
-        provider=getattr(args, "provider", None),
-        skill=getattr(args, "skill", None),
-        since=getattr(args, "since", None),
-        until=getattr(args, "until", None),
-    )
+    filter_kwargs = {
+        "gui": getattr(args, "gui", None),
+        "agent": getattr(args, "agent", None),
+        "provider": getattr(args, "provider", None),
+        "skill": getattr(args, "skill", None),
+        "since": getattr(args, "since", None),
+        "until": getattr(args, "until", None),
+    }
     group_by = getattr(args, "group_by", None)
+    limit = getattr(args, "limit", None)
+    cursor = getattr(args, "cursor", None)
     if group_by:
         keys = {
             "gui": "gui_alias",
@@ -60,21 +62,41 @@ def handle_skills_command(args: Any, dispatcher: Any, *, stream: TextIO) -> int:
             "skill": "skill_name",
             "day": "source_timestamp",
         }
-        counts = Counter(
-            (str(row.get(keys[group_by]) or "unattributed")[:10] if group_by == "day"
-             else str(row.get(keys[group_by]) or "unattributed"))
-            for row in rows
-        )
+        counts: Counter[str] = Counter()
+        next_cursor = cursor
+        while True:
+            page = service.query_page(**filter_kwargs, limit=limit or service.history_page_size, cursor=next_cursor)
+            for row in page["items"]:
+                value = str(row.get(keys[group_by]) or "unattributed")
+                counts[value[:10] if group_by == "day" else value] += 1
+            if limit is not None or not page["has_more"]:
+                break
+            next_cursor = page["next_cursor"]
+        rows = []
         result: Any = [{"group": key, "observations": count} for key, count in sorted(counts.items())]
+        has_more = False
+        page_cursor = None
+    elif limit is not None or cursor is not None:
+        page = service.query_page(**filter_kwargs, limit=limit or 100, cursor=cursor)
+        rows = page["items"]
+        result = page
+        has_more = page["has_more"]
+        page_cursor = page["next_cursor"]
     else:
+        rows = service.query(**filter_kwargs)
         result = rows
+        has_more = False
+        page_cursor = None
     if json_output:
         print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True), file=stream)
+    elif group_by:
+        if not result:
+            print("No skill observations match the selected filters.", file=stream)
+        else:
+            for row in result:
+                print(f"{row['group']}: {row['observations']}", file=stream)
     elif not rows:
         print("No skill observations match the selected filters.", file=stream)
-    elif group_by:
-        for row in result:
-            print(f"{row['group']}: {row['observations']}", file=stream)
     else:
         for row in rows:
             attribution = row.get("agent_name") or row.get("slot_id") or row.get("attribution_status")
@@ -83,4 +105,6 @@ def handle_skills_command(args: Any, dispatcher: Any, *, stream: TextIO) -> int:
                 f"{row['evidence_kind']}  {row['native_session_id']}  {attribution}",
                 file=stream,
             )
+        if has_more and page_cursor:
+            print(f"More results available; pass --cursor {page_cursor} to continue.", file=stream)
     return 0

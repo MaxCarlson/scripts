@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import importlib
 import json
@@ -20,6 +21,8 @@ from .models import EventEnvelope, EventType
 
 MAX_SOURCE_BYTES_PER_SYNC = 4 * 1024 * 1024
 MAX_RECORD_BYTES = 256 * 1024
+DEFAULT_HISTORY_PAGE_SIZE = 500
+DEFAULT_QUERY_LIMIT = 100
 _SKILL_NAME_RE = re.compile(r"^[\w][\w .+@/-]{0,127}$", re.UNICODE)
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _ENVIRONMENT_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
@@ -134,8 +137,8 @@ def canonical_skill_identity(
     return identity, normalized_revision
 
 
-def _packaged_skill_metadata(provider: str, skill_name: str) -> tuple[str, str] | None:
-    """Resolve an active packaged custom skill through local_agent_bridge metadata."""
+def _packaged_skill_metadata(provider: str, skill_name: str) -> str | None:
+    """Resolve an active packaged custom skill resource ID through local_agent_bridge metadata."""
     if provider not in {"codex", "agy"}:
         return None
     try:
@@ -145,10 +148,9 @@ def _packaged_skill_metadata(provider: str, skill_name: str) -> tuple[str, str] 
         if match is None:
             return None
         resource_id = workflow_install.custom_skill_resource_id(provider, match)
-        raw = (sources[match] / "SKILL.md").read_bytes()
     except (ImportError, AttributeError, OSError, ValueError):
         return None
-    return resource_id, hashlib.sha256(raw).hexdigest()
+    return resource_id
 
 
 def _parse_timestamp(value: Any) -> datetime:
@@ -226,10 +228,11 @@ def normalize_native_skill_record(
         return None
     revision = evidence.get("revision") or skill.get("revision")
     packaged = _packaged_skill_metadata(provider_name, skill["name"])
+    packaged_resource_id = packaged[0] if isinstance(packaged, tuple) else packaged
     recorded_resource_id = skill.get("resource_id") if isinstance(skill.get("resource_id"), str) else None
-    # Current files may verify a stable resource ID, but their digest is not
+    # Current files may verify a stable resource ID, but their body or digest is not
     # historical evidence. Name-only matching must never rewrite provenance.
-    resource_id = recorded_resource_id if packaged and recorded_resource_id == packaged[0] else None
+    resource_id = recorded_resource_id if packaged_resource_id and recorded_resource_id == packaged_resource_id else None
     native_skill_id = skill.get("skill_id") if isinstance(skill.get("skill_id"), str) else None
     if resource_id or native_skill_id:
         skill_id, verified_revision = canonical_skill_identity(
@@ -413,11 +416,37 @@ class SkillObservationStore:
             conn.commit()
 
 
+def _encode_query_cursor(source_timestamp: str, event_id: str) -> str:
+    payload = json.dumps({"ts": source_timestamp, "id": event_id}, separators=(",", ":"), sort_keys=True)
+    return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _decode_query_cursor(cursor: str) -> tuple[str, str]:
+    if not isinstance(cursor, str) or not cursor.strip():
+        raise ValueError("invalid skill query cursor")
+    padded = cursor + "=" * (-len(cursor) % 4)
+    try:
+        decoded = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("invalid skill query cursor") from exc
+    if not isinstance(decoded, dict):
+        raise ValueError("invalid skill query cursor")
+    ts = decoded.get("ts")
+    event_id = decoded.get("id")
+    if not isinstance(ts, str) or not isinstance(event_id, str) or not event_id.strip():
+        raise ValueError("invalid skill query cursor")
+    _parse_timestamp(ts)
+    return ts, event_id
+
+
 class SkillObservabilityService:
     """Query and report coverage for normalized observations in LLMD's event projection."""
 
-    def __init__(self, dispatcher: Any) -> None:
+    def __init__(self, dispatcher: Any, *, history_page_size: int = DEFAULT_HISTORY_PAGE_SIZE) -> None:
+        if history_page_size <= 0:
+            raise ValueError("history_page_size must be positive")
         self.dispatcher = dispatcher
+        self.history_page_size = history_page_size
 
     def activations_for_session(
         self, provider: str, environment_id: str, native_session_id: str
@@ -429,54 +458,209 @@ class SkillObservabilityService:
             "ORDER BY sequence",
             (provider, environment_id, native_session_id),
         )
-        return [
-            {**activation, **self._historical_slot_identity(
-                str(activation["slot_id"]), str(activation["activated_at"])
-            )}
-            for activation in activations
-        ]
+        if not activations:
+            return []
+        identities = self._historical_slot_identities(
+            [(str(activation["slot_id"]), str(activation["activated_at"])) for activation in activations]
+        )
+        return [{**activation, **identity} for activation, identity in zip(activations, identities, strict=True)]
 
     def _historical_slot_identity(self, slot_id: str, activated_at: str) -> dict[str, Any]:
         """Reconstruct GUI membership and label/number as observed at an activation time."""
-        events = self.dispatcher._rows(
-            "SELECT event_type, source_timestamp, payload_json FROM activity_events "
-            "WHERE event_type IN (?, ?, ?, ?, ?) AND source_timestamp <= ? "
-            "ORDER BY source_timestamp, event_id",
-            (
-                "dispatcher.slot_created", "dispatcher.agent_number_assigned", "dispatcher.slot_transferred",
-                "dispatcher.gui_registered", "dispatcher.gui_renamed", activated_at,
-            ),
-        )
+        return self._historical_slot_identities([(slot_id, activated_at)])[0]
+
+    def _historical_slot_identities(self, targets: list[tuple[str, str]]) -> list[dict[str, Any]]:
+        """Reconstruct GUI membership and label/number for one or more activations in one bounded pass."""
+        if not targets:
+            return []
+        ordered_indices = sorted(range(len(targets)), key=lambda idx: targets[idx][1])
+        max_activated_at = targets[ordered_indices[-1]][1]
+        needed_slots = {slot_id for slot_id, _ in targets}
         gui_aliases: dict[str, str] = {}
-        slot_state: dict[str, Any] = {}
-        for event in events:
-            try:
-                payload = json.loads(event["payload_json"])
-            except (TypeError, json.JSONDecodeError):
-                continue
-            event_type = event["event_type"]
-            if event_type in {"dispatcher.gui_registered", "dispatcher.gui_renamed"}:
-                gui_id = str(payload.get("gui_id") or "")
-                alias = payload.get("alias")
-                if gui_id and isinstance(alias, str):
-                    gui_aliases[gui_id] = alias
-            elif str(payload.get("slot_id") or "") == slot_id:
-                if event_type == "dispatcher.slot_created":
-                    slot_state = {
-                        "slot_id": slot_id,
-                        "gui_id": payload.get("gui_id"),
-                        "agent_name": payload.get("name"),
-                        "agent_number": payload.get("agent_number"),
-                    }
-                elif event_type == "dispatcher.agent_number_assigned":
-                    slot_state["agent_number"] = payload.get("agent_number")
-                elif event_type == "dispatcher.slot_transferred":
-                    slot_state["gui_id"] = payload.get("destination_gui_id")
-                    slot_state["agent_number"] = payload.get("destination_agent_number")
-        gui_id = str(slot_state.get("gui_id") or "")
+        slot_states: dict[str, dict[str, Any]] = {}
+        results: list[dict[str, Any]] = [{} for _ in targets]
+        next_target_pos = 0
+
+        def snapshot(slot_id: str) -> dict[str, Any]:
+            state = dict(slot_states.get(slot_id, {}))
+            gui_id = str(state.get("gui_id") or "")
+            return {**state, "gui_alias": gui_aliases.get(gui_id)}
+
+        event_types = (
+            "dispatcher.slot_created",
+            "dispatcher.agent_number_assigned",
+            "dispatcher.slot_transferred",
+            "dispatcher.gui_registered",
+            "dispatcher.gui_renamed",
+        )
+        last_key: tuple[str, str] | None = None
+        while True:
+            if last_key is None:
+                page = self.dispatcher._rows(
+                    "SELECT event_id, event_type, source_timestamp, payload_json FROM activity_events "
+                    "WHERE event_type IN (?, ?, ?, ?, ?) AND source_timestamp <= ? "
+                    "ORDER BY source_timestamp, event_id LIMIT ?",
+                    (*event_types, max_activated_at, self.history_page_size),
+                )
+            else:
+                page = self.dispatcher._rows(
+                    "SELECT event_id, event_type, source_timestamp, payload_json FROM activity_events "
+                    "WHERE event_type IN (?, ?, ?, ?, ?) AND source_timestamp <= ? "
+                    "AND (source_timestamp > ? OR (source_timestamp = ? AND event_id > ?)) "
+                    "ORDER BY source_timestamp, event_id LIMIT ?",
+                    (*event_types, max_activated_at, last_key[0], last_key[0], last_key[1], self.history_page_size),
+                )
+            if not page:
+                break
+            for event in page:
+                event_ts = str(event["source_timestamp"])
+                while next_target_pos < len(ordered_indices):
+                    target_idx = ordered_indices[next_target_pos]
+                    if event_ts <= targets[target_idx][1]:
+                        break
+                    results[target_idx] = snapshot(targets[target_idx][0])
+                    next_target_pos += 1
+                try:
+                    payload = json.loads(event["payload_json"])
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                event_type = event["event_type"]
+                if event_type in {"dispatcher.gui_registered", "dispatcher.gui_renamed"}:
+                    gui_id = str(payload.get("gui_id") or "")
+                    alias = payload.get("alias")
+                    if gui_id and isinstance(alias, str):
+                        gui_aliases[gui_id] = alias
+                else:
+                    slot_id = str(payload.get("slot_id") or "")
+                    if slot_id in needed_slots:
+                        if event_type == "dispatcher.slot_created":
+                            slot_states[slot_id] = {
+                                "slot_id": slot_id,
+                                "gui_id": payload.get("gui_id"),
+                                "agent_name": payload.get("name"),
+                                "agent_number": payload.get("agent_number"),
+                            }
+                        elif event_type == "dispatcher.agent_number_assigned":
+                            slot_states.setdefault(slot_id, {"slot_id": slot_id})["agent_number"] = payload.get("agent_number")
+                        elif event_type == "dispatcher.slot_transferred":
+                            slot_state = slot_states.setdefault(slot_id, {"slot_id": slot_id})
+                            slot_state["gui_id"] = payload.get("destination_gui_id")
+                            slot_state["agent_number"] = payload.get("destination_agent_number")
+            if len(page) < self.history_page_size or "event_id" not in page[-1]:
+                break
+            last_key = (str(page[-1]["source_timestamp"]), str(page[-1]["event_id"]))
+
+        while next_target_pos < len(ordered_indices):
+            target_idx = ordered_indices[next_target_pos]
+            results[target_idx] = snapshot(targets[target_idx][0])
+            next_target_pos += 1
+        return results
+
+    def query_page(
+        self,
+        *,
+        gui: str | None = None,
+        agent: str | None = None,
+        provider: str | None = None,
+        skill: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        limit: int = DEFAULT_QUERY_LIMIT,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError("limit must be a positive integer")
+        since_time = _parse_timestamp(since) if since else None
+        until_time = _parse_timestamp(until) if until else None
+        if since_time and until_time and since_time > until_time:
+            raise ValueError("--since must not be later than --until")
+        last_key = _decode_query_cursor(cursor) if cursor is not None else None
+        provider_filter = provider.strip().casefold() if provider else None
+        since_iso = since_time.isoformat().replace("+00:00", "Z") if since_time else None
+        until_iso = until_time.isoformat().replace("+00:00", "Z") if until_time else None
+        batch_size = self.history_page_size
+
+        matched: list[dict[str, Any]] = []
+        while len(matched) <= limit:
+            clauses = ["event_type = 'skill.usage_observed'"]
+            params: list[Any] = []
+            if provider_filter:
+                clauses.append("LOWER(provider) = ?")
+                params.append(provider_filter)
+            if since_iso:
+                clauses.append("source_timestamp >= ?")
+                params.append(since_iso)
+            if until_iso:
+                clauses.append("source_timestamp <= ?")
+                params.append(until_iso)
+            if last_key is not None:
+                clauses.append("(source_timestamp > ? OR (source_timestamp = ? AND event_id > ?))")
+                params.extend([last_key[0], last_key[0], last_key[1]])
+            sql = (
+                "SELECT event_id, provider, environment_id, native_session_id, source_timestamp, "
+                "observed_timestamp, payload_json FROM activity_events "
+                f"WHERE {' AND '.join(clauses)} ORDER BY source_timestamp, event_id LIMIT ?"
+            )
+            params.append(batch_size)
+            rows = self.dispatcher._rows(sql, tuple(params))
+            if not rows:
+                break
+            for row in rows:
+                try:
+                    payload = json.loads(row["payload_json"])
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                timestamp = str(row["source_timestamp"])
+                try:
+                    event_time = _parse_timestamp(timestamp)
+                except ValueError:
+                    continue
+                if since_time and event_time < since_time:
+                    continue
+                if until_time and event_time > until_time:
+                    continue
+                if provider_filter and str(row.get("provider") or "").casefold() != provider_filter:
+                    continue
+                if skill and skill.casefold() not in str(payload.get("skill_name") or "").casefold() and skill.casefold() not in str(
+                    payload.get("skill_id") or ""
+                ).casefold():
+                    continue
+                if gui and gui.casefold() not in str(payload.get("gui_alias") or "").casefold() and gui.casefold() != str(
+                    payload.get("gui_id") or ""
+                ).casefold():
+                    continue
+                if agent:
+                    agent_number = payload.get("agent_number")
+                    agent_name = str(payload.get("agent_name") or "")
+                    if agent.casefold() != agent_name.casefold() and agent != str(agent_number):
+                        continue
+                matched.append({
+                    "event_id": row["event_id"],
+                    "provider": row["provider"],
+                    "environment_id": row["environment_id"],
+                    "native_session_id": row["native_session_id"],
+                    "source_timestamp": timestamp,
+                    "observed_timestamp": row["observed_timestamp"],
+                    **payload,
+                })
+                if len(matched) > limit:
+                    break
+            if len(rows) < batch_size or len(matched) > limit:
+                break
+            last_key = (str(rows[-1]["source_timestamp"]), str(rows[-1]["event_id"]))
+
+        has_more = len(matched) > limit
+        items = matched[:limit]
+        next_cursor = (
+            _encode_query_cursor(str(items[-1]["source_timestamp"]), str(items[-1]["event_id"]))
+            if has_more and items
+            else None
+        )
         return {
-            **slot_state,
-            "gui_alias": gui_aliases.get(gui_id),
+            "items": items,
+            "limit": limit,
+            "has_more": has_more,
+            "next_cursor": next_cursor,
         }
 
     def query(
@@ -488,55 +672,25 @@ class SkillObservabilityService:
         skill: str | None = None,
         since: str | None = None,
         until: str | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
     ) -> list[dict[str, Any]]:
-        since_time = _parse_timestamp(since) if since else None
-        until_time = _parse_timestamp(until) if until else None
-        if since_time and until_time and since_time > until_time:
-            raise ValueError("--since must not be later than --until")
-        rows = self.dispatcher._rows(
-            "SELECT event_id, provider, environment_id, native_session_id, source_timestamp, "
-            "observed_timestamp, payload_json FROM activity_events "
-            "WHERE event_type = 'skill.usage_observed' ORDER BY source_timestamp, event_id"
-        )
+        if limit is not None:
+            return self.query_page(
+                gui=gui, agent=agent, provider=provider, skill=skill,
+                since=since, until=until, limit=limit, cursor=cursor,
+            )["items"]
         output: list[dict[str, Any]] = []
-        for row in rows:
-            try:
-                payload = json.loads(row["payload_json"])
-            except (TypeError, json.JSONDecodeError):
-                continue
-            timestamp = str(row["source_timestamp"])
-            try:
-                event_time = _parse_timestamp(timestamp)
-            except ValueError:
-                continue
-            if since_time and event_time < since_time:
-                continue
-            if until_time and event_time > until_time:
-                continue
-            if provider and row.get("provider", "").casefold() != provider.casefold():
-                continue
-            if skill and skill.casefold() not in str(payload.get("skill_name") or "").casefold() and skill.casefold() not in str(
-                payload.get("skill_id") or ""
-            ).casefold():
-                continue
-            if gui and gui.casefold() not in str(payload.get("gui_alias") or "").casefold() and gui.casefold() != str(
-                payload.get("gui_id") or ""
-            ).casefold():
-                continue
-            if agent:
-                agent_number = payload.get("agent_number")
-                agent_name = str(payload.get("agent_name") or "")
-                if agent.casefold() != agent_name.casefold() and agent != str(agent_number):
-                    continue
-            output.append({
-                "event_id": row["event_id"],
-                "provider": row["provider"],
-                "environment_id": row["environment_id"],
-                "native_session_id": row["native_session_id"],
-                "source_timestamp": timestamp,
-                "observed_timestamp": row["observed_timestamp"],
-                **payload,
-            })
+        next_cursor = cursor
+        while True:
+            page = self.query_page(
+                gui=gui, agent=agent, provider=provider, skill=skill,
+                since=since, until=until, limit=self.history_page_size, cursor=next_cursor,
+            )
+            output.extend(page["items"])
+            if not page["has_more"]:
+                break
+            next_cursor = page["next_cursor"]
         return output
 
     def coverage(self) -> dict[str, Any]:
@@ -633,15 +787,36 @@ def scan_jsonl_source(
                 if not isinstance(record, dict):
                     partial_reason = "JSONL record is not an object; cursor stopped before the record"
                     break
-                if isinstance(record.get("skill_evidence"), dict) and record["skill_evidence"].get("schema_version") == 1:
+                if "skill_evidence" in record and record["skill_evidence"] is not None and not isinstance(record["skill_evidence"], dict):
+                    partial_reason = "malformed skill-evidence container; cursor stopped before the record"
+                    break
+                skill_evidence = record.get("skill_evidence")
+                if isinstance(skill_evidence, dict) and skill_evidence.get("schema_version") == 1:
                     schema_records += 1
-                try:
-                    observation = normalize_native_skill_record(
-                        provider, environment_id, native_session_id, record,
-                        source_key=source_key, byte_offset=line_offset, raw_line=line,
-                    )
-                except (TypeError, ValueError):
-                    observation = None
+                    skill_obj = skill_evidence.get("skill")
+                    if (
+                        skill_evidence.get("kind") not in {entry.value for entry in SkillEvidenceKind}
+                        or not isinstance(skill_obj, dict)
+                        or not isinstance(skill_obj.get("name"), str)
+                    ):
+                        partial_reason = "malformed skill-evidence record; cursor stopped before the record"
+                        break
+                    try:
+                        observation = normalize_native_skill_record(
+                            provider, environment_id, native_session_id, record,
+                            source_key=source_key, byte_offset=line_offset, raw_line=line,
+                        )
+                    except (TypeError, ValueError) as exc:
+                        partial_reason = f"malformed skill-evidence record ({exc}); cursor stopped before the record"
+                        break
+                else:
+                    try:
+                        observation = normalize_native_skill_record(
+                            provider, environment_id, native_session_id, record,
+                            source_key=source_key, byte_offset=line_offset, raw_line=line,
+                        )
+                    except (TypeError, ValueError):
+                        observation = None
                 if observation:
                     observations.append(attribute_historical_activation(observation, activations))
                 next_offset = stream.tell()

@@ -8,6 +8,17 @@
 ## Reconciled Integration & Qualification (2026-12-06)
 
 - Merged `a05f9f0fd1bc34282a4c3b21ba7f46c929a66d47` onto `main` `a4067e70257cd925e4f8290979000152ff2aba46`, preserving `2.7.0` messaging (`send`, `messages`, `agy-preinvocation-hook`) alongside `skills`, and updating candidate version metadata to `2.8.0`.
+- **Independent Review Corrections (Agent #6 `40fac2ab`, 2026-12-06):**
+  1. `_packaged_skill_metadata` (`skill_observability.py:140-152`): removed the unused unbounded `SKILL.md.read_bytes()` read and SHA-256 computation while preserving `local_agent_bridge` resource-ID verification and historical revision provenance.
+  2. `scan_jsonl_source` (`skill_observability.py:639-668`): declared `skill_evidence.schema_version == 1` records that fail structural or normalizer validation now stop the scanner before the invalid record, report `partial` coverage with malformed detail, preserve the prior cursor offset, and recover cleanly on replay.
+  3. `SkillObservabilityService` (`skill_observability.py:442-645`, `skill_observability_cli.py`, `dispatcher_cli.py`): replaced repeated/unbounded history materialization with single-pass keyset-paged `_historical_slot_identities`, added `query_page(limit, cursor)` with deterministic `(source_timestamp, event_id)` keyset pagination and explicit `has_more`/`next_cursor` (plus `--limit`/`--cursor` CLI options), and bounded `query()` / `--group-by` iteration without silent truncation.
+  - **Focused regression suite (`skill_observability_test.py` + `skill_observability_cli_test.py`, `workers=0`):**
+    - Run ID: `llmtk-20261206T193133-1c9e4200bea04054b22940694446d190-jepkx07d`
+    - Result: `exit_code: 0`, `29 passed in 9.36s`, `import_provenance.verified: true`
+  - **Full `agent_continuity` suite (42 test files, `workers=4`):**
+    - Run ID: `llmtk-20261206T192121-06eba5ac3c0b4469adba77e32fde3d0a-bd6qw65p` (prior to two-line `strict=True`/unused-import lint cleanup, re-verified by `jepkx07d`)
+    - Result: `exit_code: 0`, `752 passed in 596.39s (0:09:56)`, `0` failed, `0` skipped, `import_provenance.verified: true`
+  - **Static & diff hygiene:** `ruff check` on `skill_observability_cli.py`, `dispatcher_cli.py`, `skill_observability_test.py`, `skill_observability_cli_test.py` -> `0` errors (`skill_observability.py` has only pre-existing `UP012` at line 249); `git diff --check` -> `exit_code: 0`.
 - **Focused LLMD-64 + CLI + version suite (`workers=0`):**
   - Run ID: `llmtk-20261206T153139-71fea45e8f84430c9bdf5ded8009268d-1fkk_du_`
   - Result: `exit_code: 0`, `106 passed in 21.37s`, `import_provenance.verified: true`
