@@ -518,3 +518,159 @@ def test_switch_restart_recovery_preserves_pending_launch_and_blocks_duplicate_l
             "-H", str(dispatcher.home_dir), "continue",
             "-g", "Knowledge-Memory", "-n", "memory-core",
         ]), parser, input_stream=StringIO(), output_stream=StringIO())
+
+
+def test_reasoning_effort_value_domain_is_checked_before_translation() -> None:
+    """Unverified reasoning_effort values must not be blindly forwarded across providers."""
+    _, agy_to_codex = resolve_portable_launch_context(
+        {"provider": "agy", "semantic_settings": {"reasoning_effort": "max"}},
+        "codex",
+        capabilities=VERIFIED_CAPABILITIES,
+    )
+    effort_item = next(item for item in agy_to_codex if item.key == "reasoning_effort")
+    assert effort_item.status == "unsupported"
+    assert "verified value domain" in (effort_item.reason or "")
+
+    _, claude_unknown = resolve_portable_launch_context(
+        {"provider": "codex", "semantic_settings": {"reasoning_effort": "minimal"}},
+        "claude",
+        capabilities=VERIFIED_CAPABILITIES,
+    )
+    assert next(item for item in claude_unknown if item.key == "reasoning_effort").status == "unsupported"
+
+
+def test_informed_destination_policy_and_no_non_material_reconstruction_across_roundtrip(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Informed preview discloses scope/verification, and discarded non-material search is not reconstructed later."""
+    dispatcher, slot, worktree = _seed_slot_with_launch(
+        tmp_path,
+        provider="codex",
+        session_id="codex-initial",
+        settings={
+            "sandbox": "workspace-write",
+            "approval_policy": "on-request",
+            "reasoning_effort": "high",
+            "search": True,
+        },
+        workflow_type=None,
+    )
+    invoked: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        invoked.append(list(argv))
+        if "--print" in argv:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({
+                    "conversation_id": "agy-roundtrip",
+                    "thread_id": "codex-roundtrip",
+                    "type": "thread.started",
+                    "status": "SUCCESS",
+                    "response": "READY",
+                }),
+                stderr="",
+            )
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(dispatcher_cli, "_native_argv",
+                        lambda _d, provider, session_id, **_kw: [f"fake-{provider}", session_id or "<new>", *(_kw.get("native_args") or ())])
+    monkeypatch.setattr(dispatcher_cli, "_bootstrap_native_argv",
+                        lambda _d, provider, **_kw: [f"fake-{provider}-bootstrap", "--print", "READY"])
+    monkeypatch.setattr(dispatcher_cli, "_extract_bootstrap_session_id",
+                        lambda provider, _stdout: f"{provider}-roundtrip")
+    monkeypatch.setattr(dispatcher_cli, "_run_provider_process", fake_run)
+    monkeypatch.setattr(dispatcher_cli, "detect_runtime_kind", lambda: "windows")
+
+    parser = build_parser()
+    preview_out = StringIO()
+    assert dispatch(parser.parse_args([
+        "-H", str(dispatcher.home_dir), "-j", "switch",
+        "-g", "Knowledge-Memory", "-n", "memory-core", "-p", "agy", "-d",
+    ]), parser, input_stream=StringIO(), output_stream=preview_out) == 0
+    policy = json.loads(preview_out.getvalue())["launch_preview"]["destination_policy"]
+    assert policy["authorization_scope"] == "destination_defaults_only"
+    assert "not verified effective" in policy["effective_policy_verification"]
+    assert {item["key"] for item in policy["material_source_settings"]} == {"filesystem", "approval"}
+    assert policy["requested_destination_settings"] == {}
+
+    # -D must not bypass invalid -C directory validation.
+    with pytest.raises(ContinuityError, match="does not exist"):
+        dispatch(parser.parse_args([
+            "-H", str(dispatcher.home_dir), "switch",
+            "-g", "Knowledge-Memory", "-n", "memory-core", "-p", "agy", "-C", str(tmp_path / "missing-dir"), "-D", "-a",
+        ]), parser, input_stream=StringIO(), output_stream=StringIO())
+
+    # Execute codex -> agy with -D; persisted context must strip unsupported `search`.
+    assert dispatch(parser.parse_args([
+        "-H", str(dispatcher.home_dir), "switch",
+        "-g", "Knowledge-Memory", "-n", "memory-core", "-p", "agy", "-D", "-a",
+    ]), parser, input_stream=StringIO(), output_stream=StringIO()) == 0
+    agy_slot = dispatcher.get_slot(gui="Knowledge-Memory", name="memory-core")
+    agy_ctx = dispatcher.get_portable_launch_context(
+        slot_id=slot["slot_id"], provider="agy",
+        environment_id=agy_slot["current"]["environment_id"], session_id="agy-roundtrip",
+    )
+    assert "search" not in agy_ctx["semantic_settings"]
+
+    # Subsequent agy -> codex switch must not reconstruct `--search` from the discarded Codex setting.
+    assert dispatch(parser.parse_args([
+        "-H", str(dispatcher.home_dir), "switch",
+        "-g", "Knowledge-Memory", "-n", "memory-core", "-p", "codex", "-a",
+    ]), parser, input_stream=StringIO(), output_stream=StringIO()) == 0
+    assert "--search" not in invoked[-1]
+    assert "model_reasoning_effort=high" in invoked[-1]
+
+
+def test_unclassified_config_and_unknown_options_are_material_not_harmless(tmp_path: Path, monkeypatch) -> None:
+    """Unknown native options or config keys must not be silently dropped without -D authorization."""
+    dispatcher, slot, worktree = _seed_slot_with_launch(
+        tmp_path,
+        provider="codex",
+        settings={"configuration_keys": ["network_access"], "reasoning_effort": "high"},
+        workflow_type=None,
+    )
+    monkeypatch.setattr(dispatcher_cli, "detect_runtime_kind", lambda: "windows")
+    parser = build_parser()
+    with pytest.raises(ContinuityError, match="accept-destination-defaults"):
+        dispatch(parser.parse_args([
+            "-H", str(dispatcher.home_dir), "switch",
+            "-g", "Knowledge-Memory", "-n", "memory-core", "-p", "agy", "-a",
+        ]), parser, input_stream=StringIO(), output_stream=StringIO())
+
+
+def test_codex_unknown_liveness_on_exit_zero_is_explicitly_classified(tmp_path: Path, monkeypatch) -> None:
+    """Codex exit 0 with UNKNOWN runtime liveness must record and print the shared-daemon limitation."""
+    dispatcher, slot, worktree = _seed_slot_with_launch(tmp_path, provider="codex")
+    monkeypatch.setattr(dispatcher_cli, "_native_argv", lambda _d, provider, session_id, **_kw: ["fake-codex", session_id])
+    monkeypatch.setattr(
+        dispatcher_cli, "_run_provider_process",
+        lambda argv, **kwargs: SimpleNamespace(returncode=0, stdout="", stderr=""),
+    )
+    monkeypatch.setattr(dispatcher_cli, "detect_runtime_kind", lambda: "windows")
+    monkeypatch.setattr(
+        dispatcher, "observe_runtime_session",
+        lambda _p, _e, _s: SimpleNamespace(
+            process_liveness=ProcessLiveness.UNKNOWN,
+            known_process_liveness=ProcessLiveness.UNKNOWN,
+            attachment=AttachmentState.UNKNOWN,
+            availability=EvidenceAvailability.PARTIAL,
+            confidence=EvidenceConfidence.NONE,
+            process_session_match=MatchStatus.NONE,
+            session_identity_state=SessionIdentityState.EXACT,
+        ),
+    )
+
+    out = StringIO()
+    rc = dispatcher_cli._run_pane(
+        dispatcher, slot_id=slot["slot_id"], launch_id=None,
+        input_stream=StringIO("1\n"), output_stream=out,
+    )
+    assert rc == 0
+    assert "unknown/ambiguous runtime liveness" in out.getvalue()
+    events = dispatcher._rows(
+        "SELECT payload_json FROM activity_events WHERE event_type = 'dispatcher.process_observed' ORDER BY rowid DESC LIMIT 1"
+    )
+    payload = json.loads(events[0]["payload_json"])
+    assert payload["outcome"] == "normal_exit"
+    assert "shared-daemon task termination" in payload["detail"]

@@ -61,12 +61,35 @@ def _path_status(path: str, runtime_identity: Mapping[str, Any]) -> tuple[str, s
         return "preserved", None
     return "conflicting", "Recorded path is missing; no substitute will be used."
 
-# These capabilities correspond to managed parser/argv support in dispatcher_cli.
+# These capabilities correspond to managed parser/argv support and CLI-verified domains.
 VERIFIED_CAPABILITIES: dict[str, frozenset[str]] = {
     "codex": frozenset({"reasoning_effort", "filesystem", "approval", "search", "additional_directories",
                         "no_alt_screen", "no_daemon", "strict_config"}),
     "agy": frozenset({"reasoning_effort", "additional_directories"}),
     "claude": frozenset({"reasoning_effort", "additional_directories"}),
+}
+
+VERIFIED_REASONING_EFFORT_DOMAINS: dict[str, frozenset[str]] = {
+    "codex": frozenset({"low", "medium", "high", "xhigh"}),
+    "agy": frozenset({"low", "medium", "high", "xhigh", "max"}),
+    "claude": frozenset({"low", "medium", "high", "xhigh", "max"}),
+}
+
+VERIFIED_SETTING_CONTRACTS: dict[str, dict[str, dict[str, Any]]] = {
+    "codex": {
+        "reasoning_effort": {"option": "-c model_reasoning_effort=", "values": sorted(VERIFIED_REASONING_EFFORT_DOMAINS["codex"])},
+        "filesystem": {"option": "--sandbox", "values": ["read-only", "workspace-write", "danger-full-access"]},
+        "approval": {"option": "--ask-for-approval/--approve-for-me", "values": ["on-request", "never", "auto-review"]},
+        "additional_directories": {"option": "--add-dir", "values": "directory_paths"},
+    },
+    "agy": {
+        "reasoning_effort": {"option": "--effort", "values": sorted(VERIFIED_REASONING_EFFORT_DOMAINS["agy"])},
+        "additional_directories": {"option": "--add-dir", "values": "directory_paths"},
+    },
+    "claude": {
+        "reasoning_effort": {"option": "--effort", "values": sorted(VERIFIED_REASONING_EFFORT_DOMAINS["claude"])},
+        "additional_directories": {"option": "--add-dir", "values": "directory_paths"},
+    },
 }
 
 MATERIAL_PORTABILITY_KEYS: frozenset[str] = frozenset({
@@ -75,6 +98,7 @@ MATERIAL_PORTABILITY_KEYS: frozenset[str] = frozenset({
     "network",
     "agy_terminal_sandbox",
     "permission_mode",
+    "unclassified_permission",
 })
 
 
@@ -113,6 +137,12 @@ def _unsupported_setting_reason(
                 "AGY CLI has no verified '--ask-for-approval' equivalent; "
                 "authorize destination defaults (-D/--accept-destination-defaults) or keep Codex."
             )
+    if key == "unclassified_permission":
+        return (
+            f"Source configuration or native options ({value!r}) have unknown or security-sensitive permission effects "
+            f"that cannot be verified for {destination_provider.upper()}; authorize destination defaults "
+            "(-D/--accept-destination-defaults) to discard them."
+        )
     if key in MATERIAL_PORTABILITY_KEYS:
         return (
             f"Material {key} setting ({value!r}) is not supported by {destination_provider.upper()}; "
@@ -260,6 +290,22 @@ def resolve_portable_launch_context(
             items.append(ContextItem(key, value, status, reason))
             if authorized_discard:
                 discarded_keys.add(key)
+            continue
+        if key == "reasoning_effort":
+            domain = VERIFIED_REASONING_EFFORT_DOMAINS.get(provider)
+            if domain is not None and (not isinstance(value, str) or value not in domain):
+                items.append(ContextItem(
+                    key,
+                    value,
+                    "unsupported",
+                    f"Reasoning effort value {value!r} is not in {provider.upper()}'s verified value domain "
+                    f"({', '.join(sorted(domain))}); translation was withheld.",
+                ))
+                continue
+        if key == "approval" and (not isinstance(value, str) or value not in {"on-request", "never", "auto-review"}):
+            items.append(ContextItem(
+                key, value, "unsupported", "Approval policy value has no verified portable mapping."
+            ))
             continue
         if key == "filesystem":
             if not isinstance(value, str) or value not in _PERMISSION_RANK:

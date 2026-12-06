@@ -7,5 +7,6 @@
 - [x] Add `-D` / `--accept-destination-defaults` (`--destination-defaults`) to `switch` and `start -N`, make interactive option 4 acceptance effective, and return safely to exit menu on cancel/recoverable incompatibility.
 - [x] Ensure `-d` / `-d -j` previews never fail on material portability conflicts and pass resolved context through reservation and `_run_pane` without reconstructing discarded settings.
 - [x] Add wrapper-exit `detached_still_running` safeguard and document shared-daemon detachment blocker.
-- [x] Add guarded regression suite `tests/provider_switching_test.py` and run Toolkit `test-consumer` qualification.
+- [x] Verify setting names and value domains (`VERIFIED_REASONING_EFFORT_DOMAINS`, `VERIFIED_SETTING_CONTRACTS`), informed destination-policy disclosure, `portable_context_resolved=True` directory/roundtrip invariants, `unclassified_permission` classification, and `f6d3e6f9` reconciliation delta.
+- [x] Add guarded regression suite `tests/provider_switching_test.py` and run Toolkit `test-consumer` qualification (211 passed).
 - [x] Update `README.md`, `20261123-llmd-v21` register, `HANDOFF.md`, and `STATUS.md`.
