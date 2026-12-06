@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, TextIO
+from typing import TextIO
 
 from .dispatcher import DispatcherService
 from .messaging import RecipientSelection, RecipientSnapshot, resolve_message_recipients
