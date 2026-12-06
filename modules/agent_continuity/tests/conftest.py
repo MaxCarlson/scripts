@@ -2,46 +2,23 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import re
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
 
-MODULE_ROOT = Path(__file__).resolve().parent.parent
+_ROOT_CONFTEST_PATH = Path(__file__).resolve().parent.parent / "conftest.py"
+_SPEC = importlib.util.spec_from_file_location("_llmd_root_conftest", _ROOT_CONFTEST_PATH)
+assert _SPEC is not None and _SPEC.loader is not None
+_ROOT_CONFTEST = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(_ROOT_CONFTEST)
 
-
-def _resolve_tmp_root() -> Path:
-    configured = os.environ.get("LLMD_TEST_TMP_ROOT")
-    if configured:
-        base = Path(configured).expanduser().resolve()
-    else:
-        basetemp: Path | None = None
-        for index, token in enumerate(sys.argv[1:]):
-            if token.startswith("--basetemp="):
-                raw = token.split("=", 1)[1].strip()
-                if raw:
-                    basetemp = Path(raw).expanduser().resolve()
-                break
-            if token == "--basetemp" and index + 2 <= len(sys.argv[1:]):
-                raw = sys.argv[1:][index + 1].strip()
-                if raw:
-                    basetemp = Path(raw).expanduser().resolve()
-                break
-        base = (basetemp / "_llmd_tmp") if basetemp is not None else (MODULE_ROOT / ".pytest_tmp_root").resolve()
-    worker_id = os.environ.get("PYTEST_XDIST_WORKER", "master")
-    if worker_id != "master" and base.name != worker_id:
-        return base / worker_id
-    return base
-
-
-TMP_ROOT = _resolve_tmp_root()
-TMP_ROOT.mkdir(parents=True, exist_ok=True)
-os.environ["TMPDIR"] = str(TMP_ROOT)
-os.environ["TEMP"] = str(TMP_ROOT)
-os.environ["TMP"] = str(TMP_ROOT)
+MODULE_ROOT = _ROOT_CONFTEST.MODULE_ROOT
+TMP_ROOT = _ROOT_CONFTEST.TMP_ROOT
+resolve_llmd_tmp_root = _ROOT_CONFTEST.resolve_llmd_tmp_root
 
 
 @pytest.fixture(scope="session")

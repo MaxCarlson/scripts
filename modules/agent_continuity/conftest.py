@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
+import uuid
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 
-def _basetemp_from_argv(argv: list[str]) -> Path | None:
+def _basetemp_from_argv(argv: Sequence[str]) -> Path | None:
     for index, token in enumerate(argv):
         if token.startswith("--basetemp="):
             raw = token.split("=", 1)[1].strip()
@@ -18,17 +21,38 @@ def _basetemp_from_argv(argv: list[str]) -> Path | None:
     return None
 
 
+def _default_designated_scratch_parent() -> Path:
+    if os.name == "nt":
+        for drive in ("E:\\", "C:\\"):
+            if Path(drive).exists():
+                return Path(drive) / "scratch" / "llmd"
+    return Path(tempfile.gettempdir()) / "llmd-scratch"
+
+
+def resolve_llmd_tmp_root(
+    argv: Sequence[str] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    """Resolve the isolated LLMD test scratch root without falling back into the repository."""
+    env = os.environ if environ is None else environ
+    args = sys.argv[1:] if argv is None else argv
+    configured = env.get("LLMD_TEST_TMP_ROOT", "").strip()
+    if configured:
+        base = Path(configured).expanduser().resolve()
+    else:
+        basetemp = _basetemp_from_argv(args)
+        if basetemp is not None:
+            base = (basetemp.expanduser().resolve() / "_llmd_tmp")
+        else:
+            base = (_default_designated_scratch_parent() / f"r-{os.getpid()}-{uuid.uuid4().hex[:6]}").resolve()
+    worker_id = env.get("PYTEST_XDIST_WORKER", "master")
+    if worker_id != "master" and base.name != worker_id:
+        return base / worker_id
+    return base
+
+
 MODULE_ROOT = Path(__file__).resolve().parent
-configured_tmp_root = os.environ.get("LLMD_TEST_TMP_ROOT")
-cli_basetemp = _basetemp_from_argv(sys.argv[1:])
-if configured_tmp_root:
-    base_tmp_root = Path(configured_tmp_root).expanduser().resolve()
-elif cli_basetemp is not None:
-    base_tmp_root = cli_basetemp.expanduser().resolve() / "_llmd_tmp"
-else:
-    base_tmp_root = (MODULE_ROOT / ".pytest_tmp_root").resolve()
-worker_id = os.environ.get("PYTEST_XDIST_WORKER", "master")
-TMP_ROOT = base_tmp_root / worker_id if worker_id != "master" else base_tmp_root
+TMP_ROOT = resolve_llmd_tmp_root()
 TMP_ROOT.mkdir(parents=True, exist_ok=True)
 os.environ["LLMD_TEST_TMP_ROOT"] = str(TMP_ROOT)
 os.environ["TMPDIR"] = str(TMP_ROOT)

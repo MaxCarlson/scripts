@@ -1269,7 +1269,6 @@ def test_profile_mismatch_and_stale_cwd_fail_before_launch_or_registry_mutation(
 
 
 def test_scratch_policy_containment_import_provenance_and_runtime_boundaries(tmp_path, monkeypatch):
-    import os
     from datetime import UTC, datetime
     from pathlib import Path
 
@@ -1285,7 +1284,37 @@ def test_scratch_policy_containment_import_provenance_and_runtime_boundaries(tmp
     module_root = Path(__file__).resolve().parent.parent
     assert Path(agent_continuity.__file__).resolve().is_relative_to(module_root)
     assert len(str(tmp_path)) < 200
-    assert not (module_root / ".pytest_tmp_root").exists() or os.environ.get("LLMD_TEST_TMP_ROOT")
+    assert not (module_root / ".pytest_tmp_root").exists()
+
+    from conftest import resolve_llmd_tmp_root
+
+    # Precedence: LLMD_TEST_TMP_ROOT > --basetemp > designated drive-root scratch
+    env_override = resolve_llmd_tmp_root(
+        argv=["--basetemp", r"E:\scratch\other"],
+        environ={"LLMD_TEST_TMP_ROOT": r"E:\scratch\explicit-env", "PYTEST_XDIST_WORKER": "gw1"},
+    )
+    assert env_override == Path(r"E:\scratch\explicit-env\gw1").resolve()
+    bt_space = resolve_llmd_tmp_root(argv=["--basetemp", r"E:\scratch\tk-run\pytest-tmp"], environ={})
+    assert bt_space == Path(r"E:\scratch\tk-run\pytest-tmp\_llmd_tmp").resolve()
+    bt_eq = resolve_llmd_tmp_root(argv=[r"--basetemp=E:\scratch\tk-run2"], environ={"PYTEST_XDIST_WORKER": "gw0"})
+    assert bt_eq == Path(r"E:\scratch\tk-run2\_llmd_tmp\gw0").resolve()
+    default_root = resolve_llmd_tmp_root(argv=[], environ={})
+    assert not default_root.is_relative_to(module_root)
+    assert default_root.parent.name == "llmd" and default_root.parent.parent.name == "scratch"
+
+    # Codex workspace-write / on-request -> AGY actionable refusal without weakening
+    from agent_continuity.launch_context import VERIFIED_CAPABILITIES, resolve_portable_launch_context
+
+    _, ctx_items = resolve_portable_launch_context(
+        {"provider": "codex", "semantic_settings": {"filesystem": "workspace-write", "approval": "on-request"}},
+        "agy",
+        capabilities=VERIFIED_CAPABILITIES,
+    )
+    by_key = {item.key: item for item in ctx_items}
+    assert by_key["filesystem"].status == "unsupported"
+    assert "Proposed contract:" in (by_key["filesystem"].reason or "")
+    assert by_key["approval"].status == "unsupported"
+    assert "Proposed contract:" in (by_key["approval"].reason or "")
 
     home = tmp_path / "registry"
     dispatcher = DispatcherService(home_dir=home)

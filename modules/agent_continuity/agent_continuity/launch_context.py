@@ -69,6 +69,19 @@ VERIFIED_CAPABILITIES: dict[str, frozenset[str]] = {
     "claude": frozenset({"reasoning_effort", "additional_directories"}),
 }
 
+PROPOSED_CODEX_TO_AGY_PERMISSION_CONTRACT: dict[str, dict[str, str]] = {
+    "filesystem:workspace-write": {
+        "action": "refuse_without_explicit_authorization",
+        "reason": "AGY CLI only exposes boolean '--sandbox' and has no verified 'workspace-write' filesystem scope.",
+        "proposed_contract": "Require explicit operator authorization for AGY '--sandbox' or destination default mode; never silently drop 'workspace-write'.",
+    },
+    "approval:on-request": {
+        "action": "refuse_without_explicit_authorization",
+        "reason": "AGY CLI has no verified '--ask-for-approval on-request' equivalent.",
+        "proposed_contract": "Retain Codex or require explicit operator-authorized AGY destination settings.",
+    },
+}
+
 
 def _directory_values(settings: Mapping[str, Any], primary: str, fallback: str) -> list[str]:
     raw = settings.get(primary, settings.get(fallback, []))
@@ -193,7 +206,17 @@ def resolve_portable_launch_context(
         items.append(ContextItem("authorized_directory", directory, status, reason))
     for key, value in context.semantic_settings.items():
         if key not in supported:
-            items.append(ContextItem(key, value, "unsupported", "Destination capability is not verified."))
+            contract = (
+                PROPOSED_CODEX_TO_AGY_PERMISSION_CONTRACT.get(f"{key}:{value}")
+                if (source.get("provider") == "codex" and provider == "agy")
+                else None
+            )
+            reason = (
+                f"{contract['reason']} Proposed contract: {contract['proposed_contract']}"
+                if contract
+                else "Destination capability is not verified."
+            )
+            items.append(ContextItem(key, value, "unsupported", reason))
             continue
         if key == "filesystem":
             if not isinstance(value, str) or value not in _PERMISSION_RANK:
