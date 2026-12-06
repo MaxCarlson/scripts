@@ -24,7 +24,7 @@
 ## Qualification and publication
 
 - [x] Run focused broker/config/pipeline regressions through Toolkit's scoped serial windowless runner: 25 passed, imports verified; one transient startup failure passed on isolated retry and in the subsequent full focused selection.
-- [ ] Complete all suites: Notifications runnable selection passes 239 with 1 skip across 23 files; synthetic E2E remains blocked by absent `pyotp>=2.9.0`. Agent Continuity full selection now passes all 752 tests in a clean short-path clone with the scoped Git long-path setting.
+- [ ] Complete all suites: Notifications runnable selection passes 240 with 1 skip across 23 files; synthetic E2E remains blocked by absent Toolkit-owned `pyotp`, `remote_control`, and `scheduler`. Agent Continuity full selection passes all 752 tests in a clean short-path clone with the scoped Git long-path setting.
 - [x] Run the complete Scripts Help test selection: 72 passed, 1 skipped because the adjacent `W11-powershell` repository is unavailable.
 - [x] Validate Task Scheduler get/register/remove JSON schema and ownership mappings against fake in-process records; no PowerShell or live scheduler calls were made.
 - [x] Review task-only diff and publish a clearly labeled unqualified feature-branch checkpoint.
@@ -54,6 +54,7 @@
 
 - [x] Merge exact released `origin/main` `a4067e70257cd925e4f8290979000152ff2aba46` into the feature branch; candidate merge is `697be37e96ca080d28466f59be6d8bf6086d3958`.
 - [x] Resolve version conflicts to LLMD `2.7.0`; preserve messaging, provider switching, launch correlation and validation corrections. No notification/message hook combination.
+- [x] Reconcile activation guidance to the released `agent-continuity==2.7.0` package metadata; retain Notifications package metadata `1.0.0`.
 - [x] Verify Toolkit-approved interpreter: Python 3.12.10, pytest 9.2.0, Toolkit revision `e86b4f59108b6808a940f3010fde0a5c8770f531`; `pyotp` absent and no installation attempted.
 - [x] Run impacted continuity/lifecycle selection: 127 passed, imports verified.
 - [x] Run Notifications selection excluding only the dependency-blocked synthetic E2E: 240 passed, 1 skipped, imports verified, including durable banner/sound preference regression (`llmtk-20261206T181242-4c075868830a42d9b8eed4a6ccdf49f8-xzbloifr`).
