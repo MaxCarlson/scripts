@@ -344,6 +344,20 @@ def test_option_four_cancel_returns_to_post_exit_menu_for_inactive_choice(tmp_pa
     monkeypatch.setattr("agent_continuity.dispatcher_cli._native_argv", lambda *a, **k: ["fake-resume"])
     monkeypatch.setattr("agent_continuity.dispatcher_cli._run_provider_process",
                         lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0))
+    from types import SimpleNamespace
+
+    from agent_continuity.runtime_discovery import EvidenceAvailability, ProcessLiveness
+
+    monkeypatch.setattr(
+        dispatcher, "observe_runtime_session",
+        lambda _p, _e, _s: SimpleNamespace(
+            process_liveness=ProcessLiveness.EXITED,
+            known_process_liveness=ProcessLiveness.EXITED,
+            process_availability=EvidenceAvailability.COMPLETE,
+            identity_conflict=False,
+            evidence_conflict=False,
+        ),
+    )
     output = StringIO()
 
     assert _run_pane(dispatcher, slot_id=dispatcher.get_slot(gui="P", name="A")["slot_id"],

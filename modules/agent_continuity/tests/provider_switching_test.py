@@ -195,6 +195,16 @@ def test_incident_interactive_exit_menu_option_four_accepts_destination_defaults
                         lambda _d, provider, **_kw: [f"fake-{provider}-bootstrap", "--print", "READY"])
     monkeypatch.setattr(dispatcher_cli, "_run_provider_process", fake_run)
     monkeypatch.setattr(dispatcher_cli, "detect_runtime_kind", lambda: "windows")
+    monkeypatch.setattr(
+        DispatcherService, "observe_runtime_session",
+        lambda _self, _p, _e, _s: SimpleNamespace(
+            process_liveness=ProcessLiveness.EXITED,
+            known_process_liveness=ProcessLiveness.EXITED,
+            process_availability=EvidenceAvailability.COMPLETE,
+            identity_conflict=False,
+            evidence_conflict=False,
+        ),
+    )
 
     parser = build_parser()
 
@@ -208,6 +218,8 @@ def test_incident_interactive_exit_menu_option_four_accepts_destination_defaults
     ]), parser, input_stream=StringIO("4\n2\ny\nn\n1\n"), output_stream=cancel_out)
     assert cancel_rc == 0
     assert cancel_out.getvalue().count("[4] Switch provider") == 2
+    assert "Authorization scope:" in cancel_out.getvalue()
+    assert "provider argv" not in cancel_out.getvalue()
     assert dispatcher.get_slot(gui="Knowledge-Memory", name="memory-core")["current"]["provider"] == "codex"
     assert dispatcher.list_pending_launches() == []
     assert len(invoked) == 1
@@ -217,12 +229,13 @@ def test_incident_interactive_exit_menu_option_four_accepts_destination_defaults
     ok_out = StringIO()
     ok_rc = dispatch(parser.parse_args([
         "-H", str(dispatcher.home_dir), "continue",
-        "-g", "Knowledge-Memory", "-n", "memory-core", "--",
+        "-g", "Knowledge-Memory", "-n", "memory-core", "-C", str(worktree), "--",
         "--sandbox", "workspace-write", "--ask-for-approval", "on-request",
         "--config", "model_reasoning_effort=high", "--search",
     ]), parser, input_stream=StringIO("4\n2\ny\ny\n1\n"), output_stream=ok_out)
     assert ok_rc == 0
     assert "Discarding incompatible non-material CODEX options for AGY: search" in ok_out.getvalue()
+    assert f"preserving compatible -C {worktree}" in ok_out.getvalue()
     assert len(invoked) == 3  # codex continue, agy bootstrap, agy resume
     assert invoked[2] == ["fake-agy", "agy-interactive-session", "--effort", "high"]
     assert dispatcher.get_slot(gui="Knowledge-Memory", name="memory-core")["current"]["native_session_id"] == "agy-interactive-session"
@@ -443,6 +456,16 @@ def test_direct_and_interactive_provider_switch_produce_identical_argv_and_conte
                                 if "--print" in argv else SimpleNamespace(returncode=0, stdout="", stderr="")
                             ))
         monkeypatch.setattr(dispatcher_cli, "detect_runtime_kind", lambda: "windows")
+        monkeypatch.setattr(
+            DispatcherService, "observe_runtime_session",
+            lambda _self, _p, _e, _s: SimpleNamespace(
+                process_liveness=ProcessLiveness.EXITED,
+                known_process_liveness=ProcessLiveness.EXITED,
+                process_availability=EvidenceAvailability.COMPLETE,
+                identity_conflict=False,
+                evidence_conflict=False,
+            ),
+        )
         parser = build_parser()
         assert dispatch(parser.parse_args([
             "-H", str(dispatcher.home_dir), "switch",
@@ -471,6 +494,16 @@ def test_direct_and_interactive_provider_switch_produce_identical_argv_and_conte
                                 if "--print" in argv else SimpleNamespace(returncode=0, stdout="", stderr="")
                             ))
         monkeypatch.setattr(dispatcher_cli, "detect_runtime_kind", lambda: "windows")
+        monkeypatch.setattr(
+            DispatcherService, "observe_runtime_session",
+            lambda _self, _p, _e, _s: SimpleNamespace(
+                process_liveness=ProcessLiveness.EXITED,
+                known_process_liveness=ProcessLiveness.EXITED,
+                process_availability=EvidenceAvailability.COMPLETE,
+                identity_conflict=False,
+                evidence_conflict=False,
+            ),
+        )
         parser = build_parser()
         assert dispatch(parser.parse_args([
             "-H", str(dispatcher.home_dir), "continue",
@@ -640,37 +673,98 @@ def test_unclassified_config_and_unknown_options_are_material_not_harmless(tmp_p
 
 
 def test_codex_unknown_liveness_on_exit_zero_is_explicitly_classified(tmp_path: Path, monkeypatch) -> None:
-    """Codex exit 0 with UNKNOWN runtime liveness must record and print the shared-daemon limitation."""
-    dispatcher, slot, worktree = _seed_slot_with_launch(tmp_path, provider="codex")
-    monkeypatch.setattr(dispatcher_cli, "_native_argv", lambda _d, provider, session_id, **_kw: ["fake-codex", session_id])
-    monkeypatch.setattr(
-        dispatcher_cli, "_run_provider_process",
-        lambda argv, **kwargs: SimpleNamespace(returncode=0, stdout="", stderr=""),
-    )
-    monkeypatch.setattr(dispatcher_cli, "detect_runtime_kind", lambda: "windows")
-    monkeypatch.setattr(
-        dispatcher, "observe_runtime_session",
-        lambda _p, _e, _s: SimpleNamespace(
+    """Codex exit 0 with UNKNOWN/AMBIGUOUS/unavailable liveness must block unsafe menu transitions."""
+    for obs in (
+        SimpleNamespace(
             process_liveness=ProcessLiveness.UNKNOWN,
             known_process_liveness=ProcessLiveness.UNKNOWN,
-            attachment=AttachmentState.UNKNOWN,
-            availability=EvidenceAvailability.PARTIAL,
-            confidence=EvidenceConfidence.NONE,
-            process_session_match=MatchStatus.NONE,
-            session_identity_state=SessionIdentityState.EXACT,
+            process_availability=EvidenceAvailability.PARTIAL,
+            identity_conflict=False,
+            evidence_conflict=False,
+        ),
+        SimpleNamespace(
+            process_liveness=ProcessLiveness.AMBIGUOUS,
+            known_process_liveness=ProcessLiveness.AMBIGUOUS,
+            process_availability=EvidenceAvailability.COMPLETE,
+            identity_conflict=False,
+            evidence_conflict=False,
+        ),
+        None,
+    ):
+        sub_dir = tmp_path / f"case_{getattr(getattr(obs, 'process_liveness', None), 'value', 'none')}"
+        dispatcher, slot, worktree = _seed_slot_with_launch(sub_dir, provider="codex")
+        monkeypatch.setattr(dispatcher_cli, "_native_argv", lambda _d, provider, session_id, **_kw: ["fake-codex", session_id])
+        monkeypatch.setattr(
+            dispatcher_cli, "_run_provider_process",
+            lambda argv, **kwargs: SimpleNamespace(returncode=0, stdout="", stderr=""),
+        )
+        monkeypatch.setattr(dispatcher_cli, "detect_runtime_kind", lambda: "windows")
+        monkeypatch.setattr(dispatcher, "observe_runtime_session", lambda _p, _e, _s, o=obs: o)
+
+        out = StringIO()
+        rc = dispatcher_cli._run_pane(
+            dispatcher, slot_id=slot["slot_id"], launch_id=None,
+            input_stream=StringIO("2\n4\n1\n"), output_stream=out,
+        )
+        assert rc == 0
+        assert "unknown/ambiguous runtime liveness" in out.getvalue()
+        assert "Unsafe lifecycle transitions ([2]-[6]) are blocked" in out.getvalue()
+        assert "Refused: cannot complete, deactivate, or switch" in out.getvalue()
+        assert dispatcher.get_slot(gui="Knowledge-Memory", name="memory-core")["state"] == "active"
+        events = dispatcher._rows(
+            "SELECT payload_json FROM activity_events WHERE event_type = 'dispatcher.process_observed' ORDER BY rowid DESC LIMIT 1"
+        )
+        payload = json.loads(events[0]["payload_json"])
+        assert payload["outcome"] == "wrapper_exited_liveness_unknown"
+        assert "shared-daemon task termination" in payload["detail"]
+
+
+def test_interactive_exit_menu_historical_reuse_consolidated_informed_prompt(tmp_path: Path, monkeypatch) -> None:
+    """Interactive option 4 reuse with both invocation and persisted material settings uses one informed prompt."""
+    dispatcher, slot, worktree = _seed_slot_with_launch(
+        tmp_path,
+        provider="codex",
+        session_id="codex-current",
+        settings={"sandbox": "workspace-write", "approval_policy": "on-request", "reasoning_effort": "high"},
+        workflow_type=None,
+    )
+    dispatcher.attach_session(
+        gui="Knowledge-Memory", name="memory-core", provider="agy", session_id="agy-prior",
+        cwd=str(worktree), apply=True,
+    )
+    dispatcher.attach_session(
+        gui="Knowledge-Memory", name="memory-core", provider="codex", session_id="codex-current",
+        cwd=str(worktree), apply=True,
+    )
+    invoked: list[list[str]] = []
+    monkeypatch.setattr(dispatcher_cli, "_native_argv",
+                        lambda _d, provider, session_id, **_kw: [f"fake-{provider}", session_id, *(_kw.get("native_args") or ())])
+    monkeypatch.setattr(dispatcher_cli, "_run_provider_process",
+                        lambda argv, **kwargs: invoked.append(list(argv)) or SimpleNamespace(returncode=0, stdout="", stderr=""))
+    monkeypatch.setattr(dispatcher_cli, "detect_runtime_kind", lambda: "windows")
+    monkeypatch.setattr(
+        DispatcherService, "observe_runtime_session",
+        lambda _self, _p, _e, _s: SimpleNamespace(
+            process_liveness=ProcessLiveness.EXITED,
+            known_process_liveness=ProcessLiveness.EXITED,
+            process_availability=EvidenceAvailability.COMPLETE,
+            identity_conflict=False,
+            evidence_conflict=False,
         ),
     )
 
     out = StringIO()
-    rc = dispatcher_cli._run_pane(
-        dispatcher, slot_id=slot["slot_id"], launch_id=None,
-        input_stream=StringIO("1\n"), output_stream=out,
+    rc = dispatcher_cli._switch_after_exit(
+        dispatcher,
+        dispatcher.get_slot(gui="Knowledge-Memory", name="memory-core"),
+        "agy",
+        input_stream=StringIO("r\ny\n1\n"),
+        output_stream=out,
+        native_args=["--sandbox", "workspace-write", "--ask-for-approval", "on-request", "--config", "model_reasoning_effort=high"],
     )
     assert rc == 0
-    assert "unknown/ambiguous runtime liveness" in out.getvalue()
-    events = dispatcher._rows(
-        "SELECT payload_json FROM activity_events WHERE event_type = 'dispatcher.process_observed' ORDER BY rowid DESC LIMIT 1"
-    )
-    payload = json.loads(events[0]["payload_json"])
-    assert payload["outcome"] == "normal_exit"
-    assert "shared-daemon task termination" in payload["detail"]
+    assert out.getvalue().count("Continue with AGY destination defaults? [y/N]") == 1
+    assert "filesystem='workspace-write'" in out.getvalue()
+    assert "approval='on-request'" in out.getvalue()
+    assert "Authorization scope:" in out.getvalue()
+    assert invoked == [["fake-agy", "agy-prior", "--effort", "high"]]
