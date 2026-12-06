@@ -75,5 +75,6 @@
 - [ ] Run excluded synthetic E2E and complete Notifications suite only after Toolkit supplies the declared and cross-module dependencies in its approved windowless interpreter.
 - [x] Complete changed-file offline static review with Ruff 0.15.12 and `git diff --check`; broader static qualification is limited to these applicable checks.
 - [x] Record Agent #3's independent review of pre-fix LLMD-63 candidate `1a6f191d`: auth/token, lifecycle classification, exact activation and reversible task/hook ownership were found sound; synthetic E2E remains an explicit merge blocker.
+- [x] Publish the qualification/status reconciliation at `388fe597e901ebeb59f39512e4d17a3008725198`; no implementation source or qualification evidence changed in this docs-only checkpoint.
 - [ ] Obtain peer review of the post-review outbox-preference fix `f7c60a34`, complete final LLMD-63 acceptance after full applicable qualification, and coordinate D3/D4 release sequencing with Agent #3; no main merge by Agent #6.
 - [ ] Preserve Agent-Environment receipt-managed activation ownership and complete Windows Scheduler/Win+N interactive acceptance only after separate authorization.
