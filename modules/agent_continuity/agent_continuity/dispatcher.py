@@ -2450,7 +2450,7 @@ class DispatcherService:
                     "attempt_state": enriched["attempt_state"],
                 },
             }
-        with _mutation_lock(self.home_dir):
+        with self._hold_slot_lock(slot["slot_id"]), _mutation_lock(self.home_dir):
             self._sync()
             pending_now, enriched_now = _validate_unattempted()
             event = self._event(
