@@ -288,6 +288,18 @@ def test_post_exit_provider_picker_resumes_exact_session_across_all_providers(
 
     monkeypatch.setattr("agent_continuity.dispatcher_cli._native_argv", fake_argv)
     monkeypatch.setattr("agent_continuity.dispatcher_cli._run_provider_process", fake_run)
+    from agent_continuity.runtime_discovery import EvidenceAvailability, ProcessLiveness
+
+    monkeypatch.setattr(
+        dispatcher, "observe_runtime_session",
+        lambda _p, _e, _s: SimpleNamespace(
+            process_liveness=ProcessLiveness.EXITED,
+            known_process_liveness=ProcessLiveness.EXITED,
+            process_availability=EvidenceAvailability.COMPLETE,
+            identity_conflict=False,
+            evidence_conflict=False,
+        ),
+    )
     selected = {"codex": "1", "agy": "2", "claude": "3"}[destination]
     assert _run_pane(dispatcher, slot_id=dispatcher.get_slot(gui="GUI", name="Agent")["slot_id"],
                      launch_id=None, input_stream=StringIO(f"4\n{selected}\nr\n"),

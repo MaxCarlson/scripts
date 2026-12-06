@@ -1,0 +1,23 @@
+# LLMD-66 Status — 2026-12-06
+
+- **Agent:** `#7 — provider-switching`
+- **Release version:** `2.6.0` (`pyproject.toml`, `agent_continuity/__init__.py`, `scripts_help/registry/registry.py`, `mixed_version_recovery_test.py`)
+- **Branch:** `feature/llmd-provider-switching-20261206`
+- **Base `main`:** `7959e8b8ea824b909a6b10c7ddd5f41e10c3ea23`
+- **State:** Release-qualified and ready for independent `main` merge (no Agent #3, AGY messaging, or notification branches absorbed). No live provider launches, no production registry mutation, no installation/deployment, and no Toolkit writes.
+- **Installed CLI versions & capability-help provenance (read-only `--version` / `--help`):**
+  - `codex-cli 0.174.0`: `--sandbox {read-only, workspace-write, danger-full-access}`, `--ask-for-approval {on-request, never}`, `--approve-for-me`, `-c model_reasoning_effort=` (`VERIFIED_REASONING_EFFORT_DOMAINS["codex"] = {low, medium, high, xhigh}`).
+  - `agy 1.5.25`: `--effort {low, medium, high, xhigh, max}`, `--add-dir`, boolean `--sandbox` (not equated to Codex filesystem sandboxing).
+  - `claude 2.1.337 (Claude Code)`: `--effort {low, medium, high, xhigh, max}`, `--add-dir`, `--permission-mode {acceptEdits, auto, bypassPermissions, manual, dontAsk, plan}` (managed subset excludes `bypassPermissions`).
+- **Release-critical lifecycle semantics:**
+  - `_has_complete_no_live_process_evidence` accepts `ProcessLiveness.NOT_OBSERVED` or `ProcessLiveness.EXITED` when `process_availability is EvidenceAvailability.COMPLETE` and unconflicted, enabling normal switching under supported conditions without a permanent lockout.
+  - For Codex `NOT_OBSERVED` on `COMPLETE` inventory, `record_process_observation` records `"Codex wrapper exited with code 0 and no matching local client process was observed in complete process inventory; shared-daemon background task state is unverified without D2-04/D5"` — absence of a matching local client process is never represented as proof of shared-daemon task termination.
+  - `_guard_unproven_session_termination` prevents `llmd switch`, `llmd switch -r`, and `llmd start -N` from bypassing unproven termination or live detachment after wrapper locks are released.
+- **Validation receipts:**
+  - Full 35-file `agent_continuity` Toolkit `test-consumer` (`workers=4`, `import_provenance.verified=true`): **645 passed, 6 inherited `main`/Toolkit-boundary failures in 92.59s** (`E:\scratch\llmd-ps-full-2\llmtk-20261206T141503-d0da0a9bff944c7cb6e8c862f6898054-h0hq2mmv\evidence.json`), zero candidate regressions. Inherited failures: `dispatcher_cli_test.py::test_reserved_provider_runner_streams_harmless_child_and_reports_its_pid[0,17]`, `dispatcher_cli_test.py::test_guarded_new_start_keeps_registry_syncs_below_previous_27_call_path`, `workflows_and_reconciliation_test.py::test_local_agent_bridge_adapter_uses_only_recognized_toolkit_launcher`, `dispatcher_launch_test.py::test_normal_exit_prompts_and_unexpected_nonzero_exit_preserves_active_state`, `workspace_e2e_qualification_test.py::test_durable_ownership_transfer_cross_process_and_competing_launch_blocked`.
+  - Impacted 7-file `agent_continuity` Toolkit `test-consumer` (`workers=4`, `import_provenance.verified=true`): **215 passed in 56.32s**, exit 0 (`E:\scratch\llmd-ps-rel\llmtk-20261206T141655-15fe83c20ade48b9afd087a643b99d03-qtdb3red\evidence.json`).
+  - `scripts_help` tests: **72 passed, 1 skipped in 25.35s**, exit 0.
+  - `git diff --check` and `python -m compileall -q`: exit 0.
+- **Adoption prerequisites:**
+  - Editable or package upgrade (`pip install -e ./modules/agent_continuity` or `python setup.py -v` under explicit operator authorization; `2.5.4 -> 2.6.0` is a minor bump).
+  - Independent integration of Agent #3 (`fix/llmd-process-discovery-scratch-20261206`, `terminal_launch_id` in `_run_pane_locked`) and D2-04 / D5 shared-daemon discovery remain separate tracks.
