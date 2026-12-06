@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
-import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -29,35 +28,63 @@ def _default_designated_scratch_parent() -> Path:
     return Path(tempfile.gettempdir()) / "llmd-scratch"
 
 
+_DEFAULT_RUN_DIR: Path | None = None
+
+
 def resolve_llmd_tmp_root(
+    basetemp: str | Path | None = None,
     argv: Sequence[str] | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> Path:
     """Resolve the isolated LLMD test scratch root without falling back into the repository."""
+    global _DEFAULT_RUN_DIR
     env = os.environ if environ is None else environ
     args = sys.argv[1:] if argv is None else argv
     configured = env.get("LLMD_TEST_TMP_ROOT", "").strip()
     if configured:
         base = Path(configured).expanduser().resolve()
     else:
-        basetemp = _basetemp_from_argv(args)
-        if basetemp is not None:
-            base = (basetemp.expanduser().resolve() / "_llmd_tmp")
+        parsed_bt = Path(basetemp).expanduser().resolve() if basetemp else _basetemp_from_argv(args)
+        if parsed_bt is not None:
+            base = parsed_bt.expanduser().resolve() / "_llmd_tmp"
         else:
-            base = (_default_designated_scratch_parent() / f"r-{os.getpid()}-{uuid.uuid4().hex[:6]}").resolve()
+            if _DEFAULT_RUN_DIR is None or (basetemp is None and argv is not None):
+                parent = _default_designated_scratch_parent()
+                parent.mkdir(parents=True, exist_ok=True)
+                run_dir = Path(tempfile.mkdtemp(prefix=f"r-{os.getpid()}-", dir=parent)).resolve()
+                if basetemp is None and argv is None:
+                    _DEFAULT_RUN_DIR = run_dir
+                base = run_dir
+            else:
+                base = _DEFAULT_RUN_DIR
     worker_id = env.get("PYTEST_XDIST_WORKER", "master")
     if worker_id != "master" and base.name != worker_id:
         return base / worker_id
     return base
 
 
+def _apply_tmp_root(root: Path) -> Path:
+    global TMP_ROOT
+    root.mkdir(parents=True, exist_ok=True)
+    TMP_ROOT = root
+    os.environ["LLMD_TEST_TMP_ROOT"] = str(root)
+    os.environ["TMPDIR"] = str(root)
+    os.environ["TEMP"] = str(root)
+    os.environ["TMP"] = str(root)
+    return root
+
+
+def pytest_configure(config: object) -> None:
+    """Bind both pytest tmp_path and LLMD TMP_ROOT to the parsed scratch root."""
+    option = getattr(config, "option", None)
+    raw_basetemp = getattr(option, "basetemp", None) if option is not None else None
+    resolved = _apply_tmp_root(resolve_llmd_tmp_root(basetemp=raw_basetemp))
+    if option is not None and not raw_basetemp:
+        option.basetemp = str(resolved / "pytest")
+
+
 MODULE_ROOT = Path(__file__).resolve().parent
-TMP_ROOT = resolve_llmd_tmp_root()
-TMP_ROOT.mkdir(parents=True, exist_ok=True)
-os.environ["LLMD_TEST_TMP_ROOT"] = str(TMP_ROOT)
-os.environ["TMPDIR"] = str(TMP_ROOT)
-os.environ["TEMP"] = str(TMP_ROOT)
-os.environ["TMP"] = str(TMP_ROOT)
+TMP_ROOT = _apply_tmp_root(resolve_llmd_tmp_root())
 
 root_str = str(MODULE_ROOT)
 for source_root in (MODULE_ROOT.parent, MODULE_ROOT):

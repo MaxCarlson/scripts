@@ -7,7 +7,7 @@
 - Every user-facing CLI argument has a short and long form.
 - A changed module uses its `pyproject.toml` version and any exposed `__version__` in sync. A changed standalone `pyscripts/` file bumps its embedded `__version__`.
 - Add new CLIs to `modules/scripts_help/scripts_help/registry/registry.py`.
-- Keep module test temp roots inside the owning module, normally `modules/<module>/.pytest_tmp_root/`.
+- Keep module test temp roots inside the owning module (`modules/<module>/.pytest_tmp_root/`), except for `agent_continuity` / external consumer validation where designated drive-root scratch (`C:\scratch` or `E:\scratch`) or explicit `--basetemp` / `LLMD_TEST_TMP_ROOT` containment applies.
 - Prefer reusable terminal UI components from the `mxc-termdash` distribution (`termdash` Python imports).
 
 Read `docs/agent/PYTHON_REPO_STANDARDS.md` and `docs/agent/SCRIPTS_REPO_STANDARDS.md` for the full rules when changing Python or CLI behavior. `MODULE_STANDARDS.md` points to those split files and the legacy planning guide.

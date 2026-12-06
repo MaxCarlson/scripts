@@ -1268,7 +1268,8 @@ def test_profile_mismatch_and_stale_cwd_fail_before_launch_or_registry_mutation(
     assert dispatcher._rows("SELECT event_id FROM activity_events ORDER BY rowid") == before
 
 
-def test_scratch_policy_containment_import_provenance_and_runtime_boundaries(tmp_path, monkeypatch):
+def test_scratch_policy_containment_import_provenance_and_runtime_boundaries(tmp_path, fake_provider_bin, monkeypatch):
+    import os
     from datetime import UTC, datetime
     from pathlib import Path
 
@@ -1285,22 +1286,62 @@ def test_scratch_policy_containment_import_provenance_and_runtime_boundaries(tmp
     assert Path(agent_continuity.__file__).resolve().is_relative_to(module_root)
     assert len(str(tmp_path)) < 200
     assert not (module_root / ".pytest_tmp_root").exists()
+    assert not fake_provider_bin.resolve().is_relative_to(module_root)
 
     from conftest import resolve_llmd_tmp_root
 
-    # Precedence: LLMD_TEST_TMP_ROOT > --basetemp > designated drive-root scratch
+    # Precedence: LLMD_TEST_TMP_ROOT > parsed basetemp / argv > designated drive-root scratch
     env_override = resolve_llmd_tmp_root(
-        argv=["--basetemp", r"E:\scratch\other"],
+        basetemp=r"E:\scratch\other",
+        argv=["--basetemp", r"E:\scratch\other2"],
         environ={"LLMD_TEST_TMP_ROOT": r"E:\scratch\explicit-env", "PYTEST_XDIST_WORKER": "gw1"},
     )
     assert env_override == Path(r"E:\scratch\explicit-env\gw1").resolve()
+    bt_parsed = resolve_llmd_tmp_root(basetemp=tmp_path / "pytest-main-bt", argv=[], environ={})
+    assert bt_parsed == (tmp_path / "pytest-main-bt" / "_llmd_tmp").resolve()
     bt_space = resolve_llmd_tmp_root(argv=["--basetemp", r"E:\scratch\tk-run\pytest-tmp"], environ={})
     assert bt_space == Path(r"E:\scratch\tk-run\pytest-tmp\_llmd_tmp").resolve()
     bt_eq = resolve_llmd_tmp_root(argv=[r"--basetemp=E:\scratch\tk-run2"], environ={"PYTEST_XDIST_WORKER": "gw0"})
     assert bt_eq == Path(r"E:\scratch\tk-run2\_llmd_tmp\gw0").resolve()
-    default_root = resolve_llmd_tmp_root(argv=[], environ={})
-    assert not default_root.is_relative_to(module_root)
-    assert default_root.parent.name == "llmd" and default_root.parent.parent.name == "scratch"
+    default_a = resolve_llmd_tmp_root(argv=[], environ={})
+    default_b = resolve_llmd_tmp_root(argv=[], environ={})
+    assert default_a != default_b
+    assert not default_a.is_relative_to(module_root)
+    if os.name == "nt":
+        assert default_a.parent.name == "llmd" and default_a.parent.parent.name == "scratch"
+    else:
+        assert default_a.parent.name == "llmd-scratch"
+
+    # Real pytest.main caller check: explicit --basetemp routes pytest_configure TMP_ROOT.
+    import subprocess
+    import sys
+
+    explicit_bt = tmp_path / "explicit-bt"
+    env_clean = {k: v for k, v in os.environ.items() if k not in {"LLMD_TEST_TMP_ROOT", "PYTEST_XDIST_WORKER"}}
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import pytest, sys; "
+                "rc = pytest.main(sys.argv[1:]); "
+                "import conftest; "
+                "print('PROBE_TMP_ROOT=' + str(conftest.TMP_ROOT)); "
+                "raise SystemExit(rc)"
+            ),
+            "-q",
+            f"--basetemp={explicit_bt}",
+            str(module_root / "tests" / "packaging_test.py"),
+        ],
+        cwd=str(module_root),
+        env=env_clean,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert f"PROBE_TMP_ROOT={explicit_bt / '_llmd_tmp'}" in proc.stdout
+    assert not (module_root / ".pytest_tmp_root").exists()
 
     # Codex workspace-write / on-request -> AGY actionable refusal without weakening
     from agent_continuity.launch_context import VERIFIED_CAPABILITIES, resolve_portable_launch_context
