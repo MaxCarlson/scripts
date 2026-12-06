@@ -207,20 +207,24 @@ def normalize_native_skill_record(
         return None
     kind = evidence.get("kind")
     if kind not in {entry.value for entry in SkillEvidenceKind}:
-        return None
+        raise ValueError("unsupported skill_evidence kind")
     procedure_outcome = None
     if kind == SkillEvidenceKind.PROCEDURE_EXECUTION.value:
         raw_outcome = evidence.get("outcome")
         if raw_outcome is None and evidence.get("succeeded") is True:
             raw_outcome = ProcedureOutcome.SUCCEEDED.value
         if raw_outcome not in {entry.value for entry in ProcedureOutcome}:
-            return None
+            raise ValueError("invalid procedure_execution outcome")
         procedure_outcome = str(raw_outcome)
-    elif evidence.get("succeeded") is not True:
-        return None
+    else:
+        raw_succeeded = evidence.get("succeeded")
+        if raw_succeeded is False:
+            return None
+        if raw_succeeded is not True:
+            raise ValueError("invalid skill_evidence succeeded flag")
     skill = evidence.get("skill")
     if not isinstance(skill, dict) or not isinstance(skill.get("name"), str):
-        return None
+        raise ValueError("invalid skill_evidence skill object")
     _canonical_name(skill["name"])
     if kind == SkillEvidenceKind.PROCEDURE_EXECUTION.value and not (
         skill.get("resource_id") or skill.get("skill_id")
@@ -792,7 +796,6 @@ def scan_jsonl_source(
                     break
                 skill_evidence = record.get("skill_evidence")
                 if isinstance(skill_evidence, dict) and skill_evidence.get("schema_version") == 1:
-                    schema_records += 1
                     skill_obj = skill_evidence.get("skill")
                     if (
                         skill_evidence.get("kind") not in {entry.value for entry in SkillEvidenceKind}
@@ -809,6 +812,7 @@ def scan_jsonl_source(
                     except (TypeError, ValueError) as exc:
                         partial_reason = f"malformed skill-evidence record ({exc}); cursor stopped before the record"
                         break
+                    schema_records += 1
                 else:
                     try:
                         observation = normalize_native_skill_record(

@@ -575,3 +575,60 @@ def test_query_page_deterministic_pagination_and_large_history(tmp_path: Path):
         service.query_page(limit=0)
     with pytest.raises(ValueError, match="cursor"):
         service.query_page(cursor="not-valid-base64!")
+
+
+@pytest.mark.parametrize(
+    "bad_modifier",
+    [
+        lambda rec: rec["skill_evidence"].update({"kind": "procedure_execution", "outcome": "bogus"}),
+        lambda rec: (rec["skill_evidence"].update({"kind": "procedure_execution"}), rec["skill_evidence"].pop("succeeded", None)),
+        lambda rec: rec["skill_evidence"].update({"succeeded": "yes"}),
+        lambda rec: rec["skill_evidence"].pop("succeeded", None),
+    ],
+)
+def test_scanner_stops_before_invalid_outcome_or_succeeded_declared_schema_record(tmp_path: Path, bad_modifier):
+    from agent_continuity.dispatcher import DispatcherService
+    from agent_continuity.service import ContinuityService
+
+    transcript = tmp_path / "session.jsonl"
+    valid_line = json.dumps(_record()).encode("utf-8") + b"\n"
+    bad_record = _record()
+    bad_modifier(bad_record)
+    bad_line = json.dumps(bad_record).encode("utf-8") + b"\n"
+    transcript.write_bytes(valid_line + bad_line)
+
+    dispatcher = DispatcherService(ContinuityService(tmp_path / "registry"))
+    store = SkillObservationStore(dispatcher.materializer)
+    service = SkillObservabilityService(dispatcher)
+    coverage = scan_jsonl_source(
+        transcript,
+        provider="claude",
+        environment_id="env-1",
+        native_session_id="session-1",
+        source_key="source-1",
+        store=store,
+        activations=[],
+    )
+    assert coverage.status == SourceCoverageStatus.PARTIAL.value
+    assert coverage.cursor_bytes == len(valid_line)
+    assert coverage.observations_written == 1
+    assert len(service.query()) == 1
+
+    # Repairing the invalid record recovers cleanly from the preserved offset.
+    repaired_rec = _record()
+    repaired_rec["skill_evidence"]["skill"]["name"] = "repaired-skill"
+    repaired_rec["timestamp"] = "2026-12-01T12:02:00Z"
+    repaired_line = json.dumps(repaired_rec).encode("utf-8") + b"\n"
+    transcript.write_bytes(valid_line + repaired_line)
+    replay = scan_jsonl_source(
+        transcript,
+        provider="claude",
+        environment_id="env-1",
+        native_session_id="session-1",
+        source_key="source-1",
+        store=store,
+        activations=[],
+    )
+    assert replay.status == SourceCoverageStatus.SCANNED.value
+    assert replay.cursor_bytes == len(valid_line) + len(repaired_line)
+    assert {row["skill_name"] for row in service.query()} == {"Review Helpers", "repaired-skill"}

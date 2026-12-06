@@ -64,18 +64,24 @@ def handle_skills_command(args: Any, dispatcher: Any, *, stream: TextIO) -> int:
         }
         counts: Counter[str] = Counter()
         next_cursor = cursor
+        has_more = False
+        page_cursor = None
         while True:
             page = service.query_page(**filter_kwargs, limit=limit or service.history_page_size, cursor=next_cursor)
             for row in page["items"]:
                 value = str(row.get(keys[group_by]) or "unattributed")
                 counts[value[:10] if group_by == "day" else value] += 1
+            has_more = bool(page["has_more"])
+            page_cursor = page["next_cursor"]
             if limit is not None or not page["has_more"]:
                 break
             next_cursor = page["next_cursor"]
         rows = []
-        result: Any = [{"group": key, "observations": count} for key, count in sorted(counts.items())]
-        has_more = False
-        page_cursor = None
+        groups = [{"group": key, "observations": count} for key, count in sorted(counts.items())]
+        if limit is not None or cursor is not None:
+            result: Any = {"groups": groups, "has_more": has_more, "next_cursor": page_cursor}
+        else:
+            result = groups
     elif limit is not None or cursor is not None:
         page = service.query_page(**filter_kwargs, limit=limit or 100, cursor=cursor)
         rows = page["items"]
@@ -90,11 +96,14 @@ def handle_skills_command(args: Any, dispatcher: Any, *, stream: TextIO) -> int:
     if json_output:
         print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True), file=stream)
     elif group_by:
-        if not result:
+        group_rows = result["groups"] if isinstance(result, dict) else result
+        if not group_rows:
             print("No skill observations match the selected filters.", file=stream)
         else:
-            for row in result:
+            for row in group_rows:
                 print(f"{row['group']}: {row['observations']}", file=stream)
+            if has_more and page_cursor:
+                print(f"More results available; pass --cursor {page_cursor} to continue.", file=stream)
     elif not rows:
         print("No skill observations match the selected filters.", file=stream)
     else:

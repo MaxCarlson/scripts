@@ -97,3 +97,26 @@ def test_skills_cli_pagination_reports_has_more_and_next_cursor():
     args_text = parser.parse_args(["skills", "list", "--limit", "2"])
     assert handle_skills_command(args_text, _PagedDispatcher(), stream=text_out) == 0
     assert "More results available; pass --cursor" in text_out.getvalue()
+
+    grouped_json_out = StringIO()
+    args_grouped_json = parser.parse_args(["skills", "list", "--group-by", "skill", "--limit", "2", "-j"])
+    assert handle_skills_command(args_grouped_json, _PagedDispatcher(), stream=grouped_json_out) == 0
+    grouped_payload = json.loads(grouped_json_out.getvalue())
+    assert grouped_payload["has_more"] is True
+    assert isinstance(grouped_payload["next_cursor"], str)
+    assert sum(item["observations"] for item in grouped_payload["groups"]) == 2
+
+    grouped_page2_out = StringIO()
+    args_grouped_page2 = parser.parse_args([
+        "skills", "list", "--group-by", "skill", "--limit", "4", "--cursor", grouped_payload["next_cursor"], "-j",
+    ])
+    assert handle_skills_command(args_grouped_page2, _PagedDispatcher(), stream=grouped_page2_out) == 0
+    grouped_page2 = json.loads(grouped_page2_out.getvalue())
+    assert grouped_page2["has_more"] is False
+    assert grouped_page2["next_cursor"] is None
+    assert sum(item["observations"] for item in grouped_page2["groups"]) == 3
+
+    grouped_text_out = StringIO()
+    args_grouped_text = parser.parse_args(["skills", "list", "--group-by", "skill", "--limit", "2"])
+    assert handle_skills_command(args_grouped_text, _PagedDispatcher(), stream=grouped_text_out) == 0
+    assert "More results available; pass --cursor" in grouped_text_out.getvalue()
