@@ -2,7 +2,7 @@
 
 - **Branch:** `integration/llmd-64-skill-observability-20261206` (reconciled from `feature/llmd-64-skill-observability-20261201` @ `a05f9f0fd1bc34282a4c3b21ba7f46c929a66d47`)
 - **Base:** `main` `a4067e70257cd925e4f8290979000152ff2aba46` (`agent-continuity` `2.7.0`)
-- **Proposed release version:** `2.8.0` (`main` merge remains `GATED` pending independent review / `D6-03`)
+- **Proposed release version:** `2.8.0` (`main` merge remains `GATED` pending Agent #6's independent review under A1/A2)
 - **State:** `INTEGRATED` & `OFFLINE-QUALIFIED` (`D4-01` passive skill observation foundation); `D4-02` native provider readers remain `UNSUPPORTED` / `DEFERRED` pending versioned schema contracts and sanitized fixtures.
 
 ## Reconciled Integration & Qualification (2026-12-06)
@@ -14,8 +14,14 @@
 - **Full `agent_continuity` suite (42 test files, `workers=4`):**
   - Run ID: `llmtk-20261206T153211-9fc97df59ec642ff997cb6a2a5e61440-cphv9sze`
   - Result: `exit_code: 0`, `747 passed in 93.23s (0:01:33)`, `0` failed, `0` skipped, `import_provenance.verified: true`
-- **Diff hygiene:** `git diff --check` -> `exit_code: 0`.
-- **Note on `scripts_help`:** `scripts_help` registry entries updated to `2.8.0` with passive skill evidence descriptions; `llmtk test-consumer --eligible-module scripts_help` exited `2` (`ModuleNotFoundError: No module named 'scripts_help.registry'` during collection in the Toolkit consumer runner) and is recorded `not_run` under CR-05.
+- **Complete `scripts_help` suite (4 test files, `workers=0`):**
+  - Command: `llmtk test-consumer --eligible-module scripts_help --consumer-worktree C:\Users\mcarls\src\scripts\.worktree\llmd-64-skill-observability-20261206 --package scripts_help --package-root C:\Users\mcarls\src\scripts\.worktree\llmd-64-skill-observability-20261206\modules\scripts_help\scripts_help --test-root C:\Users\mcarls\src\scripts\.worktree\llmd-64-skill-observability-20261206\modules\scripts_help\tests --python C:\Users\mcarls\src\llm-agent-toolkit\.venv\Scripts\python.exe -f browser_tui_test.py -f pwsh_integration_test.py -f registry_ag_test.py -f scripts_help_test.py --workers 0 --temporary-root C:\Users\mcarls\AppData\Local\Temp\llmtk-test-consumer -j`
+  - Run ID: `llmtk-20261206T174734-4ab85df2913047a58cd4d9a40a058f25-fr8_hriz`
+  - Result: `exit_code: 0`, `72 passed, 1 skipped in 15.64s` (`pwsh_integration_test.py` skipped: `W11-powershell repository not present alongside scripts`), `import_provenance.verified: true`. (Prior `ModuleNotFoundError` was resolved by passing `--package-root .../modules/scripts_help/scripts_help` and `--workers 0`.)
+- **Complete `terminal_launcher` suite (7 test files, `workers=0`):**
+  - Run ID: `llmtk-20261206T175133-bdc32e66e74e479184a9b6290e2602d8-oaxqxky8`
+  - Result: `exit_code: 0`, `79 passed in 111.40s (0:01:51)`, `import_provenance.verified: true`.
+- **Diff hygiene & static check:** `git diff --check` -> `exit_code: 0`; `py_compile` on all changed Python files -> `exit_code: 0`. `ruff` is absent from the approved Toolkit interpreter (`C:\Users\mcarls\src\llm-agent-toolkit\.venv\Scripts\python.exe`); no dependencies were installed.
 - **Validation boundary:** used `test-consumer` from Toolkit commit `a9d587b8fba030d8c6d050eb57e82b0792adcade`, exported read-only from the Toolkit repository to `C:\llmd57\.scratch\toolkit-validation-a9` after its original detached worktree disappeared. The runner receipt records the Toolkit venv Python, not the rejected Scripts venv. No dependencies were installed.
 - **LLMD-65:** preserved separately in `C:\llmd57\.worktree\llmd-messaging`; LLMD-58 continuation-summary correction is present with regression assertions, not rerun here.
 

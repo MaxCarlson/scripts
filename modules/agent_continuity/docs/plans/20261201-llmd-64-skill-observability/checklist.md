@@ -19,6 +19,6 @@
 - [x] Follow-up provenance and procedure-outcome consumer selection: 24 passed with four workers; see the updated `STATUS.md` receipt.
 - [x] `scripts_help` registry/help selection: 59 passed.
 - [x] Full four-worker `agent_continuity` attempt: 642 passed, 6 failed; four failures reproduced on clean baseline or explained by using the Toolkit interpreter, and two stale candidate assertions were fixed with focused green rerun. Do not treat as a fully green release suite.
-- [ ] Obtain an existing intended consumer interpreter and resolve shared Windows stream/relay boundary failures before full release qualification.
+- [x] Reconcile onto `main` `a4067e70` (`2.7.0`) at proposed `2.8.0` and complete full applicable offline qualification (`agent_continuity`: 747 passed; `scripts_help`: 72 passed, 1 skipped; `terminal_launcher`: 79 passed; `import_provenance.verified: true`).
 - [ ] Implement native ingestion only against a verified fixture-backed provider event contract; until then report Codex, AGY, and Claude coverage as unsupported.
-- [ ] Review Agent #6 provider-event contract when published, then complete task-only diff review and publish the feature branch with the remaining limitations stated.
+- [x] Review Agent #6 provider-event contract (`87e05a81`), complete task-only diff review, and publish `integration/llmd-64-skill-observability-20261206` for Agent #6 independent review under A1/A2 before `main` merge.
