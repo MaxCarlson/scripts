@@ -56,6 +56,15 @@ from agent_continuity.workspace_lifecycle import (
 )
 
 
+def _relay_env_with_pythonpath(*extra_paths: str) -> dict[str, str]:
+    """Prepend test paths while preserving inherited PYTHONPATH (e.g. Toolkit startup hook)."""
+    existing = os.environ.get("PYTHONPATH", "")
+    parts = [p for p in extra_paths if p]
+    if existing:
+        parts.append(existing)
+    return {**os.environ, "PYTHONPATH": os.pathsep.join(parts)}
+
+
 class _StaticEnumerator:
     def __init__(self, records: tuple[ProcessRecord, ...], *, availability: EvidenceAvailability = EvidenceAvailability.COMPLETE) -> None:
         self.records = records
@@ -1094,16 +1103,19 @@ def test_durable_ownership_transfer_cross_process_and_competing_launch_blocked(
     def _relay_runner(cmd: Sequence[str], **_kwargs):
         modules_root = str(Path(__file__).resolve().parents[2])
         pkg_root = str(Path(__file__).resolve().parents[1])
-        py_path = f"{pkg_root}{os.pathsep}{modules_root}"
         idx = 0
         while idx < len(cmd):
             if cmd[idx].endswith("_pane_runner.py") and idx + 1 < len(cmd):
                 relay_cmd = [cmd[idx - 1], cmd[idx], cmd[idx + 1]]
                 proc = subprocess.Popen(
                     relay_cmd,
+                    stdin=subprocess.PIPE,
                     text=True,
-                    env={**os.environ, "PYTHONPATH": py_path},
+                    env=_relay_env_with_pythonpath(pkg_root, modules_root),
                 )
+                if proc.stdin is not None:
+                    proc.stdin.write("1\n")
+                    proc.stdin.close()
                 spawned_relays.append(proc)
                 idx += 2
             else:

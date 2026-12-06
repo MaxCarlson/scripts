@@ -109,6 +109,8 @@ def test_reserved_provider_runner_streams_harmless_child_and_reports_its_pid(mon
 
     def spawn(*args, **kwargs):
         nonlocal child
+        kwargs.setdefault("stdout", sys.stdout)
+        kwargs.setdefault("stderr", sys.stderr)
         child = real_popen(*args, **kwargs)
         return child
 
@@ -178,6 +180,8 @@ def test_pane_run_consumes_and_acknowledges_exact_harmless_provider_child(tmp_pa
 
     def spawn(*args, **kwargs):
         nonlocal child
+        kwargs.setdefault("stdout", sys.stdout)
+        kwargs.setdefault("stderr", sys.stderr)
         child = real_popen(*args, **kwargs)
         return child
 
