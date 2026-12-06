@@ -492,6 +492,8 @@ def test_exit_summary_reproduces_exact_safe_context_without_unknown_values(outco
     assert "'do-not-print'" not in summary
     assert "sensitive native option" in summary
     assert "inherited process environment" in summary
+    assert "llmd" in summary.rstrip().splitlines()[-1]
+    assert "continue" in summary.rstrip().splitlines()[-1]
 
 
 def test_noninteractive_no_argument_call_shows_help_without_registry_mutation(tmp_path):
@@ -556,7 +558,7 @@ def test_public_help_hides_internal_pane_run_but_parser_keeps_it_callable():
     parser = build_parser()
     help_text = parser.format_help()
     assert "pane-run" not in help_text
-    assert "Primary: start, continue, switch, review, return, save, restore, list, open, history." in help_text
+    assert "Primary: start, continue, switch, review, return, save, restore, list, open, history, send, messages." in help_text
     assert "Recovery and diagnostics" in help_text
     args = parser.parse_args(["pane-run", "-s", "slot-example"])
     assert args.command == "pane-run"

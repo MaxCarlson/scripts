@@ -236,7 +236,7 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
             "Resume named Codex, AGY, and Claude Code sessions associated with local GUI conversation aliases.\n\n"
-            "Primary: start, continue, switch, review, return, save, restore, list, open, history.\n"
+            "Primary: start, continue, switch, review, return, save, restore, list, open, history, send, messages.\n"
             "Workspace: checkpoints, queue.\n"
             "Administration: gui, slot, register.\n"
             "Recovery and diagnostics: attach, pending, recover, doctor."
@@ -249,9 +249,16 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Color human-readable output (default: auto).")
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+    from .messaging_cli import register_messaging_subcommands
     from .workspace_cli import register_workspace_subcommands
 
     register_workspace_subcommands(sub)
+    register_messaging_subcommands(sub)
+
+    sub.add_parser(
+        "agy-preinvocation-hook",
+        help="Handle one AGY PreInvocation message for an exact managed conversation.",
+    )
 
     profile = sub.add_parser("profile", help="Manage persistent, provider-scoped launch profiles.")
     profile_sub = profile.add_subparsers(dest="profile_command")
@@ -1363,6 +1370,7 @@ def _format_exit_summary(
         f"Native session: {session_id or 'unavailable'}",
         f"Effective cwd: {effective_cwd or 'unavailable'}",
     ]
+    resume_command: str | None = None
     if session_id and resume_available:
         command = [
             "llmd", "continue", "-g", gui, "-n", agent, "-S", slot_id,
@@ -1376,10 +1384,9 @@ def _format_exit_summary(
             command.extend(("-C", effective_cwd))
         if safe_args:
             command.extend(("--", *safe_args))
-        lines.append(f"Continue command ({shell or ('PowerShell' if os.name == 'nt' else 'POSIX shell')}):")
-        lines.append(_shell_escape_command(command, shell=shell))
+        resume_command = _shell_escape_command(command, shell=shell)
     else:
-        lines.append("Continue command: unavailable until exact session identity and attempt state are safe to resume.")
+        resume_command = "Continue command unavailable until exact session identity and attempt state are safe to resume."
     non_reproducible = ["inherited process environment"]
     if safe.get("configuration_keys"):
         non_reproducible.append("provider-specific configuration overrides")
@@ -1391,6 +1398,9 @@ def _format_exit_summary(
         if label not in non_reproducible:
             non_reproducible.append(label)
     lines.append("Non-reproducible settings: " + ", ".join(non_reproducible) + ".")
+    if session_id and resume_available:
+        lines.append(f"Continue command ({shell or ('PowerShell' if os.name == 'nt' else 'POSIX shell')}):")
+    lines.append(resume_command)
     return "\n".join(lines)
 
 
@@ -2471,7 +2481,7 @@ def _run_pane(
         _ONE_TIME_PROMPT.reset(prompt_token)
     if isinstance(status_or_menu, int):
         return status_or_menu
-    return _run_post_exit_menu(
+    result = _run_post_exit_menu(
         dispatcher,
         slot=status_or_menu["slot"],
         exited_session_identity=status_or_menu["exited_session_identity"],
@@ -2486,6 +2496,7 @@ def _run_pane(
         launcher_terminal_context=launcher_terminal_context,
         termination_unproven=bool(status_or_menu.get("termination_unproven", False)),
     )
+    return result
 
 
 def _run_pane_locked(
@@ -5654,6 +5665,10 @@ def _resolve_profile_invocation(dispatcher: DispatcherService, args: argparse.Na
 
 
 def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *, input_stream: TextIO, output_stream: TextIO) -> int:
+    if args.command == "agy-preinvocation-hook":
+        from .agy_messaging_hook import run_stdio_hook
+
+        return run_stdio_hook(input_stream, output_stream, sys.stderr, home_dir=args.home)
     if args.command is None:
         if not (input_stream.isatty() and output_stream.isatty()):
             parser.print_help(file=output_stream)
@@ -5671,6 +5686,10 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
         if args.command == "continue" and args.agent_name and not args.gui:
             raise ContinuityError(ErrorCode.INVALID_INPUT, "A GUI is required when an agent is specified.")
     dispatcher = DispatcherService(home_dir=args.home)
+    if args.command in {"send", "messages"}:
+        from .messaging_cli import handle_messaging_command
+
+        return handle_messaging_command(args, dispatcher, stream=output_stream)
     prompt = _load_prompt_for_command(args, dispatcher)
     if prompt is not None:
         _LAUNCH_PROMPT.set(prompt)
