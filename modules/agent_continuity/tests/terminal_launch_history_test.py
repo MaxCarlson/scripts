@@ -551,8 +551,15 @@ def test_failed_bootstrap_preflight_keeps_pending_launch_retryable(tmp_path: Pat
             input_stream=io.StringIO(), output_stream=io.StringIO(), show_summary=False,
         )
 
-    pending = dispatcher.get_pending_launch(launch["details"]["launch_id"])
-    assert pending["failure_detail"] is None
+    pending_rows = dispatcher.list_pending_launches(gui="GUI")
+    assert pending_rows == []
+    failed_row = dispatcher._row(
+        "SELECT status, failure_detail FROM dispatcher_pending_launches WHERE launch_id = ?",
+        (launch["details"]["launch_id"],),
+    )
+    assert failed_row is not None
+    assert failed_row["status"] == "failed"
+    assert "fake bootstrap executable missing" in (failed_row["failure_detail"] or "")
     assert dispatcher.list_terminal_launches(terminal_id) == []
 
 
