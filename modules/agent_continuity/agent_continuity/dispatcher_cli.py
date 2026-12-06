@@ -2250,10 +2250,7 @@ def _portable_invocation(
             "accepted_destination_defaults": bool(accept_destination_defaults),
             "discarded_material_settings": discarded_material,
         }
-    terminal_settings = {
-        key: value for key, value in portable.terminal_settings.items()
-        if key in supported_destination
-    }
+    terminal_settings = dict(portable.terminal_settings)
     terminal_settings.update({key: explicit_settings[key] for key in
                               ("no_alt_screen", "no_daemon", "strict_config") if key in explicit_settings})
     portable_snapshot["terminal_settings"] = terminal_settings
@@ -3372,6 +3369,7 @@ def _run_pane_locked(
             return 1
     still_running_after_wrapper_exit = False
     unknown_liveness_after_wrapper_exit = False
+    codex_not_observed_complete = False
     if result.returncode == 0 and session_id and not claude_launch_outcome_recorded:
         from .runtime_discovery import ProcessLiveness
 
@@ -3384,8 +3382,11 @@ def _run_pane_locked(
             or getattr(post_exit_observation, "known_process_liveness", None) is ProcessLiveness.RUNNING
         ):
             still_running_after_wrapper_exit = True
-        elif provider == "codex" and not _is_sufficiently_evidenced_termination(post_exit_observation):
-            unknown_liveness_after_wrapper_exit = True
+        elif provider == "codex":
+            if not _has_complete_no_live_process_evidence(post_exit_observation):
+                unknown_liveness_after_wrapper_exit = True
+            elif getattr(post_exit_observation, "process_liveness", None) is ProcessLiveness.NOT_OBSERVED:
+                codex_not_observed_complete = True
     if not claude_launch_outcome_recorded:
         exit_outcome = (
             "detached_still_running" if still_running_after_wrapper_exit
@@ -3402,7 +3403,12 @@ def _run_pane_locked(
                 "Codex wrapper exited with code 0, but runtime liveness is unknown/ambiguous; "
                 "wrapper exit alone does not prove shared-daemon task termination."
                 if unknown_liveness_after_wrapper_exit
-                else None
+                else (
+                    "Codex wrapper exited with code 0 and no matching local client process was observed in complete process inventory; "
+                    "shared-daemon background task state is unverified without D2-04/D5."
+                    if codex_not_observed_complete
+                    else None
+                )
             )
         )
         try:
@@ -3417,10 +3423,7 @@ def _run_pane_locked(
                 f"{provider} process exited with code {result.returncode}, but LLMD could not record the result. Do not relaunch blindly; run `llmd doctor` and inspect provider state.") from exc
     summary_outcome = (
         "detached_still_running" if still_running_after_wrapper_exit
-        else (
-            "wrapper_exited_liveness_unknown" if unknown_liveness_after_wrapper_exit
-            else ("normal" if result.returncode == 0 else "abnormal")
-        )
+        else ("normal" if result.returncode == 0 else "abnormal")
     )
     emit_exit_summary(
         summary_outcome,
@@ -4368,8 +4371,12 @@ def _collect_runtime_observations(
         return {}
 
 
-def _is_sufficiently_evidenced_termination(observation: Any) -> bool:
-    """Return True only when complete, unconflicted runtime observation shows no live process."""
+def _has_complete_no_live_process_evidence(observation: Any) -> bool:
+    """Return True when complete, unconflicted observation shows no matching local client process.
+
+    Note: for Codex, absence of a matching local process (`NOT_OBSERVED`) does not prove
+    shared-daemon task termination (deferred to D2-04/D5).
+    """
     from .runtime_discovery import EvidenceAvailability, ProcessLiveness
 
     if observation is None:
@@ -4422,7 +4429,7 @@ def _guard_unproven_session_termination(
     except (TypeError, ValueError, KeyError):
         return
     outcome = payload.get("outcome")
-    if outcome in {"detached_still_running", "wrapper_exited_liveness_unknown"} and not _is_sufficiently_evidenced_termination(observation):
+    if outcome in {"detached_still_running", "wrapper_exited_liveness_unknown"} and not _has_complete_no_live_process_evidence(observation):
         raise ContinuityError(
             ErrorCode.INVALID_INPUT,
             f"Cannot replace {current_identity[0].upper()} session {current_identity[2]} while native-task termination remains unproven (last observation: {outcome}).",

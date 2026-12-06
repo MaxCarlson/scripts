@@ -819,6 +819,12 @@ def test_real_runtime_discovery_complete_not_observed_allows_switch_without_lock
     assert rc == 0
     assert "LLMD exit summary - normal (exit 0)" in out.getvalue()
     assert invoked[-1] == ["fake-agy", "agy-real-obs", "--effort", "high"]
+    codex_events = dispatcher._rows(
+        "SELECT payload_json FROM activity_events WHERE event_type = 'dispatcher.process_observed' AND provider = 'codex' ORDER BY rowid DESC LIMIT 1"
+    )
+    codex_payload = json.loads(codex_events[0]["payload_json"])
+    assert codex_payload["outcome"] == "normal_exit"
+    assert "shared-daemon background task state is unverified without D2-04/D5" in codex_payload["detail"]
 
 
 def test_real_runtime_discovery_partial_blocks_direct_switch_reuse_and_start_new_until_evidenced(
@@ -871,7 +877,8 @@ def test_real_runtime_discovery_partial_blocks_direct_switch_reuse_and_start_new
         dispatcher, slot_id=slot["slot_id"], launch_id=None,
         input_stream=StringIO("4\n1\n"), output_stream=out,
     ) == 0
-    assert "LLMD exit summary - wrapper_exited_liveness_unknown (exit 0)" in out.getvalue()
+    assert "LLMD exit summary - normal (exit 0)" in out.getvalue()
+    assert "unknown/ambiguous runtime liveness" in out.getvalue()
     assert "Refused: cannot complete, deactivate, or switch" in out.getvalue()
 
     # Simulate fresh process / restart after wrapper locks are released.
