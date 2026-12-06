@@ -6,16 +6,34 @@ import os
 import sys
 from pathlib import Path
 
+
+def _basetemp_from_argv(argv: list[str]) -> Path | None:
+    for index, token in enumerate(argv):
+        if token.startswith("--basetemp="):
+            raw = token.split("=", 1)[1].strip()
+            return Path(raw) if raw else None
+        if token == "--basetemp" and index + 1 < len(argv):
+            raw = argv[index + 1].strip()
+            return Path(raw) if raw else None
+    return None
+
+
 MODULE_ROOT = Path(__file__).resolve().parent
 configured_tmp_root = os.environ.get("LLMD_TEST_TMP_ROOT")
-base_tmp_root = Path(configured_tmp_root) if configured_tmp_root else MODULE_ROOT / ".pytest_tmp_root"
+cli_basetemp = _basetemp_from_argv(sys.argv[1:])
+if configured_tmp_root:
+    base_tmp_root = Path(configured_tmp_root).expanduser().resolve()
+elif cli_basetemp is not None:
+    base_tmp_root = cli_basetemp.expanduser().resolve() / "_llmd_tmp"
+else:
+    base_tmp_root = (MODULE_ROOT / ".pytest_tmp_root").resolve()
 worker_id = os.environ.get("PYTEST_XDIST_WORKER", "master")
 TMP_ROOT = base_tmp_root / worker_id if worker_id != "master" else base_tmp_root
 TMP_ROOT.mkdir(parents=True, exist_ok=True)
 os.environ["LLMD_TEST_TMP_ROOT"] = str(TMP_ROOT)
-os.environ.setdefault("TMPDIR", str(TMP_ROOT))
-os.environ.setdefault("TEMP", str(TMP_ROOT))
-os.environ.setdefault("TMP", str(TMP_ROOT))
+os.environ["TMPDIR"] = str(TMP_ROOT)
+os.environ["TEMP"] = str(TMP_ROOT)
+os.environ["TMP"] = str(TMP_ROOT)
 
 root_str = str(MODULE_ROOT)
 for source_root in (MODULE_ROOT.parent, MODULE_ROOT):

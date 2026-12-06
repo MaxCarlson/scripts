@@ -3197,6 +3197,7 @@ def _run_pane_locked(
             slot_id=slot_id, launch_id=launch_id, return_code=0, outcome="normal_exit",
             detail="Claude exited cleanly; exact transcript evidence is checked separately.",
             native_session_id=session_id,
+            terminal_launch_id=terminal_record.get("launch_id") if terminal_record else None,
         )
         claude_launch_outcome_recorded = True
     if provider == "claude" and launch_id:
@@ -3238,6 +3239,7 @@ def _run_pane_locked(
                 slot_id=slot_id, launch_id=launch_id, return_code=result.returncode,
                 outcome="normal_exit" if result.returncode == 0 else "nonzero_exit",
                 session_identity=(provider, environment_id, session_id) if session_id else None,
+                terminal_launch_id=terminal_record.get("launch_id") if terminal_record else None,
             )
         except ContinuityError as exc:
             raise ContinuityError(ErrorCode.METADATA_INACCESSIBLE,
@@ -4029,10 +4031,18 @@ def _runtime_assessment(
     observations: Mapping[tuple[str, str, str], Any] | None = None,
 ) -> tuple[str, str | None]:
     if not provider or not environment or (not session and not pending):
-        return "UNKNOWN", None
+        return "UNKNOWN", "provider, environment, or native session identity is incomplete"
     env = next((item for item in dispatcher.materializer.list_environments() if item.environment_id == environment), None)
-    if env is None or not environment_is_locally_owned(dispatcher.home_dir, env):
-        return "UNKNOWN", None
+    if env is None:
+        return "UNKNOWN", "environment identity is not registered; local process discovery was skipped"
+    local_runtime = detect_runtime_kind()
+    if env.runtime_kind != local_runtime:
+        return "UNKNOWN", (
+            f"target runtime is {env.runtime_kind}; current runtime is {local_runtime}; "
+            "local process discovery was skipped"
+        )
+    if not environment_is_locally_owned(dispatcher.home_dir, env):
+        return "UNKNOWN", "target environment ownership could not be verified; local process discovery was skipped"
     if not session:
         return ("PENDING", "pending launch has no safely captured native identity") if pending else ("UNKNOWN", None)
     from .dispatcher import _session_lock_name
@@ -4056,12 +4066,59 @@ def _runtime_assessment(
     if lock_state == "inaccessible":
         return "UNKNOWN", "LLMD session lock is inaccessible"
     if observation is None:
-        return ("PENDING", "reserved identity; runtime observation unavailable") if pending else ("UNKNOWN", None)
+        detail = "runtime observer returned no result for the exact provider, environment, and session identity"
+        return ("PENDING", f"reserved identity; {detail}") if pending else ("UNKNOWN", detail)
     if observation.process_session_match.value == "ambiguous" or observation.identity_conflict or observation.evidence_conflict:
         return "UNKNOWN", "conflicting or ambiguous runtime evidence"
     if observation.process_availability.value == "complete":
-        return ("PENDING", "reserved identity; no exact live process observed") if pending else ("NOT OBSERVED", None)
-    return "UNKNOWN", ("reserved identity; process enumeration partial or unavailable" if pending else None)
+        detail = "complete process inventory contained no exact provider invocation; this does not establish session exit"
+        return ("PENDING", f"reserved identity; {detail}") if pending else ("NOT OBSERVED", detail)
+    detail = _runtime_observation_gap(observation)
+    if pending:
+        return "PENDING", f"reserved identity; {detail}"
+    return "UNKNOWN", detail
+
+
+def _runtime_observation_gap(observation: Any) -> str:
+    """Summarize safe component evidence when no exact live provider process matched."""
+    details: list[str] = []
+    evidence = getattr(observation, "evidence", ())
+    observed_sources: set[str] = set()
+    for item in evidence:
+        source = str(getattr(item, "source", ""))
+        availability = str(getattr(getattr(item, "availability", None), "value", "unknown"))
+        code = str(getattr(item, "code", "unknown"))
+        observed_sources.add(source)
+        if source == "process_enumeration":
+            if availability == "partial":
+                safe_values = getattr(item, "safe_values", ()) or ()
+                if isinstance(safe_values, Mapping):
+                    inaccessible = safe_values.get("inaccessible_count")
+                else:
+                    try:
+                        inaccessible = dict(safe_values).get("inaccessible_count")
+                    except (TypeError, ValueError):
+                        inaccessible = None
+                suffix = f"; {inaccessible} entries inaccessible or raced" if (
+                    isinstance(inaccessible, str) and inaccessible.isdigit()
+                ) else ""
+                details.append(f"process inventory partial{suffix}")
+            elif availability == "unavailable":
+                details.append(f"process inventory unavailable ({code})")
+        elif source == "provider_store" and availability != "complete":
+            details.append(f"provider session metadata unavailable ({code})")
+        elif source == "managed_receipt" and availability != "complete":
+            details.append(f"managed terminal receipt lookup incomplete ({code})")
+        elif source == "process_ancestry" and availability != "complete":
+            details.append(f"process ancestry incomplete ({code})")
+
+    if "managed_receipt" not in observed_sources and getattr(
+        getattr(observation, "managed_receipt_availability", None), "value", "unavailable"
+    ) == "unavailable":
+        details.append("managed terminal receipt source unavailable")
+    if not details:
+        details.append("no exact provider process was identified in the available runtime evidence")
+    return "No exact live provider process was identified; " + "; ".join(details)
 
 
 def _runtime_label(
@@ -4415,6 +4472,11 @@ def _doctor_report(dispatcher: DispatcherService, gui: str | None = None, agent:
     report["agents"].sort(key=lambda value: (value["gui"].casefold(), value["name"].casefold()))
     if db.get("db_exists") and db.get("integrity") not in ("ok", None):
         report["inconsistencies"].append({"kind": "sqlite_integrity", "detail": db["integrity"]})
+    if any("process inventory partial" in str(a.get("runtime_evidence") or "") for a in report["agents"]):
+        report["limitations"].append(
+            "Non-elevated process enumeration cannot inspect elevated/system processes; "
+            "unmatched agents remain UNKNOWN rather than NOT OBSERVED to preserve duplicate-resume safety."
+        )
     report["duplicate_resume_risk"] = "blocked" if any(a["runtime"] == "IN USE" for a in report["agents"]) else "uncertain"
     return report
 

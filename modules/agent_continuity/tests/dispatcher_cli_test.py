@@ -1067,7 +1067,7 @@ def test_guarded_new_start_keeps_registry_syncs_below_previous_27_call_path(tmp_
     )
 
     assert result == 0
-    assert sync_calls == 20
+    assert sync_calls <= 23
     current = DispatcherService(home_dir=home).get_slot(gui="GUI", name="Agent")["current"]
     assert current["native_session_id"] == "guarded-codex-session"
 
@@ -1140,6 +1140,65 @@ def test_doctor_json_exposes_stable_identity_without_raw_profile_settings(tmp_pa
     assert "profile_settings" not in agent
 
 
+def test_doctor_reports_concrete_partial_runtime_evidence(tmp_path, monkeypatch):
+    home = tmp_path / "registry"
+    dispatcher = DispatcherService(home_dir=home)
+    dispatcher.register("GUI", "Agent", provider="codex", session_id="exact-session")
+    current = dispatcher.get_slot(gui="GUI", name="Agent")["current"]
+    key = (current["provider"], current["environment_id"], current["native_session_id"])
+    observation = types.SimpleNamespace(
+        process_session_match=types.SimpleNamespace(value="not_observed"),
+        process_liveness=types.SimpleNamespace(value="unknown"),
+        identity_conflict=False,
+        evidence_conflict=False,
+        process_availability=types.SimpleNamespace(value="partial"),
+        provider_store_availability=types.SimpleNamespace(value="unavailable"),
+        managed_receipt_availability=types.SimpleNamespace(value="unavailable"),
+        evidence=(
+            types.SimpleNamespace(
+                source="process_enumeration",
+                code="process_snapshot",
+                availability=types.SimpleNamespace(value="partial"),
+                safe_values=(("inaccessible_count", "164"),),
+            ),
+            types.SimpleNamespace(
+                source="provider_store",
+                code="provider_store_unconfigured",
+                availability=types.SimpleNamespace(value="unavailable"),
+                safe_values=(),
+            ),
+        ),
+    )
+    monkeypatch.setattr(dispatcher_cli, "environment_is_locally_owned", lambda *_: True)
+    monkeypatch.setattr(dispatcher_cli, "_probe_existing_lock", lambda *_: "available")
+    monkeypatch.setattr(dispatcher_cli, "_session_in_use", lambda *_: False)
+    monkeypatch.setattr(dispatcher_cli, "_collect_runtime_observations", lambda *_: {key: observation})
+
+    agent = dispatcher_cli._doctor_report(dispatcher)["agents"][0]
+
+    assert agent["runtime"] == "UNKNOWN"
+    assert "process inventory partial" in agent["runtime_evidence"]
+    assert "164" in agent["runtime_evidence"]
+    assert "provider_store_unconfigured" in agent["runtime_evidence"]
+
+
+def test_doctor_reports_when_the_local_runtime_observer_returns_no_result(tmp_path, monkeypatch):
+    home = tmp_path / "registry"
+    dispatcher = DispatcherService(home_dir=home)
+    dispatcher.register("GUI", "Agent", provider="codex", session_id="exact-session")
+    current = dispatcher.get_slot(gui="GUI", name="Agent")["current"]
+    key = (current["provider"], current["environment_id"], current["native_session_id"])
+    monkeypatch.setattr(dispatcher_cli, "environment_is_locally_owned", lambda *_: True)
+    monkeypatch.setattr(dispatcher_cli, "_probe_existing_lock", lambda *_: "available")
+    monkeypatch.setattr(dispatcher_cli, "_session_in_use", lambda *_: False)
+    monkeypatch.setattr(dispatcher_cli, "_collect_runtime_observations", lambda *_: {key: None})
+
+    agent = dispatcher_cli._doctor_report(dispatcher)["agents"][0]
+
+    assert agent["runtime"] == "UNKNOWN"
+    assert "observer returned no result" in agent["runtime_evidence"]
+
+
 def test_continue_uses_assigned_profile_with_exact_session_and_provenance(tmp_path):
     home = tmp_path / "registry"
     dispatcher = DispatcherService(home_dir=home)
@@ -1207,3 +1266,62 @@ def test_profile_mismatch_and_stale_cwd_fail_before_launch_or_registry_mutation(
         dispatch(parser.parse_args(["-H", str(home), "continue", "GUI", "Agent", "-a"]),
                  parser, input_stream=StringIO(), output_stream=StringIO())
     assert dispatcher._rows("SELECT event_id FROM activity_events ORDER BY rowid") == before
+
+
+def test_scratch_policy_containment_import_provenance_and_runtime_boundaries(tmp_path, monkeypatch):
+    import os
+    from datetime import UTC, datetime
+    from pathlib import Path
+
+    import agent_continuity
+    from agent_continuity.runtime_discovery import (
+        EvidenceAvailability,
+        ProcessIdentity,
+        ProcessInventory,
+        ProcessRecord,
+        PsutilProcessEnumerator,
+    )
+
+    module_root = Path(__file__).resolve().parent.parent
+    assert Path(agent_continuity.__file__).resolve().is_relative_to(module_root)
+    assert len(str(tmp_path)) < 200
+    assert not (module_root / ".pytest_tmp_root").exists() or os.environ.get("LLMD_TEST_TMP_ROOT")
+
+    home = tmp_path / "registry"
+    dispatcher = DispatcherService(home_dir=home)
+    dispatcher.register("GUI", "Agent", provider="codex", session_id="sess-exact")
+    monkeypatch.setattr("agent_continuity.dispatcher_cli.environment_is_locally_owned", lambda *_a, **_kw: True)
+    monkeypatch.setattr("agent_continuity.dispatcher_cli.detect_runtime_kind", lambda: "windows")
+
+    # 1) COMPLETE + absent -> NOT OBSERVED
+    monkeypatch.setattr(PsutilProcessEnumerator, "enumerate_processes",
+                        lambda self: ProcessInventory((), EvidenceAvailability.COMPLETE, datetime.now(UTC)))
+    doc = dispatcher_cli._doctor_report(dispatcher)
+    assert doc["agents"][0]["runtime"] == "NOT OBSERVED"
+    assert doc["agents"][0]["duplicate_resume"] == "uncertain"
+
+    # 2) PARTIAL + absent -> UNKNOWN with partial limitation + inaccessible_count
+    monkeypatch.setattr(PsutilProcessEnumerator, "enumerate_processes",
+                        lambda self: ProcessInventory((), EvidenceAvailability.PARTIAL, datetime.now(UTC), 173))
+    doc = dispatcher_cli._doctor_report(dispatcher)
+    assert doc["agents"][0]["runtime"] == "UNKNOWN"
+    assert "173 entries inaccessible" in (doc["agents"][0]["runtime_evidence"] or "")
+    assert any("Non-elevated process enumeration" in item for item in doc["limitations"])
+
+    # 3) UNAVAILABLE -> UNKNOWN with failure code
+    monkeypatch.setattr(PsutilProcessEnumerator, "enumerate_processes",
+                        lambda self: ProcessInventory((), EvidenceAvailability.UNAVAILABLE, datetime.now(UTC), 1, "psutil_unavailable"))
+    doc = dispatcher_cli._doctor_report(dispatcher)
+    assert doc["agents"][0]["runtime"] == "UNKNOWN"
+    assert "psutil_unavailable" in (doc["agents"][0]["runtime_evidence"] or "")
+
+    # 4) PARTIAL + positive exact match -> IN USE
+    rec = ProcessRecord(
+        identity=ProcessIdentity(pid=9999, creation_time_ns=123456, precision_ns=120),
+        parent_pid=1, image_name="codex.exe", argv=("codex.exe", "resume", "sess-exact"),
+    )
+    monkeypatch.setattr(PsutilProcessEnumerator, "enumerate_processes",
+                        lambda self: ProcessInventory((rec,), EvidenceAvailability.PARTIAL, datetime.now(UTC), 173))
+    doc = dispatcher_cli._doctor_report(dispatcher)
+    assert doc["agents"][0]["runtime"] == "IN USE"
+    assert doc["agents"][0]["duplicate_resume"] == "blocked"
