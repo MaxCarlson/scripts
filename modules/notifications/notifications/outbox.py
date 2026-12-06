@@ -211,7 +211,11 @@ class OutboxWorker:
                     processed_count += 1
                     continue
                 try:
-                    from notifications.agent_lifecycle import AgentLifecycleEvent, render_agent_lifecycle
+                    from notifications.agent_lifecycle import (
+                        AgentLifecycleEvent,
+                        lifecycle_render_options,
+                        render_agent_lifecycle,
+                    )
 
                     notification_event = AgentLifecycleEvent.model_validate(
                         {
@@ -228,7 +232,7 @@ class OutboxWorker:
                             "activation_sequence": int(event.labels.get("activation_sequence", "0")) or None,
                         }
                     )
-                    rendered = render_agent_lifecycle(notification_event)
+                    rendered = render_agent_lifecycle(notification_event, **lifecycle_render_options())
                 except (KeyError, TypeError, ValueError):
                     self.storage.record_delivery_attempt(
                         outbox_id=item.outbox_id,

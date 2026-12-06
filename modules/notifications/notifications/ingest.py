@@ -6,13 +6,17 @@ import hmac
 import asyncio
 import json
 import logging
-import os
 from typing import Any, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 
-from notifications.agent_lifecycle import AgentLifecycleEvent, lifecycle_event_envelope, render_agent_lifecycle
+from notifications.agent_lifecycle import (
+    AgentLifecycleEvent,
+    lifecycle_event_envelope,
+    lifecycle_render_options,
+    render_agent_lifecycle,
+)
 from notifications.exceptions import (
     IncidentNotFoundError,
     InvalidTransitionError,
@@ -48,13 +52,6 @@ async def _read_bounded_json(request: Request, max_bytes: int) -> Any:
         return json.loads(body)
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON") from exc
-
-
-def _environment_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
 class AckRequest(BaseModel):
@@ -219,11 +216,7 @@ def create_ingest_app(
                     media_type="application/json",
                 )
         try:
-            notification = render_agent_lifecycle(
-                event,
-                suppress_popup=_environment_bool("LLMD_NOTIFICATION_SUPPRESS_BANNER", False),
-                sound_enabled=_environment_bool("LLMD_NOTIFICATION_SOUND", True),
-            )
+            notification = render_agent_lifecycle(event, **lifecycle_render_options())
             receipt = await lifecycle_delivery.send(notification)
         except Exception as exc:
             logger.info("LLMD lifecycle notification delivery failed: %s", type(exc).__name__)

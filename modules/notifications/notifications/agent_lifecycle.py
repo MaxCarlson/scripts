@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import uuid
 from typing import Literal
 
@@ -67,6 +68,21 @@ _STATUS_TEXT = {
 }
 _PROVIDER_TEXT = {"codex": "Codex", "agy": "AGY", "claude": "Claude Code"}
 LLMD_APP_USER_MODEL_ID = "MaxCarlson.LLMD.AgentNotifications"
+
+
+def lifecycle_render_options() -> dict[str, bool]:
+    """Read the shared lifecycle toast preferences for immediate and queued delivery."""
+
+    def environment_bool(name: str, default: bool) -> bool:
+        raw = os.environ.get(name)
+        if raw is None:
+            return default
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+    return {
+        "suppress_popup": environment_bool("LLMD_NOTIFICATION_SUPPRESS_BANNER", False),
+        "sound_enabled": environment_bool("LLMD_NOTIFICATION_SOUND", True),
+    }
 
 
 def lifecycle_event_envelope(event: AgentLifecycleEvent) -> EventEnvelopeV1:
