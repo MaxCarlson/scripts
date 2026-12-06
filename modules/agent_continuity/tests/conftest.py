@@ -17,7 +17,6 @@ _ROOT_CONFTEST = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_ROOT_CONFTEST)
 
 MODULE_ROOT = _ROOT_CONFTEST.MODULE_ROOT
-TMP_ROOT = _ROOT_CONFTEST.TMP_ROOT
 resolve_llmd_tmp_root = _ROOT_CONFTEST.resolve_llmd_tmp_root
 
 

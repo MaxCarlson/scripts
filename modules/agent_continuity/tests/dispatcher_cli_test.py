@@ -1312,8 +1312,8 @@ def test_scratch_policy_containment_import_provenance_and_runtime_boundaries(tmp
     else:
         assert default_a.parent.name == "llmd-scratch"
 
-    # Real pytest.main caller check: explicit --basetemp absent from sys.argv, repeated in-process,
-    # and sibling custom-fixture root preserved across pytest basetemp cleanup.
+    # Real pytest.main caller check: consecutive default invocations get distinct roots,
+    # explicit --basetemp works repeatedly, and TMPDIR/TEMP/TMP are restored on exit.
     import subprocess
     import sys
 
@@ -1324,18 +1324,30 @@ def test_scratch_policy_containment_import_provenance_and_runtime_boundaries(tmp
     sentinel = sibling_tmp / "keep-custom-fixture.txt"
     sentinel.write_text("active", encoding="utf-8")
     env_clean = {k: v for k, v in os.environ.items() if k not in {"LLMD_TEST_TMP_ROOT", "PYTEST_XDIST_WORKER"}}
+    env_clean["TMPDIR"] = str(tmp_path / "orig-tmp")
     proc = subprocess.run(
         [
             sys.executable,
             "-c",
             (
-                "import os, pytest, sys; "
-                "rc1 = pytest.main(['-q', f'--basetemp={sys.argv[1]}', sys.argv[3]]); "
-                "r1 = os.environ['TMPDIR']; "
-                "rc2 = pytest.main(['-q', f'--basetemp={sys.argv[2]}', sys.argv[3]]); "
-                "r2 = os.environ['TMPDIR']; "
-                "print('PROBE_R1=' + r1); print('PROBE_R2=' + r2); "
-                "raise SystemExit(rc1 or rc2)"
+                "import os, pytest, sys\n"
+                "class Cap:\n"
+                "    def __init__(self): self.roots = []; self.bts = []\n"
+                "    @pytest.hookimpl(trylast=True)\n"
+                "    def pytest_configure(self, config):\n"
+                "        self.roots.append(str(config._llmd_tmp_root))\n"
+                "        self.bts.append(str(config.option.basetemp))\n"
+                "cap = Cap()\n"
+                "rc0a = pytest.main(['-q', sys.argv[3]], plugins=[cap])\n"
+                "rc0b = pytest.main(['-q', sys.argv[3]], plugins=[cap])\n"
+                "rc1 = pytest.main(['-q', f'--basetemp={sys.argv[1]}', sys.argv[3]], plugins=[cap])\n"
+                "rc2 = pytest.main(['-q', f'--basetemp={sys.argv[2]}', sys.argv[3]], plugins=[cap])\n"
+                "print('DEF_A=' + cap.roots[0] + '|' + cap.bts[0])\n"
+                "print('DEF_B=' + cap.roots[1] + '|' + cap.bts[1])\n"
+                "print('PROBE_R1=' + cap.roots[2])\n"
+                "print('PROBE_R2=' + cap.roots[3])\n"
+                "print('RESTORED_TMPDIR=' + os.environ.get('TMPDIR', ''))\n"
+                "raise SystemExit(rc0a or rc0b or rc1 or rc2)\n"
             ),
             str(explicit_bt),
             str(explicit_bt2),
@@ -1348,8 +1360,14 @@ def test_scratch_policy_containment_import_provenance_and_runtime_boundaries(tmp
         check=False,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
+    def_a = next(line.split("=", 1)[1] for line in proc.stdout.splitlines() if line.startswith("DEF_A="))
+    def_b = next(line.split("=", 1)[1] for line in proc.stdout.splitlines() if line.startswith("DEF_B="))
+    assert def_a != def_b
+    assert not Path(def_a).is_relative_to(module_root)
+    assert not Path(def_b).is_relative_to(module_root)
     assert f"PROBE_R1={sibling_tmp}" in proc.stdout
     assert f"PROBE_R2={tmp_path / 'explicit-bt2_llmd_tmp'}" in proc.stdout
+    assert f"RESTORED_TMPDIR={tmp_path / 'orig-tmp'}" in proc.stdout
     assert sentinel.read_text(encoding="utf-8") == "active"
     assert not (module_root / ".pytest_tmp_root").exists()
 
