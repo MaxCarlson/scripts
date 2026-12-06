@@ -29,19 +29,33 @@
 
 Production registry was **not** mutated. When ready to recover `launch_5998e1eecd5f` (`slot_ce6450296447`, `agent-notifications`):
 
+> **CRITICAL BOUNDARY:** Agent #8 (`notifications-continuation`, session `8202945c-eb2f-4114-b60f-4bafc8f8a4df`) is a separate managed slot and **must NEVER be reassociated with Agent #6 (`agent-notifications`) as a shortcut**.
+
 1. Inspect read-only state (verify `attempt_state == "pre_spawn_unattempted"` and source Codex session `01a2329d-d9a6-78b2-832d-f27d4525cb49` intact):
-   - `llmd doctor --gui LLM-Dispatcher --agent agent-notifications --json`
-   - `llmd pending --gui LLM-Dispatcher --json`
-2. Independently verify the replacement AGY session ID (and confirm whether `notifications-continuation` is still active on it).
-3. Dry-run explicit association against the exact pending launch:
-   - `llmd attach --gui LLM-Dispatcher --agent agent-notifications --provider agy --session-id <VERIFIED_AGY_SESSION_ID> --environment env_win_xeres_b0a5 --launch-id launch_5998e1eecd5f --cwd C:\Users\mcarls\src\scripts`
-4. Apply only after dry-run verification with `--apply`.
+   - `llmd doctor -g LLM-Dispatcher --agent-name agent-notifications --json`
+   - `llmd pending -g LLM-Dispatcher --json`
+2. **Option A — Cancel proven unattempted reservation (recommended if keeping Agent #6 on Codex `01a2329d-...`):**
+   - Preview: `llmd recover -g LLM-Dispatcher --agent-name agent-notifications --launch-id launch_5998e1eecd5f --cancel-unattempted --json`
+   - Apply after verification: `llmd recover -g LLM-Dispatcher --agent-name agent-notifications --launch-id launch_5998e1eecd5f --cancel-unattempted --apply --json`
+3. **Option B — Associate an independently verified AGY session belonging to Agent #6 (if Agent #6 separately owns an AGY session):**
+   - Dry-run preview (`-d` required):
+     `llmd attach -g LLM-Dispatcher --agent-name agent-notifications -p agy -i <VERIFIED_AGENT6_AGY_SESSION_ID> -e env_win_xeres_b0a5 -L launch_5998e1eecd5f -C C:\Users\mcarls\src\scripts -d`
+   - Apply only after dry-run verification (`-a`):
+     `llmd attach -g LLM-Dispatcher --agent-name agent-notifications -p agy -i <VERIFIED_AGENT6_AGY_SESSION_ID> -e env_win_xeres_b0a5 -L launch_5998e1eecd5f -C C:\Users\mcarls\src\scripts -a`
 
-## 4. Verification Receipts
+## 4. Upgrade Protocol (Preventing Mixed-Version Long-Running Wrappers)
 
-- Full `agent_continuity` suite (`llmtk test-consumer`, `workers=4`, `import_provenance.verified=true`): **740 passed in 100.97s**, exit `0` (`E:\scratch\llmd-rel\llmtk-20261206T200436-0b1112bdde6d43ee9e025b142f1b9723-iu_98tfg\evidence.json`).
-- `scripts_help` suite (`llmtk test-consumer`, `workers=0`, `import_provenance.verified=true`): **72 passed, 1 skipped in 12.17s** (`pwsh_integration_test.py` skipped due to absent `W11-powershell`), exit `0` (`E:\scratch\llmd-rel\llmtk-20261206T195556-19cd63722e6c41f7afb26e978e7d30e5-padrbppr\evidence.json`).
+Eager imports (`native_bootstrap`, `runtime_discovery`, `workspace_ownership` in `dispatcher_cli.py`) are a **mitigation**, not complete version isolation: Python's in-memory `sys.modules` and `agent_continuity.__path__` for an already-running `llmd` wrapper process still reference the package state from when `llmd` started.
+
+1. **Before upgrading `agent-continuity` / `scripts/.venv`:** Drain or exit active long-running `llmd` wrapper processes (or run upgrades in an isolated/versioned environment rather than mutating an active `.venv` in-place).
+2. **After upgrading:** Restart any long-running `llmd` session before using post-exit switching (`[4] Switch provider`, `[5] Switch agent`, `[6] Create agent`) so the process runs a single coherent installed version.
+3. **Qualification:** Verify installed wheel completeness and eager imports from a disposable environment (`pip wheel` + isolated `venv` + `llmd --version` + `llmd doctor --json`).
+
+## 5. Verification Receipts
+
+- Full `agent_continuity` suite (`llmtk test-consumer`, `workers=4`, `import_provenance.verified=true`): **743 passed in 109.40s**, exit `0` (`E:\scratch\llmd-rel\llmtk-20261206T201220-a69be71f6e8b4492a6ce96972fb37c4c-mtmcdoeh\evidence.json`).
+- `scripts_help` suite (`llmtk test-consumer`, `workers=0`, `import_provenance.verified=true`): **72 passed, 1 skipped in 12.17s** (`pwsh_integration_test.py` skipped due to absent `W11-powershell`), exit `0` (`E:\scratch\llmd-rel\llmtk-20261206T201036-5a0a926ff3d9476c9142a1a9fd67c133-vuwwxitw\evidence.json`).
 - Real wheel + disposable venv smoke (`scripts\.venv`, `test_installed_wheel_in_disposable_venv_imports_native_bootstrap_and_runs_cli_smoke`): **1 passed in 14.45s**, exit `0`.
-- Independent review (`f7e137c8-ad99-415a-ba47-23df4f4f50fa` under `A1`): resolved Finding 2 (`claude_reserved_unattempted` `_doctor_report` guidance), added `_preflight_new_launch` to `_review`, and added tests for `claude_reserved_unattempted`, pre-spawn vs post-spawn `KeyboardInterrupt`, and `start` preflight; `except ContinuityError` intentionally preserves retryable preflight contracts tested by `test_failed_bootstrap_preflight_keeps_pending_launch_retryable` and `test_agy_native_allocation_refuses_unsupported_one_time_prompt_before_allocation` while CLI entry points block pre-reservation via `_preflight_new_launch`.
-- `ruff check` on all 5 changed Python files: **0 errors**, exit `0`.
+- Independent R07–R09 review (`2932d268-61c4-4dad-8482-3cfeba8d1940`): **APPROVED** (`128 passed` in focused verification).
+- `ruff check` on all changed Python files: **0 errors**, exit `0`.
 - `git diff --check`: exit `0`.
