@@ -1492,8 +1492,16 @@ def test_agy_native_allocation_refuses_unsupported_one_time_prompt_before_alloca
     finally:
         _LAUNCH_PROMPT.reset(token)
     assert calls == []
-    pending = dispatcher.get_pending_launch(launch["details"]["launch_id"])
-    assert not pending["native_allocation_attempted"]
+    assert dispatcher.list_pending_launches(gui="Native") == []
+    failed = dispatcher._row(
+        "SELECT status, failure_detail FROM dispatcher_pending_launches WHERE launch_id = ?",
+        (launch["details"]["launch_id"],),
+    )
+    assert failed is not None
+    assert failed["status"] == "failed"
+    assert "no session was allocated" in (failed["failure_detail"] or "")
+    enriched = dispatcher._with_captured_bootstrap_id(dict(failed, launch_id=launch["details"]["launch_id"], provider="agy"))
+    assert not enriched["native_allocation_attempted"]
 
 
 def test_bootstrap_capture_failure_is_durable_and_does_not_retry_or_replace_current(tmp_path, monkeypatch):

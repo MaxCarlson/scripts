@@ -81,6 +81,7 @@ class EventType(StrEnum):
     ASSOCIATION_CANDIDATE_REJECTED = "association.candidate_rejected"
     HOOK_EVENT = "hook.event"
     CHECKPOINT_RECORDED = "checkpoint.recorded"
+    SKILL_USAGE_OBSERVED = "skill.usage_observed"
     DISPATCHER_GUI_REGISTERED = "dispatcher.gui_registered"
     DISPATCHER_GUI_RENAMED = "dispatcher.gui_renamed"
     DISPATCHER_SLOT_CREATED = "dispatcher.slot_created"
