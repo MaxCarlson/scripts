@@ -2630,15 +2630,20 @@ class DispatcherService:
             (slot_id, provider, environment_id, session_id),
         ) is not None
 
-    def _require_stopped_pending_session(self, provider: str, environment_id: str, session_id: str) -> None:
-        """Require complete runtime enumeration and a non-running exact pending identity."""
+    def _require_stopped_pending_session(
+        self, provider: str, environment_id: str, session_id: str, *, pending: bool = True
+    ) -> None:
+        """Require complete runtime enumeration and a non-running exact identity."""
         from .runtime_discovery import EvidenceAvailability, MatchStatus, ProcessLiveness
 
+        label = "Pending session" if pending else "Open terminal launch record for confirmed session:"
         observation = self.observe_runtime_session(provider, environment_id, session_id)
         if observation is None:
             raise ContinuityError(
                 ErrorCode.INVALID_INPUT,
-                "Pending session process enumeration is unavailable; recovery and resume were not attempted.",
+                f"{label} process enumeration is unavailable; recovery and resume were not attempted."
+                if pending
+                else "Open terminal launch record exists for this confirmed session, but local process enumeration is unavailable; resume was not attempted.",
             )
         if (
             getattr(observation, "process_availability", None) is not EvidenceAvailability.COMPLETE
@@ -2648,18 +2653,24 @@ class DispatcherService:
         ):
             raise ContinuityError(
                 ErrorCode.INVALID_INPUT,
-                "Pending session process evidence is incomplete or conflicting; recovery and resume were not attempted.",
+                "Pending session process evidence is incomplete or conflicting; recovery and resume were not attempted."
+                if pending
+                else "Open terminal launch record exists for this confirmed session, and process evidence is incomplete or conflicting; duplicate-resume safety cannot be proven.",
             )
         liveness = getattr(observation, "process_liveness", None)
         if liveness is ProcessLiveness.RUNNING:
             raise ContinuityError(
                 ErrorCode.INVALID_INPUT,
-                "Pending session is already running; it was not recovered or resumed.",
+                "Pending session is already running; it was not recovered or resumed."
+                if pending
+                else "Confirmed session is already running; resume was not attempted.",
             )
         if liveness not in {ProcessLiveness.EXITED, ProcessLiveness.NOT_OBSERVED}:
             raise ContinuityError(
                 ErrorCode.INVALID_INPUT,
-                "Pending session liveness is unknown or ambiguous; recovery and resume were not attempted.",
+                "Pending session liveness is unknown or ambiguous; recovery and resume were not attempted."
+                if pending
+                else "Confirmed session liveness is unknown or ambiguous; resume was not attempted.",
             )
 
     def record_process_observation(

@@ -61,7 +61,7 @@ def _path_status(path: str, runtime_identity: Mapping[str, Any]) -> tuple[str, s
         return "preserved", None
     return "conflicting", "Recorded path is missing; no substitute will be used."
 
-# These capabilities correspond to managed parser/argv support in dispatcher_cli.
+# These capabilities correspond to managed parser/argv support and CLI-verified domains.
 VERIFIED_CAPABILITIES: dict[str, frozenset[str]] = {
     "codex": frozenset({"reasoning_effort", "filesystem", "approval", "search", "additional_directories",
                         "no_alt_screen", "no_daemon", "strict_config"}),
@@ -69,6 +69,99 @@ VERIFIED_CAPABILITIES: dict[str, frozenset[str]] = {
     "claude": frozenset({"reasoning_effort", "additional_directories"}),
 }
 
+PROPOSED_CODEX_TO_AGY_PERMISSION_CONTRACT: dict[str, dict[str, str]] = {
+    "filesystem:workspace-write": {
+        "action": "refuse_without_explicit_authorization",
+        "reason": "AGY CLI only exposes boolean '--sandbox' and has no verified 'workspace-write' filesystem scope.",
+        "proposed_contract": "Require explicit operator authorization for AGY '--sandbox' or destination default mode; never silently drop 'workspace-write'.",
+    },
+    "approval:on-request": {
+        "action": "refuse_without_explicit_authorization",
+        "reason": "AGY CLI has no verified '--ask-for-approval on-request' equivalent.",
+        "proposed_contract": "Retain Codex or require explicit operator-authorized AGY destination settings.",
+    },
+}
+
+VERIFIED_REASONING_EFFORT_DOMAINS: dict[str, frozenset[str]] = {
+    "codex": frozenset({"low", "medium", "high", "xhigh"}),
+    "agy": frozenset({"low", "medium", "high", "xhigh", "max"}),
+    "claude": frozenset({"low", "medium", "high", "xhigh", "max"}),
+}
+
+VERIFIED_SETTING_CONTRACTS: dict[str, dict[str, dict[str, Any]]] = {
+    "codex": {
+        "reasoning_effort": {"option": "-c model_reasoning_effort=", "values": sorted(VERIFIED_REASONING_EFFORT_DOMAINS["codex"])},
+        "filesystem": {"option": "--sandbox", "values": ["read-only", "workspace-write", "danger-full-access"]},
+        "approval": {"option": "--ask-for-approval/--approve-for-me", "values": ["on-request", "never", "auto-review"]},
+        "additional_directories": {"option": "--add-dir", "values": "directory_paths"},
+    },
+    "agy": {
+        "reasoning_effort": {"option": "--effort", "values": sorted(VERIFIED_REASONING_EFFORT_DOMAINS["agy"])},
+        "additional_directories": {"option": "--add-dir", "values": "directory_paths"},
+    },
+    "claude": {
+        "reasoning_effort": {"option": "--effort", "values": sorted(VERIFIED_REASONING_EFFORT_DOMAINS["claude"])},
+        "additional_directories": {"option": "--add-dir", "values": "directory_paths"},
+    },
+}
+
+MATERIAL_PORTABILITY_KEYS: frozenset[str] = frozenset({
+    "filesystem",
+    "approval",
+    "network",
+    "agy_terminal_sandbox",
+    "permission_mode",
+    "unclassified_permission",
+})
+
+
+def _unsupported_setting_reason(
+    key: str,
+    value: Any,
+    *,
+    source_provider: str | None,
+    destination_provider: str,
+    accepted_destination_defaults: bool = False,
+) -> str:
+    if accepted_destination_defaults and key in MATERIAL_PORTABILITY_KEYS:
+        return (
+            f"Explicitly discarded under destination-defaults authorization; "
+            f"{destination_provider.upper()} uses its own defaults."
+        )
+    if key == "agy_terminal_sandbox":
+        return (
+            "AGY terminal sandbox (--sandbox) is a boolean control and cannot be equated to "
+            f"{destination_provider.upper()} permissions; authorize destination defaults (-D/--accept-destination-defaults) "
+            "or launch the destination explicitly."
+        )
+    if key == "permission_mode":
+        return (
+            f"Claude permission mode ({value!r}) has no verified equivalent in {destination_provider.upper()}; "
+            "authorize destination defaults (-D/--accept-destination-defaults) or keep Claude."
+        )
+    if source_provider == "codex" and destination_provider == "agy":
+        if key == "filesystem":
+            return (
+                "AGY CLI only exposes boolean '--sandbox' and has no verified Codex filesystem scope; "
+                "authorize destination defaults (-D/--accept-destination-defaults) or keep Codex."
+            )
+        if key == "approval":
+            return (
+                "AGY CLI has no verified '--ask-for-approval' equivalent; "
+                "authorize destination defaults (-D/--accept-destination-defaults) or keep Codex."
+            )
+    if key == "unclassified_permission":
+        return (
+            f"Source configuration or native options ({value!r}) have unknown or security-sensitive permission effects "
+            f"that cannot be verified for {destination_provider.upper()}; authorize destination defaults "
+            "(-D/--accept-destination-defaults) to discard them."
+        )
+    if key in MATERIAL_PORTABILITY_KEYS:
+        return (
+            f"Material {key} setting ({value!r}) is not supported by {destination_provider.upper()}; "
+            "authorize destination defaults (-D/--accept-destination-defaults) to proceed with destination defaults."
+        )
+    return f"Non-material source setting {key!r} is unsupported by {destination_provider.upper()} and will be discarded."
 
 def _directory_values(settings: Mapping[str, Any], primary: str, fallback: str) -> list[str]:
     raw = settings.get(primary, settings.get(fallback, []))
@@ -134,9 +227,11 @@ def resolve_portable_launch_context(
     source: Mapping[str, Any], destination_provider: str, *,
     capabilities: Mapping[str, set[str] | frozenset[str]] | None = None,
     destination_runtime: Mapping[str, Any] | None = None,
+    accept_destination_defaults: bool = False,
 ) -> tuple[PortableLaunchContext, list[ContextItem]]:
     """Normalize safe context while retaining unsupported/conflicting items in preview."""
     provider = destination_provider.casefold()
+    source_provider = source.get("provider")
     supported = (capabilities or {}).get(provider, frozenset())
     repositories: list[dict[str, Any]] = []
     invalid_commits: list[Any] = []
@@ -191,9 +286,38 @@ def resolve_portable_launch_context(
     for directory in context.authorized_directories:
         status, reason = _path_status(directory, context.runtime_identity)
         items.append(ContextItem("authorized_directory", directory, status, reason))
+    discarded_keys: set[str] = set()
     for key, value in context.semantic_settings.items():
         if key not in supported:
-            items.append(ContextItem(key, value, "unsupported", "Destination capability is not verified."))
+            is_material = key in MATERIAL_PORTABILITY_KEYS
+            authorized_discard = accept_destination_defaults and is_material
+            status = "discarded" if authorized_discard else "unsupported"
+            reason = _unsupported_setting_reason(
+                key,
+                value,
+                source_provider=source_provider,
+                destination_provider=provider,
+                accepted_destination_defaults=authorized_discard,
+            )
+            items.append(ContextItem(key, value, status, reason))
+            if authorized_discard:
+                discarded_keys.add(key)
+            continue
+        if key == "reasoning_effort":
+            domain = VERIFIED_REASONING_EFFORT_DOMAINS.get(provider)
+            if domain is not None and (not isinstance(value, str) or value not in domain):
+                items.append(ContextItem(
+                    key,
+                    value,
+                    "unsupported",
+                    f"Reasoning effort value {value!r} is not in {provider.upper()}'s verified value domain "
+                    f"({', '.join(sorted(domain))}); translation was withheld.",
+                ))
+                continue
+        if key == "approval" and (not isinstance(value, str) or value not in {"on-request", "never", "auto-review"}):
+            items.append(ContextItem(
+                key, value, "unsupported", "Approval policy value has no verified portable mapping."
+            ))
             continue
         if key == "filesystem":
             if not isinstance(value, str) or value not in _PERMISSION_RANK:
@@ -205,7 +329,25 @@ def resolve_portable_launch_context(
             if isinstance(target, str) and target in _PERMISSION_RANK and _PERMISSION_RANK[target] > _PERMISSION_RANK[value]:
                 items.append(ContextItem(key, value, "conflicting", "Destination permission would broaden filesystem access."))
                 continue
-        items.append(ContextItem(key, value, "translated" if source.get("provider") != provider else "preserved"))
+        items.append(ContextItem(key, value, "translated" if source_provider != provider else "preserved"))
+    if discarded_keys:
+        context = PortableLaunchContext(
+            provider=context.provider,
+            repositories=context.repositories,
+            working_directory=context.working_directory,
+            explicit_directory_override=context.explicit_directory_override,
+            authorized_directories=context.authorized_directories,
+            runtime_identity=context.runtime_identity,
+            workflow_type=context.workflow_type,
+            workflow_resource_snapshot=context.workflow_resource_snapshot,
+            workflow_custom_instruction_path=context.workflow_custom_instruction_path,
+            workflow_custom_instruction_paths=context.workflow_custom_instruction_paths,
+            logical_agent_identity=context.logical_agent_identity,
+            terminal_settings=context.terminal_settings,
+            instructions=context.instructions,
+            semantic_settings={k: v for k, v in context.semantic_settings.items() if k not in discarded_keys},
+            destination_preferences=context.destination_preferences,
+        )
     if context.working_directory:
         status, reason = _path_status(context.working_directory, context.runtime_identity)
         items.append(ContextItem("working_directory", context.working_directory, status, reason))

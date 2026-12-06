@@ -1,5 +1,13 @@
 # LLMD v2.1 Implementation Checklist
 
+## LLMD-66 — Cross-provider switching and destination-policy authorization (2026-12-06)
+
+- [x] Register LLMD-66 and reconcile Rev 1.4 planning records; preserve `2.5.4` version pending release composition.
+- [x] Implement one coherent cross-provider resolution path in `launch_context.py` and `dispatcher_cli.py` (all 6 directed pairs).
+- [x] Add `-D`/`--accept-destination-defaults` (`--destination-defaults`) on `switch` and `start -N`, make interactive option 4 acceptance effective, keep `-d -j` previews non-failing, and pass resolved context without reconstructing discarded settings.
+- [x] Add Codex/provider wrapper-exit detachment safeguard (`detached_still_running`) when `observe_runtime_session` sees a live native process, and document the shared-daemon blocker.
+- [x] Qualify with `tests/provider_switching_test.py` and Toolkit `test-consumer` validation.
+
 ## LLMD-60 native allocation integration and LLMD-62 instructions — 2026-11-27
 
 - [x] Integrate Agent #3 native allocation checkpoints `a095044f` and `91906f3f` without importing unrelated branch changes.

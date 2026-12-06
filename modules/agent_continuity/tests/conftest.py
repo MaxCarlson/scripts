@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import re
 import subprocess
@@ -9,18 +10,23 @@ from pathlib import Path
 
 import pytest
 
-MODULE_ROOT = Path(__file__).resolve().parent.parent
-TMP_ROOT = Path(os.environ.get("LLMD_TEST_TMP_ROOT", MODULE_ROOT / ".pytest_tmp_root"))
-TMP_ROOT.mkdir(parents=True, exist_ok=True)
-os.environ.setdefault("TMPDIR", str(TMP_ROOT))
-os.environ.setdefault("TEMP", str(TMP_ROOT))
-os.environ.setdefault("TMP", str(TMP_ROOT))
+_ROOT_CONFTEST_PATH = Path(__file__).resolve().parent.parent / "conftest.py"
+_SPEC = importlib.util.spec_from_file_location("_llmd_root_conftest", _ROOT_CONFTEST_PATH)
+assert _SPEC is not None and _SPEC.loader is not None
+_ROOT_CONFTEST = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(_ROOT_CONFTEST)
+
+MODULE_ROOT = _ROOT_CONFTEST.MODULE_ROOT
+resolve_llmd_tmp_root = _ROOT_CONFTEST.resolve_llmd_tmp_root
 
 
 @pytest.fixture(scope="session")
-def fake_provider_bin() -> Path:
+def fake_provider_bin(request: pytest.FixtureRequest) -> Path:
     """Expose controlled provider names for discovery without a real CLI on PATH."""
-    fake_bin = TMP_ROOT / "fake-providers"
+    base = getattr(request.config, "_llmd_tmp_root", None)
+    if base is None:
+        base = resolve_llmd_tmp_root(basetemp=getattr(request.config.option, "basetemp", None))
+    fake_bin = Path(base) / "fake-providers"
     fake_bin.mkdir(parents=True, exist_ok=True)
     for provider in ("codex", "agy", "claude"):
         fake_executable = fake_bin / f"{provider}.exe"

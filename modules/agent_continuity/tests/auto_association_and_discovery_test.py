@@ -127,11 +127,12 @@ def test_automatic_marker_association_and_untagged_continuation(tmp_path: Path) 
 
     # Verify turns table recorded both tagged and inherited turns
     with svc.materializer._connect_ro() as conn:  # type: ignore[union-attr]
-        turns = conn.execute("SELECT turn_id, workflow_id, completed_at FROM turns ORDER BY started_at").fetchall()
+        turns = conn.execute("SELECT turn_id, workflow_id, completed_at FROM turns ORDER BY started_at, turn_id").fetchall()
         assert len(turns) == 2
-        assert turns[0]["workflow_id"] == wf_id
-        assert turns[1]["workflow_id"] == wf_id
-        assert turns[1]["completed_at"] is not None
+        by_turn = {row["turn_id"]: row for row in turns}
+        assert by_turn["turn-1"]["workflow_id"] == wf_id
+        assert by_turn["turn-2"]["workflow_id"] == wf_id
+        assert by_turn["turn-2"]["completed_at"] is not None
 
 
 def test_session_repurposing_and_manual_confirmation_precedence(tmp_path: Path) -> None:

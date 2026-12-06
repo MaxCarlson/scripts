@@ -1,5 +1,9 @@
 # LLMD Implementation Status
 
+## LLMD-66 — Cross-provider switching and destination-policy authorization — 2026-12-06
+
+- **Branch:** `feature/llmd-provider-switching-20261206` (off `main` `7959e8b8ea824b909a6b10c7ddd5f41e10c3ea23`), resolving `LLMD-INC-20261206-01`. See [`../20261206-llmd-66-provider-switching/STATUS.md`](../20261206-llmd-66-provider-switching/STATUS.md) for full details and receipts.
+
 ## Final managed-restoration acknowledgment checkpoint — 2026-11-27
 
 - Integrated Agent #3's immutable restoration correction `63dbd7413881dcf593596e761a477057912ed303` into the v2.3.0 feature branch, then reconciled committed `main` at `fd37f654ecc5cf119ac384bbfb4cc69a3f223653` through merge `90304de615c78f7dc2dacf59d71d1ce585b2052b`. The main worktree's unrelated dirty files were not included.

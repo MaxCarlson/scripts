@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable, Sequence
 from importlib import import_module
 from pathlib import Path
+from typing import Any
 
 _MODULE_ROOT = str(Path(__file__).resolve().parents[2])
 if _MODULE_ROOT not in sys.path:
@@ -30,6 +31,18 @@ signal_owned_process_group = _managed.signal_owned_process_group
 
 def _safe_diagnostic(message: str) -> None:
     print(f"terminal-launcher relay: {message}", file=sys.stderr, flush=True)
+
+
+def _inherited_stdin() -> Any:
+    """Forward sys.stdin when it exposes an OS file descriptor; ignore pytest pseudofiles."""
+    stdin = sys.stdin
+    if stdin is None:
+        return None
+    try:
+        stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        return None
+    return stdin
 
 
 def run_managed_payload(
@@ -76,6 +89,7 @@ def run_managed_payload(
         child = popen(
             list(argv),
             cwd=cwd,
+            stdin=_inherited_stdin(),
             shell=False,
             creationflags=creationflags,
             close_fds=True,
