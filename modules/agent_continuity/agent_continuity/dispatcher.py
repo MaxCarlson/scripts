@@ -181,6 +181,7 @@ class DispatcherService:
         continuity: ContinuityService | None = None,
         home_dir: Path | str | None = None,
         workflow_bridge: Any = None,
+        project_card_policy: Any = None,
     ) -> None:
         if continuity is not None and home_dir is not None:
             raise ValueError("Pass either a ContinuityService or home_dir, not both.")
@@ -190,6 +191,9 @@ class DispatcherService:
         self.materializer = self.continuity.materializer
         self.home_dir = self.continuity.home_dir
         self.workflow_bridge = workflow_bridge or LocalAgentBridgeWorkflowAdapter()
+        self.project_card_policy = project_card_policy
+        self._active_project_card_sessions: dict[tuple[str, str], Any] = {}
+        self._project_card_sessions_lock = threading.RLock()
 
     def _sync(self) -> None:
         if self.continuity._can_write_sqlite():
@@ -2931,6 +2935,8 @@ class DispatcherService:
                 event = self._event(EventType.DISPATCHER_SLOT_STATE_CHANGED, environment_id=env.environment_id,
                                     payload={"slot_id": slot["slot_id"], "state": normalized})
                 self.continuity._emit_and_materialize([event])
+                if normalized != "active":
+                    self.close_slot_project_card_sessions(slot["slot_id"], reason=f"slot_state_{normalized}")
         return {"action": "slot-state", "applied": True,
                 "summary": f"Updated slot {slot['name']!r} to {normalized}.",
                 "details": {"slot_id": slot["slot_id"], "state": normalized}, "events": [event.to_dict()]}
@@ -3233,6 +3239,8 @@ class DispatcherService:
                     payload["activation"]["sequence"] = (latest_history[-1]["sequence"] if latest_history else 0) + 1
                     payload["activation"]["activation_id"] = generate_id("act")
                     self.continuity._emit_and_materialize([event])
+                    if source_state != "active":
+                        self.close_slot_project_card_sessions(source_slot_id, reason="agent_transition")
         return {"action": "agent-transition", "applied": apply,
                 "summary": "Agent transition applied." if apply else "Preview: agent transition not applied.",
                 "details": {"source_slot_id": source_slot_id, "destination_slot_id": destination_slot_id,
@@ -3575,3 +3583,695 @@ class DispatcherService:
                     )
             raise
         return {"status": "resolved", "transcript_observed": True, "evidence_error": None}
+
+    @staticmethod
+    def project_card_principal(*, slot_id: str, provider: str) -> str:
+        """Return Dispatcher's authoritative provider-scoped principal ID for a slot."""
+        from .project_card_host import project_card_principal
+
+        return project_card_principal(slot_id=slot_id, provider=provider)
+
+    def _resolve_slot_for_project(
+        self, *, slot_id: str | None = None, gui: str | None = None, name: str | None = None,
+    ) -> dict[str, Any]:
+        if slot_id:
+            return self.get_slot_by_id(slot_id)
+        if gui and name:
+            conversation = self._gui(gui)
+            return self._slot(conversation["gui_id"], name)
+        raise ContinuityError(ErrorCode.INVALID_INPUT, "Specify slot_id or both gui and name.")
+
+    def assign_slot_project(
+        self,
+        *,
+        gui: str | None = None,
+        name: str | None = None,
+        slot_id: str | None = None,
+        project: str,
+        canonical_repo_path: Path | str | None = None,
+        apply: bool = False,
+    ) -> dict[str, Any]:
+        """Explicitly bind a slot to a P3D Stage 1 project slug and optional canonical repository."""
+        from .project_card_host import canonicalize_repo_path, validate_project_slug
+
+        try:
+            slug = validate_project_slug(project)
+            resolved_repo = str(canonicalize_repo_path(canonical_repo_path)) if canonical_repo_path is not None else None
+        except (TypeError, ValueError) as exc:
+            raise ContinuityError(ErrorCode.INVALID_INPUT, str(exc)) from exc
+
+        slot = self._resolve_slot_for_project(slot_id=slot_id, gui=gui, name=name)
+        env = load_or_create_environment(self.home_dir, persist=apply)
+        event = self._event(
+            EventType.DISPATCHER_PROCESS_OBSERVED,
+            environment_id=env.environment_id,
+            payload={
+                "slot_id": slot["slot_id"],
+                "outcome": "p3d_card_project_assigned",
+                "project": slug,
+                "canonical_repo_path": resolved_repo,
+                "return_code": 0,
+            },
+        )
+        if not apply:
+            return {
+                "action": "p3d-project-assign",
+                "applied": False,
+                "slot_id": slot["slot_id"],
+                "project": slug,
+                "canonical_repo_path": resolved_repo,
+                "events": [event.to_dict()],
+            }
+        with _mutation_lock(self.home_dir):
+            self._sync()
+            self.continuity._emit_and_materialize([event])
+        return {
+            "action": "p3d-project-assign",
+            "applied": True,
+            "slot_id": slot["slot_id"],
+            "project": slug,
+            "canonical_repo_path": resolved_repo,
+            "events": [event.to_dict()],
+        }
+
+    def revoke_slot_project(
+        self,
+        *,
+        gui: str | None = None,
+        name: str | None = None,
+        slot_id: str | None = None,
+        apply: bool = False,
+    ) -> dict[str, Any]:
+        """Revoke explicit P3D Stage 1 project assignment for a slot and close active card sessions."""
+        slot = self._resolve_slot_for_project(slot_id=slot_id, gui=gui, name=name)
+        env = load_or_create_environment(self.home_dir, persist=apply)
+        event = self._event(
+            EventType.DISPATCHER_PROCESS_OBSERVED,
+            environment_id=env.environment_id,
+            payload={
+                "slot_id": slot["slot_id"],
+                "outcome": "p3d_card_project_revoked",
+                "return_code": 0,
+            },
+        )
+        if not apply:
+            return {"action": "p3d-project-revoke", "applied": False, "slot_id": slot["slot_id"],
+                    "events": [event.to_dict()]}
+        with _mutation_lock(self.home_dir):
+            self._sync()
+            self.continuity._emit_and_materialize([event])
+            self.close_slot_project_card_sessions(slot["slot_id"], reason="project_assignment_revoked")
+        return {"action": "p3d-project-revoke", "applied": True, "slot_id": slot["slot_id"],
+                "events": [event.to_dict()]}
+
+    def get_slot_project_assignment(self, slot_id: str) -> dict[str, Any] | None:
+        """Return the active authoritative project assignment for ``slot_id``, if any."""
+        rows = self._rows(
+            "SELECT event_id, observed_timestamp, payload_json FROM activity_events "
+            "WHERE event_type = ? ORDER BY observed_timestamp DESC, rowid DESC",
+            (EventType.DISPATCHER_PROCESS_OBSERVED.value,),
+        )
+        for row in rows:
+            try:
+                payload = json.loads(row["payload_json"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(payload, dict) or payload.get("slot_id") != slot_id:
+                continue
+            outcome = payload.get("outcome")
+            if outcome == "p3d_card_project_revoked":
+                return None
+            if outcome == "p3d_card_project_assigned":
+                return {
+                    "slot_id": slot_id,
+                    "project": payload.get("project"),
+                    "canonical_repo_path": payload.get("canonical_repo_path"),
+                    "assigned_at": row["observed_timestamp"],
+                }
+        return None
+
+    def close_slot_project_card_sessions(self, slot_id: str, *, reason: str = "lifecycle_invalidated") -> int:
+        """Close all open Memory ProjectCardSession handles bound to ``slot_id``."""
+        closed = 0
+        with self._project_card_sessions_lock:
+            keys = [key for key in self._active_project_card_sessions if key[0] == slot_id]
+            for key in keys:
+                session = self._active_project_card_sessions.pop(key, None)
+                if session is not None:
+                    try:
+                        session.close()
+                    finally:
+                        closed += 1
+        return closed
+
+    def _project_card_events_for_launch(self, launch_id: str) -> list[dict[str, Any]]:
+        rows = self._rows(
+            "SELECT event_id, provider, environment_id, native_session_id, observed_timestamp, payload_json "
+            "FROM activity_events WHERE event_type = ? ORDER BY observed_timestamp ASC, rowid ASC",
+            (EventType.DISPATCHER_PROCESS_OBSERVED.value,),
+        )
+        matched: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                payload = json.loads(row["payload_json"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            outcome = str(payload.get("outcome") or "")
+            if not outcome.startswith("p3d_card_disclosure_") and outcome != "p3d_card_session_closed":
+                continue
+            if payload.get("launch_id") == launch_id or payload.get("host_reservation_id") == launch_id:
+                matched.append({**row, "payload": payload})
+        return matched
+
+    def _has_confirmed_session_disclosure(
+        self, *, slot_id: str, provider: str, environment_id: str, native_session_id: str,
+    ) -> bool:
+        rows = self._rows(
+            "SELECT payload_json FROM activity_events "
+            "WHERE event_type = ? AND provider = ? AND environment_id = ? AND native_session_id = ?",
+            (EventType.DISPATCHER_PROCESS_OBSERVED.value, provider, environment_id, native_session_id),
+        )
+        for row in rows:
+            try:
+                payload = json.loads(row["payload_json"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            if payload.get("slot_id") == slot_id and str(payload.get("outcome") or "").startswith("p3d_card_disclosure_"):
+                return True
+        return False
+
+    def _emit_project_card_metadata_event(
+        self,
+        *,
+        outcome: str,
+        slot_id: str,
+        launch_id: str,
+        provider: str,
+        environment_id: str,
+        confirmed_native_session_id: str | None = None,
+        project: str | None = None,
+        principal_id: str | None = None,
+        policy_id: str | None = None,
+        status: str,
+        reason_codes: Sequence[str] = (),
+        chars_used: int = 0,
+        framing_chars: int = 0,
+        total_delivered_chars: int = 0,
+    ) -> None:
+        """Emit metadata-only P3D lifecycle telemetry; never include card bodies."""
+        event = self._event(
+            EventType.DISPATCHER_PROCESS_OBSERVED,
+            environment_id=environment_id,
+            provider=provider,
+            session_id=confirmed_native_session_id,
+            payload={
+                "slot_id": slot_id,
+                "launch_id": launch_id,
+                "host_reservation_id": launch_id,
+                "confirmed_native_session_id": confirmed_native_session_id,
+                "outcome": outcome,
+                "status": status,
+                "reason_codes": list(reason_codes),
+                "project": None if status in {"scope_denied", "revoked"} else project,
+                "principal_id": principal_id,
+                "policy_id": policy_id,
+                "chars_used": chars_used,
+                "framing_chars": framing_chars,
+                "total_delivered_chars": total_delivered_chars,
+                "return_code": 0,
+            },
+        )
+        self.continuity._emit_and_materialize([event])
+
+    def prepare_execution_project_card_advisory(
+        self,
+        *,
+        slot_id: str,
+        launch_id: str | None,
+        provider: str,
+        environment_id: str,
+        repo_path: Path | str | None,
+        existing_delivery_prompt: str | None = None,
+        one_time_prompt: str | None = None,
+        confirmed_native_session_id: str | None = None,
+        untrusted_overrides: Mapping[str, Any] | None = None,
+        policy: Any = None,
+        session_hook: Any = None,
+    ) -> Any:
+        """Execution-only Stage 1 P3D advisory disclosure downstream of mandatory validation."""
+        from .project_card_host import (
+            SUPPORTED_PROJECT_CARD_PROVIDERS,
+            ProjectCardAdvisoryResult,
+            canonicalize_repo_path,
+            compose_delivery_prompt_with_advisory,
+            load_memory_project_card_api,
+            reject_untrusted_project_card_overrides,
+        )
+
+        active_policy = policy if policy is not None else self.project_card_policy
+
+        def _omitted(
+            *,
+            status: str,
+            reason_codes: tuple[str, ...],
+            project: str | None = None,
+            principal_id: str | None = None,
+            policy_id: str | None = None,
+            chars_used: int = 0,
+            framing_chars: int = 0,
+            total_delivered_chars: int = 0,
+        ) -> ProjectCardAdvisoryResult:
+            return ProjectCardAdvisoryResult(
+                applied=False,
+                status=status,
+                reason_codes=reason_codes,
+                host_reservation_id=str(launch_id or ""),
+                confirmed_native_session_id=confirmed_native_session_id,
+                project=project,
+                provider=provider,
+                principal_id=principal_id,
+                policy_id=policy_id,
+                chars_used=chars_used,
+                framing_chars=framing_chars,
+                total_delivered_chars=total_delivered_chars,
+                delivery_prompt=existing_delivery_prompt,
+            )
+
+        if not launch_id:
+            return _omitted(status="skipped_no_launch_reservation", reason_codes=("host_launch_reservation_missing",))
+
+        override_reasons = reject_untrusted_project_card_overrides(untrusted_overrides)
+        if override_reasons:
+            with _mutation_lock(self.home_dir):
+                self._sync()
+                self._emit_project_card_metadata_event(
+                    outcome="p3d_card_disclosure_omitted",
+                    slot_id=slot_id,
+                    launch_id=launch_id,
+                    provider=provider,
+                    environment_id=environment_id,
+                    confirmed_native_session_id=confirmed_native_session_id,
+                    status="scope_denied",
+                    reason_codes=override_reasons,
+                )
+            return _omitted(status="scope_denied", reason_codes=override_reasons)
+
+        normalized_provider = str(provider or "").strip().casefold()
+        if normalized_provider not in SUPPORTED_PROJECT_CARD_PROVIDERS:
+            return _omitted(status="unsupported", reason_codes=("unsupported_provider_delivery_path",))
+
+        if active_policy is None:
+            return _omitted(status="unavailable", reason_codes=("privacy_policy_missing",))
+
+        memory_api = load_memory_project_card_api()
+        if memory_api is None:
+            return _omitted(status="unavailable", reason_codes=("memory_project_card_unavailable",))
+
+        principal_id = self.project_card_principal(slot_id=slot_id, provider=normalized_provider)
+        policy_id = active_policy.policy_id
+
+        with _mutation_lock(self.home_dir):
+            self._sync()
+            slot = self._slot_snapshot_ro(slot_id=slot_id)
+            if not slot or slot.get("state") != "active":
+                return _omitted(status="revoked", reason_codes=("slot_not_active",),
+                                principal_id=principal_id, policy_id=policy_id)
+
+            pending = self._row(
+                "SELECT * FROM dispatcher_pending_launches WHERE launch_id = ? AND slot_id = ?",
+                (launch_id, slot_id),
+            )
+            if (
+                not pending
+                or pending.get("status") != "pending"
+                or pending.get("provider") != normalized_provider
+                or pending.get("environment_id") != environment_id
+            ):
+                return _omitted(status="revoked", reason_codes=("launch_reservation_invalid",),
+                                principal_id=principal_id, policy_id=policy_id)
+
+            prior_events = self._project_card_events_for_launch(launch_id)
+            if prior_events:
+                return _omitted(
+                    status="budget_exhausted",
+                    reason_codes=("disclosure_already_reserved",),
+                    principal_id=principal_id,
+                    policy_id=policy_id,
+                )
+
+            if confirmed_native_session_id and self._has_confirmed_session_disclosure(
+                slot_id=slot_id,
+                provider=normalized_provider,
+                environment_id=environment_id,
+                native_session_id=confirmed_native_session_id,
+            ):
+                return _omitted(
+                    status="budget_exhausted",
+                    reason_codes=("session_disclosure_already_consumed",),
+                    principal_id=principal_id,
+                    policy_id=policy_id,
+                )
+
+            assignment = self.get_slot_project_assignment(slot_id)
+            if not assignment or not assignment.get("project"):
+                return _omitted(
+                    status="scope_denied",
+                    reason_codes=("project_assignment_missing",),
+                    principal_id=principal_id,
+                    policy_id=policy_id,
+                )
+            assigned_project = str(assignment["project"])
+
+            if repo_path is None:
+                return _omitted(
+                    status="unavailable",
+                    reason_codes=("repository_scope_unavailable",),
+                    project=assigned_project,
+                    principal_id=principal_id,
+                    policy_id=policy_id,
+                )
+            try:
+                canonical_repo = canonicalize_repo_path(repo_path)
+            except (TypeError, ValueError):
+                return _omitted(
+                    status="unavailable",
+                    reason_codes=("repository_scope_unavailable",),
+                    project=assigned_project,
+                    principal_id=principal_id,
+                    policy_id=policy_id,
+                )
+            bound_repo = assignment.get("canonical_repo_path")
+            if bound_repo is not None:
+                if os.path.normcase(os.path.normpath(str(bound_repo))) != os.path.normcase(
+                    os.path.normpath(str(canonical_repo))
+                ):
+                    return _omitted(
+                        status="scope_denied",
+                        reason_codes=("worktree_binding_mismatch",),
+                        project=assigned_project,
+                        principal_id=principal_id,
+                        policy_id=policy_id,
+                    )
+
+            grant, auth_reasons = active_policy.authorize(
+                project=assigned_project,
+                provider=normalized_provider,
+                principal_id=principal_id,
+                environment_id=environment_id,
+                canonical_repo_path=canonical_repo,
+            )
+            if grant is None:
+                return _omitted(
+                    status="scope_denied",
+                    reason_codes=auth_reasons or ("authorization_denied",),
+                    project=assigned_project,
+                    principal_id=principal_id,
+                    policy_id=policy_id,
+                )
+
+            # Atomically reserve the single disclosure opportunity BEFORE calling Memory.
+            self._emit_project_card_metadata_event(
+                outcome="p3d_card_disclosure_reserved",
+                slot_id=slot_id,
+                launch_id=launch_id,
+                provider=normalized_provider,
+                environment_id=environment_id,
+                confirmed_native_session_id=confirmed_native_session_id,
+                project=assigned_project,
+                principal_id=principal_id,
+                policy_id=policy_id,
+                status="reserved",
+            )
+
+        # Retrieve read-only via Memory-owned interfaces outside the SQLite lock.
+        card_session = None
+        session_key = (slot_id, launch_id)
+        try:
+            launch_ctx = memory_api["ProjectCardLaunchContext"](
+                principal_id=principal_id,
+                session_id=f"launch:{launch_id}",
+                project=assigned_project,
+                repo_path=canonical_repo,
+            )
+            memory_policy = memory_api["ProjectCardPrivacyPolicy"](
+                policy_id=policy_id,
+                grants=(
+                    memory_api["ProjectCardGrant"](
+                        project=assigned_project,
+                        principals=(principal_id,),
+                        repository_ids=grant.repository_ids,
+                    ),
+                ),
+            )
+            store = memory_api["NoteStore"](root=active_policy.memory_root)
+            card_session = memory_api["begin_project_card_session"](
+                store,
+                project=assigned_project,
+                repo_path=canonical_repo,
+                launch_context=launch_ctx,
+                privacy_policy=memory_policy,
+                per_call_chars=active_policy.per_call_card_chars,
+                session_budget_chars=active_policy.session_card_budget_chars,
+            )
+            with self._project_card_sessions_lock:
+                self._active_project_card_sessions[session_key] = card_session
+            if session_hook is not None:
+                session_hook(card_session)
+            disclosure = card_session.read()
+        except Exception as exc:
+            with _mutation_lock(self.home_dir):
+                self._sync()
+                self._emit_project_card_metadata_event(
+                    outcome="p3d_card_disclosure_omitted",
+                    slot_id=slot_id,
+                    launch_id=launch_id,
+                    provider=normalized_provider,
+                    environment_id=environment_id,
+                    confirmed_native_session_id=confirmed_native_session_id,
+                    project=assigned_project,
+                    principal_id=principal_id,
+                    policy_id=policy_id,
+                    status="unavailable",
+                    reason_codes=(f"memory_retrieval_error:{type(exc).__name__}",),
+                )
+            return _omitted(
+                status="unavailable",
+                reason_codes=(f"memory_retrieval_error:{type(exc).__name__}",),
+                project=assigned_project,
+                principal_id=principal_id,
+                policy_id=policy_id,
+            )
+        finally:
+            with self._project_card_sessions_lock:
+                self._active_project_card_sessions.pop(session_key, None)
+            if card_session is not None:
+                card_session.close()
+
+        if disclosure.status != "fresh" or not disclosure.rendered:
+            with _mutation_lock(self.home_dir):
+                self._sync()
+                self._emit_project_card_metadata_event(
+                    outcome="p3d_card_disclosure_omitted",
+                    slot_id=slot_id,
+                    launch_id=launch_id,
+                    provider=normalized_provider,
+                    environment_id=environment_id,
+                    confirmed_native_session_id=confirmed_native_session_id,
+                    project=assigned_project,
+                    principal_id=principal_id,
+                    policy_id=policy_id,
+                    status=disclosure.status,
+                    reason_codes=disclosure.reason_codes,
+                    chars_used=disclosure.chars_used,
+                )
+            return _omitted(
+                status=disclosure.status,
+                reason_codes=disclosure.reason_codes,
+                project=assigned_project,
+                principal_id=principal_id,
+                policy_id=policy_id,
+                chars_used=disclosure.chars_used,
+            )
+
+        composed_prompt, advisory_block, framing_chars, total_chars, budget_reasons = (
+            compose_delivery_prompt_with_advisory(
+                existing_delivery_prompt=existing_delivery_prompt,
+                rendered_card=disclosure.rendered,
+                total_budget_chars=active_policy.total_delivered_context_budget_chars,
+                one_time_prompt=one_time_prompt,
+            )
+        )
+        if budget_reasons or advisory_block is None:
+            with _mutation_lock(self.home_dir):
+                self._sync()
+                self._emit_project_card_metadata_event(
+                    outcome="p3d_card_disclosure_omitted",
+                    slot_id=slot_id,
+                    launch_id=launch_id,
+                    provider=normalized_provider,
+                    environment_id=environment_id,
+                    confirmed_native_session_id=confirmed_native_session_id,
+                    project=assigned_project,
+                    principal_id=principal_id,
+                    policy_id=policy_id,
+                    status="budget_exhausted",
+                    reason_codes=budget_reasons or ("delivered_context_budget_exceeded",),
+                    chars_used=disclosure.chars_used,
+                    framing_chars=framing_chars,
+                    total_delivered_chars=total_chars,
+                )
+            return _omitted(
+                status="budget_exhausted",
+                reason_codes=budget_reasons or ("delivered_context_budget_exceeded",),
+                project=assigned_project,
+                principal_id=principal_id,
+                policy_id=policy_id,
+                chars_used=disclosure.chars_used,
+                framing_chars=framing_chars,
+                total_delivered_chars=total_chars,
+            )
+
+        # Reauthorize immediately before returning composed advisory for submission.
+        with _mutation_lock(self.home_dir):
+            self._sync()
+            latest_slot = self._slot_snapshot_ro(slot_id=slot_id)
+            latest_pending = self._row(
+                "SELECT * FROM dispatcher_pending_launches WHERE launch_id = ? AND slot_id = ?",
+                (launch_id, slot_id),
+            )
+            latest_assignment = self.get_slot_project_assignment(slot_id)
+            latest_grant, latest_auth_reasons = active_policy.authorize(
+                project=assigned_project,
+                provider=normalized_provider,
+                principal_id=principal_id,
+                environment_id=environment_id,
+                canonical_repo_path=canonical_repo,
+            )
+            if (
+                not latest_slot
+                or latest_slot.get("state") != "active"
+                or not latest_pending
+                or latest_pending.get("status") != "pending"
+                or latest_pending.get("provider") != normalized_provider
+                or latest_pending.get("environment_id") != environment_id
+                or not latest_assignment
+                or latest_assignment.get("project") != assigned_project
+                or latest_grant is None
+            ):
+                reauth_reasons = latest_auth_reasons or ("reauthorization_failed",)
+                self._emit_project_card_metadata_event(
+                    outcome="p3d_card_disclosure_omitted",
+                    slot_id=slot_id,
+                    launch_id=launch_id,
+                    provider=normalized_provider,
+                    environment_id=environment_id,
+                    confirmed_native_session_id=confirmed_native_session_id,
+                    project=assigned_project,
+                    principal_id=principal_id,
+                    policy_id=policy_id,
+                    status="revoked",
+                    reason_codes=reauth_reasons,
+                )
+                return _omitted(
+                    status="revoked",
+                    reason_codes=reauth_reasons,
+                    project=assigned_project,
+                    principal_id=principal_id,
+                    policy_id=policy_id,
+                )
+
+            self._emit_project_card_metadata_event(
+                outcome="p3d_card_disclosure_prepared",
+                slot_id=slot_id,
+                launch_id=launch_id,
+                provider=normalized_provider,
+                environment_id=environment_id,
+                confirmed_native_session_id=confirmed_native_session_id,
+                project=assigned_project,
+                principal_id=principal_id,
+                policy_id=policy_id,
+                status="fresh",
+                reason_codes=disclosure.reason_codes,
+                chars_used=disclosure.chars_used,
+                framing_chars=framing_chars,
+                total_delivered_chars=total_chars,
+            )
+
+        return ProjectCardAdvisoryResult(
+            applied=True,
+            status="fresh",
+            reason_codes=disclosure.reason_codes,
+            host_reservation_id=launch_id,
+            confirmed_native_session_id=confirmed_native_session_id,
+            project=assigned_project,
+            provider=normalized_provider,
+            principal_id=principal_id,
+            policy_id=policy_id,
+            chars_used=disclosure.chars_used,
+            framing_chars=framing_chars,
+            total_delivered_chars=total_chars,
+            delivery_prompt=composed_prompt,
+            advisory_block=advisory_block,
+        )
+
+    def mark_project_card_submitted(
+        self,
+        *,
+        slot_id: str,
+        launch_id: str,
+        provider: str,
+        environment_id: str,
+        advisory_result: Any = None,
+        status: str = "submitted_uncertain",
+    ) -> None:
+        """Durably record submission attempt before/at provider spawn to block replay."""
+        with _mutation_lock(self.home_dir):
+            self._sync()
+            self._emit_project_card_metadata_event(
+                outcome="p3d_card_disclosure_submitted",
+                slot_id=slot_id,
+                launch_id=launch_id,
+                provider=provider,
+                environment_id=environment_id,
+                confirmed_native_session_id=getattr(advisory_result, "confirmed_native_session_id", None),
+                project=getattr(advisory_result, "project", None),
+                principal_id=getattr(advisory_result, "principal_id", None),
+                policy_id=getattr(advisory_result, "policy_id", None),
+                status=status,
+                chars_used=getattr(advisory_result, "chars_used", 0),
+                framing_chars=getattr(advisory_result, "framing_chars", 0),
+                total_delivered_chars=getattr(advisory_result, "total_delivered_chars", 0),
+            )
+
+    def confirm_project_card_native_session(
+        self,
+        *,
+        slot_id: str,
+        launch_id: str,
+        provider: str,
+        environment_id: str,
+        confirmed_native_session_id: str,
+        advisory_result: Any = None,
+    ) -> None:
+        """Record confirmed native session identity separately from host reservation identity."""
+        with _mutation_lock(self.home_dir):
+            self._sync()
+            self._emit_project_card_metadata_event(
+                outcome="p3d_card_disclosure_confirmed",
+                slot_id=slot_id,
+                launch_id=launch_id,
+                provider=provider,
+                environment_id=environment_id,
+                confirmed_native_session_id=confirmed_native_session_id,
+                project=getattr(advisory_result, "project", None),
+                principal_id=getattr(advisory_result, "principal_id", None),
+                policy_id=getattr(advisory_result, "policy_id", None),
+                status="confirmed",
+                chars_used=getattr(advisory_result, "chars_used", 0),
+                framing_chars=getattr(advisory_result, "framing_chars", 0),
+                total_delivered_chars=getattr(advisory_result, "total_delivered_chars", 0),
+            )

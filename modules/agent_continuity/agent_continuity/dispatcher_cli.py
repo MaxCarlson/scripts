@@ -2658,6 +2658,7 @@ def _run_pane_locked(
     native_allocation_startup_confirmed = False
     native_workflow_prompt: str | None = None
     workflow_prep = None
+    project_card_advisory = None
 
     def emit_exit_summary(outcome: str, exit_code: int, *, resume_available: bool) -> None:
         output_stream.write(
@@ -2761,6 +2762,22 @@ def _run_pane_locked(
                 "no partial instruction payload was submitted.",
                 {"resource_ids": limitation_ids},
             )
+    if launch_id and getattr(dispatcher, "project_card_policy", None) is not None:
+        base_delivery_prompt = (
+            workflow_prep.get("delivery_prompt")
+            if workflow_prep and workflow_prep.get("applied") and workflow_prep.get("delivery_prompt")
+            else None
+        )
+        project_card_advisory = dispatcher.prepare_execution_project_card_advisory(
+            slot_id=slot_id,
+            launch_id=launch_id,
+            provider=provider,
+            environment_id=environment_id,
+            repo_path=bootstrap_cwd or effective_cwd or cwd,
+            existing_delivery_prompt=base_delivery_prompt,
+            one_time_prompt=_ONE_TIME_PROMPT.get(),
+            confirmed_native_session_id=session_id,
+        )
     native_allocation_qualification = (
         _native_allocation_qualification(provider) if launch_id and provider in {"codex", "agy"} else None
     )
@@ -2776,9 +2793,13 @@ def _run_pane_locked(
             from .native_bootstrap import NativeBootstrapRequest, allocate_native_session
 
             native_workflow_prompt = (
-                workflow_prep.get("delivery_prompt")
-                if workflow_prep and workflow_prep.get("applied") and workflow_prep.get("delivery_prompt")
-                else None
+                project_card_advisory.delivery_prompt
+                if project_card_advisory and project_card_advisory.applied
+                else (
+                    workflow_prep.get("delivery_prompt")
+                    if workflow_prep and workflow_prep.get("applied") and workflow_prep.get("delivery_prompt")
+                    else None
+                )
             )
             launch_prompt = _ONE_TIME_PROMPT.get()
             if provider == "agy" and (native_workflow_prompt or launch_prompt is not None):
@@ -2850,9 +2871,13 @@ def _run_pane_locked(
                 terminal_record["native_cwd"] = bootstrap_cwd
         elif launch_id:
             workflow_prompt = (
-                workflow_prep.get("delivery_prompt")
-                if workflow_prep and workflow_prep.get("applied") and workflow_prep.get("delivery_prompt")
-                else None
+                project_card_advisory.delivery_prompt
+                if project_card_advisory and project_card_advisory.applied
+                else (
+                    workflow_prep.get("delivery_prompt")
+                    if workflow_prep and workflow_prep.get("applied") and workflow_prep.get("delivery_prompt")
+                    else None
+                )
             )
             bootstrap_argv = _bootstrap_native_argv(
                 dispatcher, provider, environment_id=environment_id, cwd=bootstrap_cwd,
@@ -2868,6 +2893,15 @@ def _run_pane_locked(
                 outcome="bootstrap_attempt_started",
                 detail="Provider bootstrap started; automatic retry is disabled until this launch is resolved.",
             )
+            if project_card_advisory and project_card_advisory.applied:
+                dispatcher.mark_project_card_submitted(
+                    slot_id=slot_id,
+                    launch_id=launch_id,
+                    provider=provider,
+                    environment_id=environment_id,
+                    advisory_result=project_card_advisory,
+                    status="submitted_uncertain",
+                )
             try:
                 _startup_progress("fixed read-only bootstrap started; waiting for exact session capture")
                 bootstrap = _run_provider_with_progress(
@@ -2947,7 +2981,7 @@ def _run_pane_locked(
                 detail="Exact native session ID captured from this provider invocation; persisting slot association.",
                     native_session_id=captured_session_id,
                 )
-                if workflow_prompt:
+                if workflow_prompt and workflow_prep and workflow_prep.get("applied"):
                     dispatcher.confirm_workflow_init_delivered(
                         slot_id=slot_id,
                         launch_id=launch_id,
@@ -2956,6 +2990,15 @@ def _run_pane_locked(
                         session_id=captured_session_id,
                         provenance=workflow_prep.get("provenance", ()) if workflow_prep else (),
                         resource_snapshot=workflow_prep.get("resource_snapshot") if workflow_prep else None,
+                    )
+                if project_card_advisory and project_card_advisory.applied:
+                    dispatcher.confirm_project_card_native_session(
+                        slot_id=slot_id,
+                        launch_id=launch_id,
+                        provider=provider,
+                        environment_id=environment_id,
+                        confirmed_native_session_id=captured_session_id,
+                        advisory_result=project_card_advisory,
                     )
             except ContinuityError as exc:
                 print(f"Bootstrap created session {captured_session_id}, but LLMD could not persist its ID. Do not retry the launch; inspect provider state and use `llmd attach` with this exact ID if verified.", file=output_stream)
@@ -3078,12 +3121,18 @@ def _run_pane_locked(
                 provenance="native_allocation_exact_runtime_observation",
                 _execution_locks_held=True,
             )
-        if native_workflow_prompt and workflow_prep:
+        if native_workflow_prompt and workflow_prep and workflow_prep.get("applied"):
             dispatcher.confirm_workflow_init_delivered(
                 slot_id=slot_id, launch_id=launch_id, provider=provider,
                 environment_id=environment_id, session_id=session_id,
                 provenance=workflow_prep.get("provenance", ()),
                 resource_snapshot=workflow_prep.get("resource_snapshot"),
+            )
+        if project_card_advisory and project_card_advisory.applied:
+            dispatcher.confirm_project_card_native_session(
+                slot_id=slot_id, launch_id=launch_id, provider=provider,
+                environment_id=environment_id, confirmed_native_session_id=session_id,
+                advisory_result=project_card_advisory,
             )
         if terminal_record:
             terminal_record["native_session_id"] = session_id
