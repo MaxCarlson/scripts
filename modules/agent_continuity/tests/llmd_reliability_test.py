@@ -472,7 +472,7 @@ def test_doctor_reports_claude_reserved_unattempted_without_recommending_recover
     dest = report["agents"][0]["pending_destination"]
     assert dest["attempt_state"] == "claude_reserved_unattempted"
     assert "llmd attach" in dest["recovery_guidance"]
-    assert "llmd recover" not in dest["recovery_guidance"]
+    assert "--cancel-unattempted" in dest["recovery_guidance"]
 
 
 def test_pre_spawn_keyboard_interrupt_marks_launch_failed_while_post_spawn_preserves_pending(
@@ -570,3 +570,159 @@ def test_start_preflight_blocks_missing_executable_before_reserving_launch(tmp_p
         )
     dispatcher = DispatcherService(ContinuityService(home))
     assert dispatcher.list_pending_launches() == []
+
+
+def test_r07_bootstrap_attempted_enforced_one_shot_across_restart(tmp_path):
+    dispatcher, slot = _seed_slot(tmp_path)
+    launch = dispatcher.begin_launch(
+        gui="LLM-Dispatcher",
+        name="agent-notifications",
+        provider="agy",
+        cwd=str(tmp_path / "workspace"),
+        expected_current=(
+            slot["current"]["provider"],
+            slot["current"]["environment_id"],
+            slot["current"]["native_session_id"],
+        ),
+        check_current=True,
+        apply=True,
+    )
+    launch_id = launch["details"]["launch_id"]
+    dispatcher.record_process_observation(
+        slot_id=slot["slot_id"],
+        launch_id=launch_id,
+        return_code=0,
+        outcome="bootstrap_attempt_started",
+        detail="Simulated bootstrap start before crash/restart.",
+    )
+    restarted = DispatcherService(ContinuityService(dispatcher.home_dir))
+    with pytest.raises(ContinuityError, match="incomplete bootstrap attempt|already attempted"):
+        _run_pane(
+            restarted,
+            slot_id=slot["slot_id"],
+            launch_id=launch_id,
+            input_stream=StringIO(),
+            output_stream=StringIO(),
+            show_summary=False,
+        )
+
+
+def test_r08_pre_spawn_continuity_error_cleans_up_pending_launch(tmp_path, monkeypatch):
+    dispatcher, slot = _seed_slot(tmp_path)
+    launch = dispatcher.begin_launch(
+        gui="LLM-Dispatcher",
+        name="agent-notifications",
+        provider="agy",
+        cwd=str(tmp_path / "workspace"),
+        expected_current=(
+            slot["current"]["provider"],
+            slot["current"]["environment_id"],
+            slot["current"]["native_session_id"],
+        ),
+        check_current=True,
+        apply=True,
+    )
+    launch_id = launch["details"]["launch_id"]
+    monkeypatch.setattr(
+        "agent_continuity.dispatcher_cli._portable_invocation",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            ContinuityError(ErrorCode.INVALID_INPUT, "Injected pre-spawn ContinuityError")
+        ),
+    )
+    with pytest.raises(ContinuityError, match="Injected pre-spawn ContinuityError"):
+        _run_pane(
+            dispatcher,
+            slot_id=slot["slot_id"],
+            launch_id=launch_id,
+            input_stream=StringIO(),
+            output_stream=StringIO(),
+            show_summary=False,
+        )
+    assert dispatcher.list_pending_launches(gui="LLM-Dispatcher") == []
+    row = dispatcher._row(
+        "SELECT status, failure_detail FROM dispatcher_pending_launches WHERE launch_id = ?",
+        (launch_id,),
+    )
+    assert row is not None and row["status"] == "failed"
+
+
+def test_r09_cancel_unattempted_launch_preview_apply_and_refuses_spawned(tmp_path):
+    dispatcher, slot = _seed_slot(tmp_path)
+    launch = dispatcher.begin_launch(
+        gui="LLM-Dispatcher",
+        name="agent-notifications",
+        provider="agy",
+        cwd=str(tmp_path / "workspace"),
+        expected_current=(
+            slot["current"]["provider"],
+            slot["current"]["environment_id"],
+            slot["current"]["native_session_id"],
+        ),
+        check_current=True,
+        apply=True,
+    )
+    launch_id = launch["details"]["launch_id"]
+    parser = build_parser()
+    out_preview = StringIO()
+    rc_preview = dispatch(
+        parser.parse_args([
+            "-H", str(dispatcher.home_dir),
+            "recover", "-g", "LLM-Dispatcher", "--agent-name", "agent-notifications",
+            "--launch-id", launch_id, "--cancel-unattempted", "--json",
+        ]),
+        parser,
+        input_stream=StringIO(),
+        output_stream=out_preview,
+    )
+    assert rc_preview == 0
+    preview_payload = json.loads(out_preview.getvalue())
+    assert preview_payload["applied"] is False
+    assert preview_payload["status"] == "preview"
+    assert len(dispatcher.list_pending_launches(gui="LLM-Dispatcher")) == 1
+
+    out_apply = StringIO()
+    rc_apply = dispatch(
+        parser.parse_args([
+            "-H", str(dispatcher.home_dir),
+            "recover", "-g", "LLM-Dispatcher", "--agent-name", "agent-notifications",
+            "--launch-id", launch_id, "--cancel-unattempted", "-a", "--json",
+        ]),
+        parser,
+        input_stream=StringIO(),
+        output_stream=out_apply,
+    )
+    assert rc_apply == 0
+    apply_payload = json.loads(out_apply.getvalue())
+    assert apply_payload["applied"] is True
+    assert apply_payload["status"] == "canceled"
+    assert dispatcher.list_pending_launches(gui="LLM-Dispatcher") == []
+
+    # Now create a second launch with bootstrap_attempt_started -> cancel-unattempted must refuse.
+    launch2 = dispatcher.begin_launch(
+        gui="LLM-Dispatcher",
+        name="agent-notifications",
+        provider="agy",
+        cwd=str(tmp_path / "workspace"),
+        expected_current=(
+            slot["current"]["provider"],
+            slot["current"]["environment_id"],
+            slot["current"]["native_session_id"],
+        ),
+        check_current=True,
+        apply=True,
+    )
+    launch2_id = launch2["details"]["launch_id"]
+    dispatcher.record_process_observation(
+        slot_id=slot["slot_id"],
+        launch_id=launch2_id,
+        return_code=0,
+        outcome="bootstrap_attempt_started",
+        detail="Spawn started",
+    )
+    with pytest.raises(ContinuityError, match="provider spawn or capture evidence exists"):
+        dispatcher.cancel_unattempted_launch(
+            gui="LLM-Dispatcher",
+            name="agent-notifications",
+            launch_id=launch2_id,
+            apply=True,
+        )

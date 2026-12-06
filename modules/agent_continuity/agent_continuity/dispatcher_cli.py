@@ -430,6 +430,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_options(recover)
     recover.add_argument("-g", "--gui", required=True)
     recover.add_argument("-n", "--agent-name", required=True)
+    recover.add_argument("-L", "--launch-id", help="Optional exact pending launch ID.")
+    recover.add_argument(
+        "--cancel-unattempted",
+        action="store_true",
+        help="Preview or cancel a proven unattempted pre-spawn reservation (refuses if spawn evidence exists).",
+    )
     recover.add_argument("-a", "--apply", action="store_true", help="Apply the metadata-only recovery.")
 
     attach = sub.add_parser("attach", help="Explicitly attach a known native session to a named slot.")
@@ -2586,14 +2592,14 @@ def _run_pane_locked(
                 ErrorCode.INVALID_INPUT,
                 "This native allocation was already attempted; inspect provider state and recover the exact ID. Automatic retry and bootstrap fallback are disabled.",
             )
+        if pending.get("bootstrap_attempted"):
+            raise ContinuityError(
+                ErrorCode.INVALID_INPUT,
+                "This provider bootstrap was already attempted; inspect provider state and attach the exact session ID without relaunching.",
+            )
         provider = pending["provider"]
         environment_id = pending["environment_id"]
-        target_environment = next(
-            (item for item in dispatcher.materializer.list_environments() if item.environment_id == environment_id),
-            None,
-        )
-        cross_wsl = target_environment and target_environment.runtime_kind == "wsl" and detect_runtime_kind() == "windows"
-        cwd = pending.get("cwd") or (None if cross_wsl else dispatcher.current_working_directory(slot))
+        cwd = pending.get("cwd")
         launch_identity = _session_identity(slot)
         session_id = None
     else:
@@ -2607,71 +2613,10 @@ def _run_pane_locked(
         if expected_session_identity is not None and launch_identity != expected_session_identity:
             raise ContinuityError(ErrorCode.INVALID_INPUT,
                                   "Agent selection changed before provider launch; no session was resumed.")
-        native = dispatcher.materializer.get_session(provider, current["environment_id"], session_id)
-        cwd = native.cwd_native if native else None
-        target_environment = next(
-            (item for item in dispatcher.materializer.list_environments() if item.environment_id == environment_id),
-            None,
-        )
-        if target_environment and target_environment.runtime_kind == "wsl" and detect_runtime_kind() == "windows":
-            process_cwd = None
-        else:
-            process_cwd = cwd
-    # Refuse competing launches before executable/bootstrap preparation can
-    # reach any provider subprocess. The canonical slot lock remains held, and
-    # exact reservation consumption is repeated under the session lock below.
-    dispatcher.check_or_consume_restoration_reservation(
-        slot_id=slot_id,
-        provider=launch_identity[0] if launch_identity else provider,
-        environment_id=launch_identity[1] if launch_identity else environment_id,
-        session_id=launch_identity[2] if launch_identity else session_id,
-        reservation_id=reservation_id,
-        reservation_token=reservation_token,
-        checkpoint_id=checkpoint_id,
-        queue_entry_id=queue_entry_id,
-        attempt=attempt,
-        launch_id=reservation_launch_id,
-        pane_id=pane_id,
-        consume=False,
-    )
-    portable_context_snapshot: dict[str, Any] | None = resolved_portable_context
-    if not reservation_id and not portable_context_resolved:
-        native_args, portable_cwd, portable_context_snapshot, _portability_preview = _portable_invocation(
-            dispatcher,
-            slot=slot,
-            destination_provider=provider,
-            destination_environment_id=environment_id,
-            destination_session_id=session_id,
-            native_args=native_args,
-            cwd_override=cwd_override,
-            transition_source=transition_source,
-            accept_destination_defaults=accept_destination_defaults,
-        )
-        if portable_cwd and cwd_override is None:
-            cwd_override = portable_cwd
-            if launch_id:
-                cwd = portable_cwd
-                process_cwd = (None if target_environment and target_environment.runtime_kind == "wsl"
-                               and detect_runtime_kind() == "windows" else cwd)
-    _validated_native_args(provider, native_args, allow_unknown=allow_native_unknown)
-    _validate_additional_directories(dispatcher, provider, environment_id, native_args)
-    bootstrap_cwd = cwd
-    if cwd_override is not None:
-        _validate_cwd_override(dispatcher, environment_id, cwd_override)
-    if cwd_override is not None and not launch_id:
-        cwd = cwd_override
-        process_cwd = None if target_environment and target_environment.runtime_kind == "wsl" and detect_runtime_kind() == "windows" else cwd
-    if launch_id:
-        process_cwd = None if cross_wsl else cwd
-    effective_cwd = cwd if target_environment and target_environment.runtime_kind == "wsl" else (process_cwd or os.getcwd())
-    native_record = dispatcher.materializer.get_session(provider, environment_id, session_id) if session_id else None
-    terminal_record = _terminal_launch_record(
-        dispatcher, slot, provider=provider, environment_id=environment_id, session_id=session_id,
-        requested_cwd=cwd_override or (pending.get("cwd") if launch_id else None), effective_cwd=effective_cwd,
-        native_cwd=native_record.cwd_native if native_record else None, native_args=native_args,
-        allow_native_unknown=allow_native_unknown,
-        launcher_terminal_context=launcher_terminal_context,
-    )
+        cwd = None
+
+    effective_cwd = cwd or os.getcwd()
+    terminal_record: dict[str, Any] | None = None
     terminal_record_written = False
     bootstrap_completed = False
     reservation_consumed = False
@@ -2710,6 +2655,72 @@ def _run_pane_locked(
                 pass
 
     try:
+        target_environment = next(
+            (item for item in dispatcher.materializer.list_environments() if item.environment_id == environment_id),
+            None,
+        )
+        cross_wsl = target_environment and target_environment.runtime_kind == "wsl" and detect_runtime_kind() == "windows"
+        if launch_id:
+            cwd = pending.get("cwd") or (None if cross_wsl else dispatcher.current_working_directory(slot))
+            process_cwd = None if cross_wsl else cwd
+        else:
+            native = dispatcher.materializer.get_session(provider, environment_id, session_id)
+            cwd = native.cwd_native if native else None
+            process_cwd = None if cross_wsl else cwd
+        # Refuse competing launches before executable/bootstrap preparation can
+        # reach any provider subprocess. The canonical slot lock remains held, and
+        # exact reservation consumption is repeated under the session lock below.
+        dispatcher.check_or_consume_restoration_reservation(
+            slot_id=slot_id,
+            provider=launch_identity[0] if launch_identity else provider,
+            environment_id=launch_identity[1] if launch_identity else environment_id,
+            session_id=launch_identity[2] if launch_identity else session_id,
+            reservation_id=reservation_id,
+            reservation_token=reservation_token,
+            checkpoint_id=checkpoint_id,
+            queue_entry_id=queue_entry_id,
+            attempt=attempt,
+            launch_id=reservation_launch_id,
+            pane_id=pane_id,
+            consume=False,
+        )
+        portable_context_snapshot: dict[str, Any] | None = resolved_portable_context
+        if not reservation_id and not portable_context_resolved:
+            native_args, portable_cwd, portable_context_snapshot, _portability_preview = _portable_invocation(
+                dispatcher,
+                slot=slot,
+                destination_provider=provider,
+                destination_environment_id=environment_id,
+                destination_session_id=session_id,
+                native_args=native_args,
+                cwd_override=cwd_override,
+                transition_source=transition_source,
+                accept_destination_defaults=accept_destination_defaults,
+            )
+            if portable_cwd and cwd_override is None:
+                cwd_override = portable_cwd
+                if launch_id:
+                    cwd = portable_cwd
+                    process_cwd = None if cross_wsl else cwd
+        _validated_native_args(provider, native_args, allow_unknown=allow_native_unknown)
+        _validate_additional_directories(dispatcher, provider, environment_id, native_args)
+        bootstrap_cwd = cwd
+        if cwd_override is not None:
+            _validate_cwd_override(dispatcher, environment_id, cwd_override)
+        if cwd_override is not None and not launch_id:
+            cwd = cwd_override
+            process_cwd = None if cross_wsl else cwd
+        if launch_id:
+            process_cwd = None if cross_wsl else cwd
+        effective_cwd = cwd if target_environment and target_environment.runtime_kind == "wsl" else (process_cwd or os.getcwd())
+        native_record = dispatcher.materializer.get_session(provider, environment_id, session_id) if session_id else None
+        terminal_record = _terminal_launch_record(
+            dispatcher, slot, provider=provider, environment_id=environment_id, session_id=session_id,
+            requested_cwd=cwd_override or (pending.get("cwd") if launch_id else None), effective_cwd=effective_cwd,
+            native_cwd=native_record.cwd_native if native_record else None, native_args=native_args,
+            allow_native_unknown=allow_native_unknown,
+            launcher_terminal_context=launcher_terminal_context,
+        )
         if launch_id and provider == "claude":
             allocation_cwd = cwd or process_cwd or os.getcwd()
             session_id = dispatcher.reserve_claude_session_id(
@@ -3280,7 +3291,9 @@ def _run_pane_locked(
                 dispatcher, reservation_id=reservation_id, launch_id=reservation_launch_id,
                 pane_id=pane_id, reason=f"provider_execution_error:{type(exc).__name__}",
             )
-        if launch_id and bootstrap_completed:
+        if launch_id and not spawn_attempted:
+            _mark_pre_spawn_failure(f"Pre-spawn failure ({type(exc).__name__}): {exc}")
+        elif launch_id and bootstrap_completed:
             pending_now = dispatcher._row(
                 "SELECT failure_detail FROM dispatcher_pending_launches WHERE launch_id = ? AND status = 'pending'",
                 (launch_id,),
@@ -5030,15 +5043,17 @@ def _doctor_report(dispatcher: DispatcherService, gui: str | None = None, agent:
                 if attempt_state in {"pre_spawn_unattempted", "claude_reserved_unattempted"}:
                     recovery_guidance = (
                         f"No provider spawn attempt was recorded for {pending['launch_id']}; verify whether an unmanaged session was started externally, "
-                        f"then attach a verified ID with `llmd attach ... --launch-id {pending['launch_id']} --apply`. Do not assume inactivity without verification."
+                        f"then either preview/cancel with `llmd recover -g {row['alias']} --agent-name {row['name']} --launch-id {pending['launch_id']} --cancel-unattempted` "
+                        f"or preview/attach an independently verified ID with `llmd attach -g {row['alias']} --agent-name {row['name']} --provider {pending['provider']} --session-id <ID> --launch-id {pending['launch_id']} -d`. "
+                        "Do not assume inactivity without verification."
                     )
                 elif attempt_state in {"spawn_attempted_uncertain", "claude_reserved_attempted"}:
                     recovery_guidance = (
                         f"Provider launch {pending['launch_id']} was attempted without an exact captured ID; inspect provider sessions before "
-                        f"associating with `llmd attach ... --launch-id {pending['launch_id']} --apply`."
+                        f"previewing `llmd attach -g {row['alias']} --agent-name {row['name']} --provider {pending['provider']} --session-id <ID> --launch-id {pending['launch_id']} -d`."
                     )
                 else:
-                    recovery_guidance = f"Use `llmd recover --gui {row['alias']} --agent {row['name']} --apply` when ready."
+                    recovery_guidance = f"Use `llmd recover -g {row['alias']} --agent-name {row['name']} --apply` when ready."
                 pending_destination = {
                     "provider": pending["provider"], "environment_id": pending["environment_id"],
                     "session_id": pending_session, "state": "pending",
@@ -6030,7 +6045,20 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
     elif args.command == "doctor":
         result = _doctor_report(dispatcher, args.gui, args.agent_name)
     elif args.command == "recover":
-        result = dispatcher.recover_captured_launch(gui=args.gui, name=args.agent_name, apply=args.apply)
+        if getattr(args, "cancel_unattempted", False):
+            result = dispatcher.cancel_unattempted_launch(
+                gui=args.gui,
+                name=args.agent_name,
+                launch_id=getattr(args, "launch_id", None),
+                apply=args.apply,
+            )
+        else:
+            result = dispatcher.recover_captured_launch(
+                gui=args.gui,
+                name=args.agent_name,
+                expected_launch_id=getattr(args, "launch_id", None),
+                apply=args.apply,
+            )
     elif args.command == "attach":
         slot = dispatcher.get_slot(gui=args.gui, name=args.agent_name)
         expected_current = _session_identity(slot)
