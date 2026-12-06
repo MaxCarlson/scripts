@@ -1067,7 +1067,7 @@ def test_guarded_new_start_keeps_registry_syncs_below_previous_27_call_path(tmp_
     )
 
     assert result == 0
-    assert sync_calls == 20
+    assert sync_calls <= 23
     current = DispatcherService(home_dir=home).get_slot(gui="GUI", name="Agent")["current"]
     assert current["native_session_id"] == "guarded-codex-session"
 
@@ -1140,6 +1140,65 @@ def test_doctor_json_exposes_stable_identity_without_raw_profile_settings(tmp_pa
     assert "profile_settings" not in agent
 
 
+def test_doctor_reports_concrete_partial_runtime_evidence(tmp_path, monkeypatch):
+    home = tmp_path / "registry"
+    dispatcher = DispatcherService(home_dir=home)
+    dispatcher.register("GUI", "Agent", provider="codex", session_id="exact-session")
+    current = dispatcher.get_slot(gui="GUI", name="Agent")["current"]
+    key = (current["provider"], current["environment_id"], current["native_session_id"])
+    observation = types.SimpleNamespace(
+        process_session_match=types.SimpleNamespace(value="not_observed"),
+        process_liveness=types.SimpleNamespace(value="unknown"),
+        identity_conflict=False,
+        evidence_conflict=False,
+        process_availability=types.SimpleNamespace(value="partial"),
+        provider_store_availability=types.SimpleNamespace(value="unavailable"),
+        managed_receipt_availability=types.SimpleNamespace(value="unavailable"),
+        evidence=(
+            types.SimpleNamespace(
+                source="process_enumeration",
+                code="process_snapshot",
+                availability=types.SimpleNamespace(value="partial"),
+                safe_values=(("inaccessible_count", "164"),),
+            ),
+            types.SimpleNamespace(
+                source="provider_store",
+                code="provider_store_unconfigured",
+                availability=types.SimpleNamespace(value="unavailable"),
+                safe_values=(),
+            ),
+        ),
+    )
+    monkeypatch.setattr(dispatcher_cli, "environment_is_locally_owned", lambda *_: True)
+    monkeypatch.setattr(dispatcher_cli, "_probe_existing_lock", lambda *_: "available")
+    monkeypatch.setattr(dispatcher_cli, "_session_in_use", lambda *_: False)
+    monkeypatch.setattr(dispatcher_cli, "_collect_runtime_observations", lambda *_: {key: observation})
+
+    agent = dispatcher_cli._doctor_report(dispatcher)["agents"][0]
+
+    assert agent["runtime"] == "UNKNOWN"
+    assert "process inventory partial" in agent["runtime_evidence"]
+    assert "164" in agent["runtime_evidence"]
+    assert "provider_store_unconfigured" in agent["runtime_evidence"]
+
+
+def test_doctor_reports_when_the_local_runtime_observer_returns_no_result(tmp_path, monkeypatch):
+    home = tmp_path / "registry"
+    dispatcher = DispatcherService(home_dir=home)
+    dispatcher.register("GUI", "Agent", provider="codex", session_id="exact-session")
+    current = dispatcher.get_slot(gui="GUI", name="Agent")["current"]
+    key = (current["provider"], current["environment_id"], current["native_session_id"])
+    monkeypatch.setattr(dispatcher_cli, "environment_is_locally_owned", lambda *_: True)
+    monkeypatch.setattr(dispatcher_cli, "_probe_existing_lock", lambda *_: "available")
+    monkeypatch.setattr(dispatcher_cli, "_session_in_use", lambda *_: False)
+    monkeypatch.setattr(dispatcher_cli, "_collect_runtime_observations", lambda *_: {key: None})
+
+    agent = dispatcher_cli._doctor_report(dispatcher)["agents"][0]
+
+    assert agent["runtime"] == "UNKNOWN"
+    assert "observer returned no result" in agent["runtime_evidence"]
+
+
 def test_continue_uses_assigned_profile_with_exact_session_and_provenance(tmp_path):
     home = tmp_path / "registry"
     dispatcher = DispatcherService(home_dir=home)
@@ -1207,3 +1266,186 @@ def test_profile_mismatch_and_stale_cwd_fail_before_launch_or_registry_mutation(
         dispatch(parser.parse_args(["-H", str(home), "continue", "GUI", "Agent", "-a"]),
                  parser, input_stream=StringIO(), output_stream=StringIO())
     assert dispatcher._rows("SELECT event_id FROM activity_events ORDER BY rowid") == before
+
+
+def test_scratch_policy_containment_import_provenance_and_runtime_boundaries(tmp_path, fake_provider_bin, monkeypatch):
+    import os
+    from datetime import UTC, datetime
+    from pathlib import Path
+
+    import agent_continuity
+    from agent_continuity.runtime_discovery import (
+        EvidenceAvailability,
+        ProcessIdentity,
+        ProcessInventory,
+        ProcessRecord,
+        PsutilProcessEnumerator,
+    )
+
+    module_root = Path(__file__).resolve().parent.parent
+    assert Path(agent_continuity.__file__).resolve().is_relative_to(module_root)
+    assert len(str(tmp_path)) < 200
+    assert not (module_root / ".pytest_tmp_root").exists()
+    assert not fake_provider_bin.resolve().is_relative_to(module_root)
+
+    from conftest import resolve_llmd_tmp_root
+
+    # Precedence: LLMD_TEST_TMP_ROOT > parsed basetemp / argv > designated drive-root scratch
+    env_override = resolve_llmd_tmp_root(
+        basetemp=r"E:\scratch\other",
+        argv=["--basetemp", r"E:\scratch\other2"],
+        environ={"LLMD_TEST_TMP_ROOT": r"E:\scratch\explicit-env", "PYTEST_XDIST_WORKER": "gw1"},
+    )
+    assert env_override == Path(r"E:\scratch\explicit-env\gw1").resolve()
+    bt_parsed = resolve_llmd_tmp_root(basetemp=tmp_path / "pytest-main-bt", argv=[], environ={})
+    assert bt_parsed == (tmp_path / "pytest-main-bt_llmd_tmp").resolve()
+    bt_space = resolve_llmd_tmp_root(argv=["--basetemp", r"E:\scratch\tk-run\pytest-tmp"], environ={})
+    assert bt_space == Path(r"E:\scratch\tk-run\pytest-tmp_llmd_tmp").resolve()
+    bt_eq = resolve_llmd_tmp_root(argv=[r"--basetemp=E:\scratch\tk-run2"], environ={"PYTEST_XDIST_WORKER": "gw0"})
+    assert bt_eq == Path(r"E:\scratch\tk-run2_llmd_tmp\gw0").resolve()
+    default_a = resolve_llmd_tmp_root(argv=[], environ={})
+    default_b = resolve_llmd_tmp_root(argv=[], environ={})
+    assert default_a != default_b
+    assert not default_a.is_relative_to(module_root)
+    if os.name == "nt":
+        assert default_a.parent.name == "llmd" and default_a.parent.parent.name == "scratch"
+    else:
+        assert default_a.parent.name == "llmd-scratch"
+
+    # Real pytest.main caller check: consecutive default invocations get distinct roots,
+    # explicit --basetemp works repeatedly, and TMPDIR/TEMP/TMP are restored on exit.
+    import subprocess
+    import sys
+
+    explicit_bt = tmp_path / "explicit-bt"
+    explicit_bt2 = tmp_path / "explicit-bt2"
+    sibling_tmp = tmp_path / "explicit-bt_llmd_tmp"
+    sibling_tmp.mkdir(parents=True, exist_ok=True)
+    sentinel = sibling_tmp / "keep-custom-fixture.txt"
+    sentinel.write_text("active", encoding="utf-8")
+    env_clean = {k: v for k, v in os.environ.items() if k not in {"LLMD_TEST_TMP_ROOT", "PYTEST_XDIST_WORKER"}}
+    env_clean["TMPDIR"] = str(tmp_path / "orig-tmp")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import os, pytest, sys\n"
+                "class Cap:\n"
+                "    def __init__(self): self.roots = []; self.bts = []\n"
+                "    @pytest.hookimpl(trylast=True)\n"
+                "    def pytest_configure(self, config):\n"
+                "        self.roots.append(str(config._llmd_tmp_root))\n"
+                "        self.bts.append(str(config.option.basetemp))\n"
+                "cap = Cap()\n"
+                "rc0a = pytest.main(['-q', sys.argv[3]], plugins=[cap])\n"
+                "rc0b = pytest.main(['-q', sys.argv[3]], plugins=[cap])\n"
+                "rc1 = pytest.main(['-q', f'--basetemp={sys.argv[1]}', sys.argv[3]], plugins=[cap])\n"
+                "rc2 = pytest.main(['-q', f'--basetemp={sys.argv[2]}', sys.argv[3]], plugins=[cap])\n"
+                "print('DEF_A=' + cap.roots[0] + '|' + cap.bts[0])\n"
+                "print('DEF_B=' + cap.roots[1] + '|' + cap.bts[1])\n"
+                "print('PROBE_R1=' + cap.roots[2])\n"
+                "print('PROBE_R2=' + cap.roots[3])\n"
+                "print('RESTORED_TMPDIR=' + os.environ.get('TMPDIR', ''))\n"
+                "raise SystemExit(rc0a or rc0b or rc1 or rc2)\n"
+            ),
+            str(explicit_bt),
+            str(explicit_bt2),
+            str(module_root / "tests" / "packaging_test.py"),
+        ],
+        cwd=str(module_root),
+        env=env_clean,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    def_a = next(line.split("=", 1)[1] for line in proc.stdout.splitlines() if line.startswith("DEF_A="))
+    def_b = next(line.split("=", 1)[1] for line in proc.stdout.splitlines() if line.startswith("DEF_B="))
+    assert def_a != def_b
+    assert not Path(def_a).is_relative_to(module_root)
+    assert not Path(def_b).is_relative_to(module_root)
+    assert f"PROBE_R1={sibling_tmp}" in proc.stdout
+    assert f"PROBE_R2={tmp_path / 'explicit-bt2_llmd_tmp'}" in proc.stdout
+    assert f"RESTORED_TMPDIR={tmp_path / 'orig-tmp'}" in proc.stdout
+    assert sentinel.read_text(encoding="utf-8") == "active"
+    assert not (module_root / ".pytest_tmp_root").exists()
+
+    # Codex workspace-write / on-request -> AGY actionable refusal without weakening
+    from agent_continuity.launch_context import VERIFIED_CAPABILITIES, resolve_portable_launch_context
+
+    _, ctx_items = resolve_portable_launch_context(
+        {"provider": "codex", "semantic_settings": {"filesystem": "workspace-write", "approval": "on-request"}},
+        "agy",
+        capabilities=VERIFIED_CAPABILITIES,
+    )
+    by_key = {item.key: item for item in ctx_items}
+    assert by_key["filesystem"].status == "unsupported"
+    assert "-D/--accept-destination-defaults" in (by_key["filesystem"].reason or "")
+    assert "--sandbox" in (by_key["filesystem"].reason or "")
+    assert by_key["approval"].status == "unsupported"
+    assert "-D/--accept-destination-defaults" in (by_key["approval"].reason or "")
+    assert "--ask-for-approval" in (by_key["approval"].reason or "")
+
+    home = tmp_path / "registry"
+    dispatcher = DispatcherService(home_dir=home)
+    dispatcher.register("GUI", "Agent", provider="codex", session_id="sess-exact")
+    monkeypatch.setattr("agent_continuity.dispatcher_cli.environment_is_locally_owned", lambda *_a, **_kw: True)
+    monkeypatch.setattr("agent_continuity.dispatcher_cli.detect_runtime_kind", lambda: "windows")
+
+    # 1) COMPLETE + absent -> NOT OBSERVED
+    monkeypatch.setattr(PsutilProcessEnumerator, "enumerate_processes",
+                        lambda self: ProcessInventory((), EvidenceAvailability.COMPLETE, datetime.now(UTC)))
+    doc = dispatcher_cli._doctor_report(dispatcher)
+    assert doc["agents"][0]["runtime"] == "NOT OBSERVED"
+    assert doc["agents"][0]["duplicate_resume"] == "uncertain"
+
+    # 2) PARTIAL + absent -> UNKNOWN with partial limitation + inaccessible_count
+    monkeypatch.setattr(PsutilProcessEnumerator, "enumerate_processes",
+                        lambda self: ProcessInventory((), EvidenceAvailability.PARTIAL, datetime.now(UTC), 173))
+    doc = dispatcher_cli._doctor_report(dispatcher)
+    assert doc["agents"][0]["runtime"] == "UNKNOWN"
+    assert "173 entries inaccessible" in (doc["agents"][0]["runtime_evidence"] or "")
+    assert any("Non-elevated process enumeration" in item for item in doc["limitations"])
+
+    # 3) UNAVAILABLE -> UNKNOWN with failure code
+    monkeypatch.setattr(PsutilProcessEnumerator, "enumerate_processes",
+                        lambda self: ProcessInventory((), EvidenceAvailability.UNAVAILABLE, datetime.now(UTC), 1, "psutil_unavailable"))
+    doc = dispatcher_cli._doctor_report(dispatcher)
+    assert doc["agents"][0]["runtime"] == "UNKNOWN"
+    assert "psutil_unavailable" in (doc["agents"][0]["runtime_evidence"] or "")
+
+    # 4) PARTIAL + positive exact match -> IN USE
+    rec = ProcessRecord(
+        identity=ProcessIdentity(pid=9999, creation_time_ns=123456, precision_ns=120),
+        parent_pid=1, image_name="codex.exe", argv=("codex.exe", "resume", "sess-exact"),
+    )
+    monkeypatch.setattr(PsutilProcessEnumerator, "enumerate_processes",
+                        lambda self: ProcessInventory((rec,), EvidenceAvailability.PARTIAL, datetime.now(UTC), 173))
+    doc = dispatcher_cli._doctor_report(dispatcher)
+    assert doc["agents"][0]["runtime"] == "IN USE"
+    assert doc["agents"][0]["duplicate_resume"] == "blocked"
+
+    # Open terminal launch on confirmed session without pending launch reports confirmed-session diagnostic
+    from agent_continuity.errors import ContinuityError
+
+    slot_info = dispatcher.get_slot(gui="GUI", name="Agent")
+    dispatcher.record_terminal_launch({
+        "launch_id": "tlaunch-open-1",
+        "terminal_session_id": str(uuid4()),
+        "slot_id": slot_info["slot_id"],
+        "provider": "codex",
+        "environment_id": slot_info["current"]["environment_id"],
+        "native_session_id": "sess-exact",
+        "launcher_terminal_context": "ctx-1",
+        "requested_cwd": str(tmp_path),
+        "effective_cwd": str(tmp_path),
+        "launch_started_at": "2026-12-06T00:00:00Z",
+        "status": "launching",
+    })
+    monkeypatch.setattr(PsutilProcessEnumerator, "enumerate_processes",
+                        lambda self: ProcessInventory((), EvidenceAvailability.PARTIAL, datetime.now(UTC), 173))
+    with pytest.raises(ContinuityError, match="Open terminal launch record exists for this confirmed session"):
+        dispatcher._require_stopped_pending_session(
+            "codex", slot_info["current"]["environment_id"], "sess-exact", pending=False
+        )

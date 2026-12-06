@@ -1655,7 +1655,9 @@ def test_startup_heartbeat_stops_before_interactive_provider_handoff(tmp_path, m
 
 
 def test_normal_exit_prompts_and_unexpected_nonzero_exit_preserves_active_state(tmp_path, monkeypatch):
-    dispatcher, slot = _dispatcher_with_session(tmp_path)
+    cwd = tmp_path / "Project With Spaces"
+    cwd.mkdir()
+    dispatcher, slot = _dispatcher_with_session(tmp_path, cwd=str(cwd))
     monkeypatch.setattr("agent_continuity.dispatcher_cli._native_argv", lambda *a, **k: ["fake-provider"])
     codes = iter((0, 17))
     monkeypatch.setattr("agent_continuity.dispatcher_cli._run_provider_process", lambda *a, **k: SimpleNamespace(returncode=next(codes)))

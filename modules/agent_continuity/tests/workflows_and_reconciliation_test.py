@@ -243,6 +243,10 @@ def test_local_agent_bridge_adapter_uses_only_recognized_toolkit_launcher(monkey
     )
     monkeypatch.setenv("PATH", str(launcher_dir))
     monkeypatch.delenv("LLMD_WORKFLOW_BRIDGE_PYTHON", raising=False)
+    import sys
+
+    monkeypatch.setitem(sys.modules, "local_agent_bridge", None)
+    monkeypatch.setitem(sys.modules, "local_agent_bridge.workflow_resources", None)
     payload = {
         "schema_version": 1,
         "selection": "standard",

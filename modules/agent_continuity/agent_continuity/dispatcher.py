@@ -2630,15 +2630,20 @@ class DispatcherService:
             (slot_id, provider, environment_id, session_id),
         ) is not None
 
-    def _require_stopped_pending_session(self, provider: str, environment_id: str, session_id: str) -> None:
-        """Require complete runtime enumeration and a non-running exact pending identity."""
+    def _require_stopped_pending_session(
+        self, provider: str, environment_id: str, session_id: str, *, pending: bool = True
+    ) -> None:
+        """Require complete runtime enumeration and a non-running exact identity."""
         from .runtime_discovery import EvidenceAvailability, MatchStatus, ProcessLiveness
 
+        label = "Pending session" if pending else "Open terminal launch record for confirmed session:"
         observation = self.observe_runtime_session(provider, environment_id, session_id)
         if observation is None:
             raise ContinuityError(
                 ErrorCode.INVALID_INPUT,
-                "Pending session process enumeration is unavailable; recovery and resume were not attempted.",
+                f"{label} process enumeration is unavailable; recovery and resume were not attempted."
+                if pending
+                else "Open terminal launch record exists for this confirmed session, but local process enumeration is unavailable; resume was not attempted.",
             )
         if (
             getattr(observation, "process_availability", None) is not EvidenceAvailability.COMPLETE
@@ -2648,25 +2653,40 @@ class DispatcherService:
         ):
             raise ContinuityError(
                 ErrorCode.INVALID_INPUT,
-                "Pending session process evidence is incomplete or conflicting; recovery and resume were not attempted.",
+                "Pending session process evidence is incomplete or conflicting; recovery and resume were not attempted."
+                if pending
+                else "Open terminal launch record exists for this confirmed session, and process evidence is incomplete or conflicting; duplicate-resume safety cannot be proven.",
             )
         liveness = getattr(observation, "process_liveness", None)
         if liveness is ProcessLiveness.RUNNING:
             raise ContinuityError(
                 ErrorCode.INVALID_INPUT,
-                "Pending session is already running; it was not recovered or resumed.",
+                "Pending session is already running; it was not recovered or resumed."
+                if pending
+                else "Confirmed session is already running; resume was not attempted.",
             )
         if liveness not in {ProcessLiveness.EXITED, ProcessLiveness.NOT_OBSERVED}:
             raise ContinuityError(
                 ErrorCode.INVALID_INPUT,
-                "Pending session liveness is unknown or ambiguous; recovery and resume were not attempted.",
+                "Pending session liveness is unknown or ambiguous; recovery and resume were not attempted."
+                if pending
+                else "Confirmed session liveness is unknown or ambiguous; resume was not attempted.",
             )
 
     def record_process_observation(
         self, *, slot_id: str, launch_id: str | None, return_code: int, outcome: str,
         detail: str | None = None, native_session_id: str | None = None,
         session_identity: tuple[str, str, str] | None = None,
+        terminal_launch_id: str | None = None,
     ) -> None:
+        """Record a provider process result with separate pending and terminal IDs.
+
+        ``launch_id`` identifies a pending session-creation operation. A terminal
+        invocation has its own ID and may be correlated only after validating the
+        exact slot/provider/environment/native-session identity.
+        """
+        if terminal_launch_id is not None and (not isinstance(terminal_launch_id, str) or not terminal_launch_id):
+            raise ContinuityError(ErrorCode.INVALID_INPUT, "Terminal launch ID must be a non-empty string.")
         slot = self.get_slot_by_id(slot_id)
         current = slot["current"]
         pending = None
@@ -2689,6 +2709,20 @@ class DispatcherService:
             return
         with _mutation_lock(self.home_dir):
             self._sync()
+            if terminal_launch_id is not None:
+                terminal = self._row(
+                    """SELECT slot_id, provider, environment_id, native_session_id
+                       FROM dispatcher_terminal_launches WHERE launch_id = ?""",
+                    (terminal_launch_id,),
+                )
+                if terminal is None or (
+                    terminal["slot_id"], terminal["provider"], terminal["environment_id"],
+                    terminal["native_session_id"],
+                ) != (slot_id, provider, environment_id, session_id):
+                    raise ContinuityError(
+                        ErrorCode.ASSOCIATION_CONFLICT,
+                        "Terminal launch correlation identity mismatch; process event was not recorded.",
+                    )
             if launch_id and self._row(
                 """SELECT 1 FROM activity_events WHERE event_type = ?
                    AND json_extract(payload_json, '$.launch_id') = ?
@@ -2698,13 +2732,26 @@ class DispatcherService:
                 (EventType.DISPATCHER_PROCESS_OBSERVED.value, launch_id, outcome, return_code, native_session_id),
             ):
                 return
+            if terminal_launch_id and self._row(
+                """SELECT 1 FROM activity_events WHERE event_type = ?
+                   AND json_extract(payload_json, '$.terminal_launch_id') = ?
+                   AND json_extract(payload_json, '$.outcome') = ?
+                   AND json_extract(payload_json, '$.return_code') = ? LIMIT 1""",
+                (EventType.DISPATCHER_PROCESS_OBSERVED.value, terminal_launch_id, outcome, return_code),
+            ):
+                return
+            payload = {
+                "slot_id": slot_id, "launch_id": launch_id, "return_code": return_code,
+                "outcome": outcome, "detail": detail, "native_session_id": native_session_id,
+            }
+            if terminal_launch_id is not None:
+                payload["terminal_launch_id"] = terminal_launch_id
             event = self._event(
                 EventType.DISPATCHER_PROCESS_OBSERVED,
                 environment_id=environment_id,
                 provider=provider,
                 session_id=session_id,
-                payload={"slot_id": slot_id, "launch_id": launch_id, "return_code": return_code,
-                         "outcome": outcome, "detail": detail, "native_session_id": native_session_id},
+                payload=payload,
             )
             self.continuity._emit_and_materialize([event])
 

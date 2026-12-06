@@ -69,6 +69,19 @@ VERIFIED_CAPABILITIES: dict[str, frozenset[str]] = {
     "claude": frozenset({"reasoning_effort", "additional_directories"}),
 }
 
+PROPOSED_CODEX_TO_AGY_PERMISSION_CONTRACT: dict[str, dict[str, str]] = {
+    "filesystem:workspace-write": {
+        "action": "refuse_without_explicit_authorization",
+        "reason": "AGY CLI only exposes boolean '--sandbox' and has no verified 'workspace-write' filesystem scope.",
+        "proposed_contract": "Require explicit operator authorization for AGY '--sandbox' or destination default mode; never silently drop 'workspace-write'.",
+    },
+    "approval:on-request": {
+        "action": "refuse_without_explicit_authorization",
+        "reason": "AGY CLI has no verified '--ask-for-approval on-request' equivalent.",
+        "proposed_contract": "Retain Codex or require explicit operator-authorized AGY destination settings.",
+    },
+}
+
 VERIFIED_REASONING_EFFORT_DOMAINS: dict[str, frozenset[str]] = {
     "codex": frozenset({"low", "medium", "high", "xhigh"}),
     "agy": frozenset({"low", "medium", "high", "xhigh", "max"}),
@@ -149,7 +162,6 @@ def _unsupported_setting_reason(
             "authorize destination defaults (-D/--accept-destination-defaults) to proceed with destination defaults."
         )
     return f"Non-material source setting {key!r} is unsupported by {destination_provider.upper()} and will be discarded."
-
 
 def _directory_values(settings: Mapping[str, Any], primary: str, fallback: str) -> list[str]:
     raw = settings.get(primary, settings.get(fallback, []))
