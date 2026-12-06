@@ -221,6 +221,8 @@ class ProjectCardAdvisoryResult:
     total_delivered_chars: int
     delivery_prompt: str | None
     advisory_block: str | None = None
+    canonical_repo_path: str | None = None
+    bound_repo_path: str | None = None
 
     def metadata_dict(self) -> dict[str, Any]:
         """Return non-body metadata safe for registry events, receipts, and diagnostics."""

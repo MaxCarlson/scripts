@@ -636,3 +636,281 @@ def test_cli_execution_composes_delivery_prompt_and_respects_mandatory_validatio
     confirmed = [e for e in p3d_events if e["outcome"] == "p3d_card_disclosure_confirmed"][-1]
     assert confirmed["host_reservation_id"] != "codex-native-999"
     assert confirmed["confirmed_native_session_id"] == "codex-native-999"
+
+
+def test_reauth_and_submission_reject_policy_replacement_repo_reassignment_and_revocation(
+    tmp_path: Path, memory_api: dict[str, Any]
+) -> None:
+    repo_a = _init_git_repo(tmp_path / "repo-a")
+    repo_b = _init_git_repo(tmp_path / "repo-b")
+    memory_root = tmp_path / "memory"
+    marker = "REAUTH_SECRET_MARKER"
+    _note_a, repo_a_id = _create_synthetic_card(
+        memory_api, memory_root=memory_root, repo_path=repo_a, project="proj-reauth", secret_marker=marker
+    )
+    _note_b, repo_b_id = _create_synthetic_card(
+        memory_api, memory_root=memory_root, repo_path=repo_b, project="proj-reauth", secret_marker=marker
+    )
+
+    home = tmp_path / "llmd-home"
+    disp, slot_id, launch1, env_id = _setup_slot_and_launch(home, provider="codex", cwd=repo_a)
+    principal = disp.project_card_principal(slot_id=slot_id, provider="codex")
+    policy_1 = HostProjectCardPolicy(
+        policy_id="pol-1",
+        memory_root=memory_root,
+        grants=(
+            HostProjectCardGrant(
+                project="proj-reauth",
+                providers=("codex",),
+                principals=(principal,),
+                repository_ids=(repo_a_id, repo_b_id),
+                worktree_paths=(str(repo_a), str(repo_b)),
+            ),
+        ),
+    )
+    policy_2 = HostProjectCardPolicy(
+        policy_id="pol-2",
+        memory_root=memory_root,
+        grants=policy_1.grants,
+    )
+    disp.project_card_policy = policy_1
+    disp.assign_slot_project(slot_id=slot_id, project="proj-reauth", canonical_repo_path=repo_a, apply=True)
+
+    # 1. Policy replacement during read fails reauthorization (does not reuse stale active_policy)
+    res_pol = disp.prepare_execution_project_card_advisory(
+        slot_id=slot_id,
+        launch_id=launch1,
+        provider="codex",
+        environment_id=env_id,
+        repo_path=repo_a,
+        session_hook=lambda _s: setattr(disp, "project_card_policy", policy_2),
+    )
+    assert not res_pol.applied
+    assert res_pol.status == "revoked"
+    assert "policy_replaced" in res_pol.reason_codes
+    assert marker not in (res_pol.delivery_prompt or "")
+
+    # 2. Same-project repository reassignment during read fails reauthorization
+    disp.mark_launch_failed(launch_id=launch1, detail="reset", apply=True)
+    launch2 = disp.begin_launch(
+        gui="P3D-GUI", name="worker-1", provider="codex", environment_selector=env_id, cwd=str(repo_a), apply=True
+    )["details"]["launch_id"]
+    disp.project_card_policy = policy_1
+    res_repo = disp.prepare_execution_project_card_advisory(
+        slot_id=slot_id,
+        launch_id=launch2,
+        provider="codex",
+        environment_id=env_id,
+        repo_path=repo_a,
+        session_hook=lambda _s: disp.assign_slot_project(
+            slot_id=slot_id, project="proj-reauth", canonical_repo_path=repo_b, apply=True
+        ),
+    )
+    assert not res_repo.applied
+    assert res_repo.status == "revoked"
+    assert "worktree_binding_changed" in res_repo.reason_codes
+    assert marker not in (res_repo.delivery_prompt or "")
+
+    # 3. Authoritative final submission boundary rejects revocation between prepare and submit
+    disp.mark_launch_failed(launch_id=launch2, detail="reset", apply=True)
+    disp.assign_slot_project(slot_id=slot_id, project="proj-reauth", canonical_repo_path=repo_a, apply=True)
+    launch3 = disp.begin_launch(
+        gui="P3D-GUI", name="worker-1", provider="codex", environment_selector=env_id, cwd=str(repo_a), apply=True
+    )["details"]["launch_id"]
+    prepared = disp.prepare_execution_project_card_advisory(
+        slot_id=slot_id,
+        launch_id=launch3,
+        provider="codex",
+        environment_id=env_id,
+        repo_path=repo_a,
+    )
+    assert prepared.applied is True
+
+    # Revoke policy right before submission
+    disp.project_card_policy = None
+    submitted_denied = disp.mark_project_card_submitted(
+        slot_id=slot_id,
+        launch_id=launch3,
+        provider="codex",
+        environment_id=env_id,
+        advisory_result=prepared,
+        repo_path=repo_a,
+    )
+    assert submitted_denied is False
+    events3 = disp._project_card_events_for_launch(launch3)
+    assert events3[-1]["payload"]["outcome"] == "p3d_card_disclosure_omitted"
+    assert events3[-1]["payload"]["status"] == "revoked"
+    assert all(ev["payload"]["outcome"] != "p3d_card_disclosure_submitted" for ev in events3)
+
+    # 4. Valid submission succeeds once and blocks replay
+    disp.mark_launch_failed(launch_id=launch3, detail="reset", apply=True)
+    disp.project_card_policy = policy_1
+    launch4 = disp.begin_launch(
+        gui="P3D-GUI", name="worker-1", provider="codex", environment_selector=env_id, cwd=str(repo_a), apply=True
+    )["details"]["launch_id"]
+    prepared4 = disp.prepare_execution_project_card_advisory(
+        slot_id=slot_id,
+        launch_id=launch4,
+        provider="codex",
+        environment_id=env_id,
+        repo_path=repo_a,
+    )
+    assert prepared4.applied is True
+    assert disp.mark_project_card_submitted(
+        slot_id=slot_id,
+        launch_id=launch4,
+        provider="codex",
+        environment_id=env_id,
+        advisory_result=prepared4,
+        repo_path=repo_a,
+    ) is True
+    assert disp.mark_project_card_submitted(
+        slot_id=slot_id,
+        launch_id=launch4,
+        provider="codex",
+        environment_id=env_id,
+        advisory_result=prepared4,
+        repo_path=repo_a,
+    ) is False
+
+
+def test_cli_agy_native_allocation_omits_card_and_codex_native_alloc_accounts_submission(
+    tmp_path: Path,
+    memory_api: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fake_provider_bin,
+) -> None:
+    from agent_continuity.native_bootstrap import NativeAllocationStatus, NativeSessionAllocation
+
+    repo = _init_git_repo(tmp_path / "repo-native")
+    memory_root = tmp_path / "memory"
+    marker = "NATIVE_ALLOC_CARD_MARKER"
+    _note_id, repo_id = _create_synthetic_card(
+        memory_api, memory_root=memory_root, repo_path=repo, project="proj-native", secret_marker=marker
+    )
+    home = tmp_path / "llmd-home"
+    bridge = _StaticWorkflowBridge("Mandatory workflow prompt.")
+    disp = DispatcherService(home_dir=home, workflow_bridge=bridge)
+    disp.create_gui("NAT-GUI", apply=True)
+    disp.create_slot(gui="NAT-GUI", name="agy-worker", apply=True)
+    disp.create_slot(gui="NAT-GUI", name="codex-worker", apply=True)
+    agy_slot_id = disp.get_slot(gui="NAT-GUI", name="agy-worker")["slot_id"]
+    codex_slot_id = disp.get_slot(gui="NAT-GUI", name="codex-worker")["slot_id"]
+
+    policy = HostProjectCardPolicy(
+        policy_id="pol-native",
+        memory_root=memory_root,
+        grants=(
+            HostProjectCardGrant(
+                project="proj-native",
+                providers=("codex", "agy"),
+                principals=(
+                    disp.project_card_principal(slot_id=agy_slot_id, provider="agy"),
+                    disp.project_card_principal(slot_id=codex_slot_id, provider="codex"),
+                ),
+                repository_ids=(repo_id,),
+            ),
+        ),
+    )
+    disp.assign_slot_project(slot_id=agy_slot_id, project="proj-native", canonical_repo_path=repo, apply=True)
+    disp.assign_slot_project(slot_id=codex_slot_id, project="proj-native", canonical_repo_path=repo, apply=True)
+
+    class _PolicyDispatcher(DispatcherService):
+        def __init__(self, *a, **kw):
+            kw.setdefault("project_card_policy", policy)
+            kw.setdefault("workflow_bridge", bridge)
+            super().__init__(*a, **kw)
+
+    monkeypatch.setenv("PATH", f"{fake_provider_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setattr("agent_continuity.dispatcher_cli.DispatcherService", _PolicyDispatcher)
+    monkeypatch.setattr("agent_continuity.dispatcher_cli._native_allocation_qualification", lambda p: {"provider": p, "qualified": True})
+    monkeypatch.setattr("agent_continuity.dispatcher_cli._run_post_exit_menu", lambda *_a, **_kw: 0)
+
+    # 1. AGY native allocation rejects prompt delivery: optional P3D card is omitted without breaking launch
+    def _fake_alloc_agy(req):
+        return NativeSessionAllocation(
+            provider="agy",
+            status=NativeAllocationStatus.ALLOCATED,
+            native_session_id="agy-native-111",
+            persisted=True,
+            interactively_resumable=True,
+            persistence_evidence={"source": "synthetic"},
+        )
+
+    def _fake_reserved_proc_agy(_disp, _argv, **_kw):
+        on_start = _kw.get("on_provider_startup")
+        if on_start:
+            on_start(4242)
+
+        class _Proc:
+            returncode = 0
+
+        return _Proc()
+
+    monkeypatch.setattr("agent_continuity.native_bootstrap.allocate_native_session", _fake_alloc_agy)
+    monkeypatch.setattr("agent_continuity.dispatcher_cli._run_reserved_provider_process", _fake_reserved_proc_agy)
+
+    rc_agy = dispatcher_cli_main(
+        ["-H", str(home), "start", "-g", "NAT-GUI", "-n", "agy-worker", "-p", "agy", "-C", str(repo), "-N", "--apply"]
+    )
+    assert rc_agy == 0
+    assert disp._rows(
+        "SELECT 1 FROM activity_events WHERE payload_json LIKE '%p3d_card_disclosure_%'"
+    ) == []
+
+    # 2. Codex native allocation delivers advisory prompt and accounts submission + confirmation
+    observed_prompts: list[str | None] = []
+
+    def _fake_alloc_codex(req):
+        return NativeSessionAllocation(
+            provider="codex",
+            status=NativeAllocationStatus.ALLOCATED,
+            native_session_id="codex-native-222",
+            persisted=True,
+            interactively_resumable=True,
+            persistence_evidence={"source": "synthetic"},
+        )
+
+    def _fake_reserved_proc_codex(_disp, argv, **_kw):
+        observed_prompts.append(argv[-1] if argv else None)
+        on_start = _kw.get("on_provider_startup")
+        if on_start:
+            on_start(4343)
+
+        class _Proc:
+            returncode = 0
+
+        return _Proc()
+
+    monkeypatch.setattr("agent_continuity.native_bootstrap.allocate_native_session", _fake_alloc_codex)
+    monkeypatch.setattr("agent_continuity.dispatcher_cli._run_reserved_provider_process", _fake_reserved_proc_codex)
+
+    rc_codex = dispatcher_cli_main(
+        [
+            "-H", str(home), "start", "-g", "NAT-GUI", "-n", "codex-worker", "-p", "codex",
+            "-C", str(repo), "-W", "standard", "-N", "--apply",
+        ]
+    )
+    capsys.readouterr()
+    assert rc_codex == 0
+    assert len(observed_prompts) == 1
+    assert observed_prompts[0] is not None
+    assert "Mandatory workflow prompt." in observed_prompts[0]
+    assert marker in observed_prompts[0]
+
+    events = disp._rows("SELECT payload_json FROM activity_events")
+    assert all(marker not in row["payload_json"] for row in events)
+    p3d_events = [
+        json.loads(row["payload_json"])
+        for row in events
+        if "p3d_card_disclosure_" in row["payload_json"]
+    ]
+    outcomes = [e["outcome"] for e in p3d_events]
+    assert outcomes == [
+        "p3d_card_disclosure_reserved",
+        "p3d_card_disclosure_prepared",
+        "p3d_card_disclosure_submitted",
+        "p3d_card_disclosure_confirmed",
+    ]
+    assert p3d_events[-1]["confirmed_native_session_id"] == "codex-native-222"

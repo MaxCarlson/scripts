@@ -2762,12 +2762,18 @@ def _run_pane_locked(
                 "no partial instruction payload was submitted.",
                 {"resource_ids": limitation_ids},
             )
-    if launch_id and getattr(dispatcher, "project_card_policy", None) is not None:
-        base_delivery_prompt = (
-            workflow_prep.get("delivery_prompt")
-            if workflow_prep and workflow_prep.get("applied") and workflow_prep.get("delivery_prompt")
-            else None
-        )
+    native_allocation_qualification = (
+        _native_allocation_qualification(provider) if launch_id and provider in {"codex", "agy"} else None
+    )
+    base_delivery_prompt = (
+        workflow_prep.get("delivery_prompt")
+        if workflow_prep and workflow_prep.get("applied") and workflow_prep.get("delivery_prompt")
+        else None
+    )
+    project_card_delivery_supported = (
+        provider == "codex" or (provider == "agy" and native_allocation_qualification is None)
+    )
+    if launch_id and getattr(dispatcher, "project_card_policy", None) is not None and project_card_delivery_supported:
         project_card_advisory = dispatcher.prepare_execution_project_card_advisory(
             slot_id=slot_id,
             launch_id=launch_id,
@@ -2777,10 +2783,8 @@ def _run_pane_locked(
             existing_delivery_prompt=base_delivery_prompt,
             one_time_prompt=_ONE_TIME_PROMPT.get(),
             confirmed_native_session_id=session_id,
+            delivery_supported=project_card_delivery_supported,
         )
-    native_allocation_qualification = (
-        _native_allocation_qualification(provider) if launch_id and provider in {"codex", "agy"} else None
-    )
     _startup_progress("environment, executable and Git worktree context resolved")
     try:
         if launch_id and provider == "claude":
@@ -2792,25 +2796,18 @@ def _run_pane_locked(
         elif launch_id and provider in {"codex", "agy"} and native_allocation_qualification is not None:
             from .native_bootstrap import NativeBootstrapRequest, allocate_native_session
 
+            raw_one_time_prompt = _ONE_TIME_PROMPT.get()
             native_workflow_prompt = (
                 project_card_advisory.delivery_prompt
                 if project_card_advisory and project_card_advisory.applied
-                else (
-                    workflow_prep.get("delivery_prompt")
-                    if workflow_prep and workflow_prep.get("applied") and workflow_prep.get("delivery_prompt")
-                    else None
-                )
+                else base_delivery_prompt
             )
-            launch_prompt = _ONE_TIME_PROMPT.get()
+            launch_prompt = raw_one_time_prompt
             if provider == "agy" and (native_workflow_prompt or launch_prompt is not None):
                 raise ContinuityError(
                     ErrorCode.RESUME_UNSUPPORTED,
                     "AGY interactive prompt or instruction delivery is not qualified for native allocation; no session was allocated.",
                 )
-            if provider == "codex" and native_workflow_prompt and launch_prompt is not None:
-                launch_prompt = f"{native_workflow_prompt}\n\n--- One-time launch prompt ---\n{launch_prompt}"
-            elif provider == "codex" and native_workflow_prompt:
-                launch_prompt = native_workflow_prompt
             settings = _safe_launch_settings(provider, native_args, allow_unknown=allow_native_unknown)
             expected_sandbox = settings.get("sandbox") if provider == "codex" else None
             expected_sandbox = {
@@ -2862,6 +2859,24 @@ def _run_pane_locked(
                     "Native allocation did not produce durably qualified persistence evidence; no fallback was attempted.",
                 )
             native_allocation_pending = True
+            if project_card_advisory and project_card_advisory.applied:
+                if not dispatcher.mark_project_card_submitted(
+                    slot_id=slot_id,
+                    launch_id=launch_id,
+                    provider=provider,
+                    environment_id=environment_id,
+                    advisory_result=project_card_advisory,
+                    repo_path=bootstrap_cwd or effective_cwd or cwd,
+                    status="submitted_uncertain",
+                ):
+                    project_card_advisory = None
+                    native_workflow_prompt = base_delivery_prompt
+            if provider == "codex" and native_workflow_prompt and raw_one_time_prompt is not None:
+                launch_prompt = f"{native_workflow_prompt}\n\n--- One-time launch prompt ---\n{raw_one_time_prompt}"
+            elif provider == "codex" and native_workflow_prompt:
+                launch_prompt = native_workflow_prompt
+            else:
+                launch_prompt = raw_one_time_prompt
             if launch_prompt is not None:
                 _ONE_TIME_PROMPT.set(launch_prompt)
             argv = _native_argv(dispatcher, provider, session_id, environment_id=environment_id, cwd=cwd,
@@ -2870,14 +2885,21 @@ def _run_pane_locked(
                 terminal_record["native_session_id"] = session_id
                 terminal_record["native_cwd"] = bootstrap_cwd
         elif launch_id:
+            if project_card_advisory and project_card_advisory.applied:
+                if not dispatcher.mark_project_card_submitted(
+                    slot_id=slot_id,
+                    launch_id=launch_id,
+                    provider=provider,
+                    environment_id=environment_id,
+                    advisory_result=project_card_advisory,
+                    repo_path=bootstrap_cwd or effective_cwd or cwd,
+                    status="submitted_uncertain",
+                ):
+                    project_card_advisory = None
             workflow_prompt = (
                 project_card_advisory.delivery_prompt
                 if project_card_advisory and project_card_advisory.applied
-                else (
-                    workflow_prep.get("delivery_prompt")
-                    if workflow_prep and workflow_prep.get("applied") and workflow_prep.get("delivery_prompt")
-                    else None
-                )
+                else base_delivery_prompt
             )
             bootstrap_argv = _bootstrap_native_argv(
                 dispatcher, provider, environment_id=environment_id, cwd=bootstrap_cwd,
@@ -2893,15 +2915,6 @@ def _run_pane_locked(
                 outcome="bootstrap_attempt_started",
                 detail="Provider bootstrap started; automatic retry is disabled until this launch is resolved.",
             )
-            if project_card_advisory and project_card_advisory.applied:
-                dispatcher.mark_project_card_submitted(
-                    slot_id=slot_id,
-                    launch_id=launch_id,
-                    provider=provider,
-                    environment_id=environment_id,
-                    advisory_result=project_card_advisory,
-                    status="submitted_uncertain",
-                )
             try:
                 _startup_progress("fixed read-only bootstrap started; waiting for exact session capture")
                 bootstrap = _run_provider_with_progress(

@@ -3807,6 +3807,133 @@ class DispatcherService:
         )
         self.continuity._emit_and_materialize([event])
 
+    @staticmethod
+    def _norm_repo_path(path_value: Path | str | None) -> str | None:
+        if path_value is None:
+            return None
+        return os.path.normcase(os.path.normpath(str(path_value)))
+
+    def _validate_project_card_scope_locked(
+        self,
+        *,
+        slot_id: str,
+        launch_id: str,
+        provider: str,
+        environment_id: str,
+        repo_path: Path | str | None,
+        policy: Any = None,
+        expected_project: str | None = None,
+        expected_bound_repo: str | None = None,
+        expected_policy_id: str | None = None,
+        expected_principal_id: str | None = None,
+        require_canonical_repo: Path | None = None,
+    ) -> tuple[dict[str, Any] | None, str | None, tuple[str, ...]]:
+        """Validate live slot, launch, assignment, repo binding, and policy under mutation lock."""
+        from .project_card_host import SUPPORTED_PROJECT_CARD_PROVIDERS, canonicalize_repo_path
+
+        is_reauth = expected_project is not None or expected_policy_id is not None
+        normalized_provider = str(provider or "").strip().casefold()
+        if normalized_provider not in SUPPORTED_PROJECT_CARD_PROVIDERS:
+            return None, "unsupported", ("unsupported_provider_delivery_path",)
+
+        current_policy = policy if policy is not None else self.project_card_policy
+        if current_policy is None:
+            return (
+                None,
+                "revoked" if is_reauth else "unavailable",
+                ("privacy_policy_missing",),
+            )
+        if expected_policy_id is not None and current_policy.policy_id != expected_policy_id:
+            return None, "revoked", ("policy_replaced",)
+
+        principal_id = self.project_card_principal(slot_id=slot_id, provider=normalized_provider)
+        if expected_principal_id is not None and principal_id != expected_principal_id:
+            return None, "revoked", ("principal_changed",)
+
+        slot = self._slot_snapshot_ro(slot_id=slot_id)
+        if not slot or slot.get("state") != "active":
+            return None, "revoked", ("slot_not_active",)
+
+        pending = self._row(
+            "SELECT * FROM dispatcher_pending_launches WHERE launch_id = ? AND slot_id = ?",
+            (launch_id, slot_id),
+        )
+        if (
+            not pending
+            or pending.get("status") != "pending"
+            or pending.get("provider") != normalized_provider
+            or pending.get("environment_id") != environment_id
+        ):
+            return None, "revoked", ("launch_reservation_invalid",)
+
+        assignment = self.get_slot_project_assignment(slot_id)
+        if not assignment or not assignment.get("project"):
+            return (
+                None,
+                "revoked" if is_reauth else "scope_denied",
+                ("project_assignment_missing",),
+            )
+        assigned_project = str(assignment["project"])
+        if expected_project is not None and assigned_project != expected_project:
+            return None, "revoked", ("project_assignment_changed",)
+
+        if require_canonical_repo is not None:
+            canonical_repo = require_canonical_repo
+        else:
+            if repo_path is None:
+                return (
+                    None,
+                    "revoked" if is_reauth else "unavailable",
+                    ("repository_scope_unavailable",),
+                )
+            try:
+                canonical_repo = canonicalize_repo_path(repo_path)
+            except (TypeError, ValueError):
+                return (
+                    None,
+                    "revoked" if is_reauth else "unavailable",
+                    ("repository_scope_unavailable",),
+                )
+
+        bound_repo = assignment.get("canonical_repo_path")
+        if is_reauth and self._norm_repo_path(bound_repo) != self._norm_repo_path(expected_bound_repo):
+            return None, "revoked", ("worktree_binding_changed",)
+        if bound_repo is not None and self._norm_repo_path(bound_repo) != self._norm_repo_path(canonical_repo):
+            return (
+                None,
+                "revoked" if is_reauth else "scope_denied",
+                ("worktree_binding_mismatch",),
+            )
+
+        grant, auth_reasons = current_policy.authorize(
+            project=assigned_project,
+            provider=normalized_provider,
+            principal_id=principal_id,
+            environment_id=environment_id,
+            canonical_repo_path=canonical_repo,
+        )
+        if grant is None:
+            return (
+                None,
+                "revoked" if is_reauth else "scope_denied",
+                auth_reasons or ("authorization_denied",),
+            )
+
+        return (
+            {
+                "policy": current_policy,
+                "policy_id": current_policy.policy_id,
+                "provider": normalized_provider,
+                "principal_id": principal_id,
+                "project": assigned_project,
+                "canonical_repo": canonical_repo,
+                "bound_repo": str(bound_repo) if bound_repo is not None else None,
+                "grant": grant,
+            },
+            None,
+            (),
+        )
+
     def prepare_execution_project_card_advisory(
         self,
         *,
@@ -3821,12 +3948,12 @@ class DispatcherService:
         untrusted_overrides: Mapping[str, Any] | None = None,
         policy: Any = None,
         session_hook: Any = None,
+        delivery_supported: bool = True,
     ) -> Any:
         """Execution-only Stage 1 P3D advisory disclosure downstream of mandatory validation."""
         from .project_card_host import (
             SUPPORTED_PROJECT_CARD_PROVIDERS,
             ProjectCardAdvisoryResult,
-            canonicalize_repo_path,
             compose_delivery_prompt_with_advisory,
             load_memory_project_card_api,
             reject_untrusted_project_card_overrides,
@@ -3881,7 +4008,7 @@ class DispatcherService:
             return _omitted(status="scope_denied", reason_codes=override_reasons)
 
         normalized_provider = str(provider or "").strip().casefold()
-        if normalized_provider not in SUPPORTED_PROJECT_CARD_PROVIDERS:
+        if not delivery_supported or normalized_provider not in SUPPORTED_PROJECT_CARD_PROVIDERS:
             return _omitted(status="unsupported", reason_codes=("unsupported_provider_delivery_path",))
 
         if active_policy is None:
@@ -3896,24 +4023,6 @@ class DispatcherService:
 
         with _mutation_lock(self.home_dir):
             self._sync()
-            slot = self._slot_snapshot_ro(slot_id=slot_id)
-            if not slot or slot.get("state") != "active":
-                return _omitted(status="revoked", reason_codes=("slot_not_active",),
-                                principal_id=principal_id, policy_id=policy_id)
-
-            pending = self._row(
-                "SELECT * FROM dispatcher_pending_launches WHERE launch_id = ? AND slot_id = ?",
-                (launch_id, slot_id),
-            )
-            if (
-                not pending
-                or pending.get("status") != "pending"
-                or pending.get("provider") != normalized_provider
-                or pending.get("environment_id") != environment_id
-            ):
-                return _omitted(status="revoked", reason_codes=("launch_reservation_invalid",),
-                                principal_id=principal_id, policy_id=policy_id)
-
             prior_events = self._project_card_events_for_launch(launch_id)
             if prior_events:
                 return _omitted(
@@ -3936,62 +4045,29 @@ class DispatcherService:
                     policy_id=policy_id,
                 )
 
-            assignment = self.get_slot_project_assignment(slot_id)
-            if not assignment or not assignment.get("project"):
-                return _omitted(
-                    status="scope_denied",
-                    reason_codes=("project_assignment_missing",),
-                    principal_id=principal_id,
-                    policy_id=policy_id,
-                )
-            assigned_project = str(assignment["project"])
-
-            if repo_path is None:
-                return _omitted(
-                    status="unavailable",
-                    reason_codes=("repository_scope_unavailable",),
-                    project=assigned_project,
-                    principal_id=principal_id,
-                    policy_id=policy_id,
-                )
-            try:
-                canonical_repo = canonicalize_repo_path(repo_path)
-            except (TypeError, ValueError):
-                return _omitted(
-                    status="unavailable",
-                    reason_codes=("repository_scope_unavailable",),
-                    project=assigned_project,
-                    principal_id=principal_id,
-                    policy_id=policy_id,
-                )
-            bound_repo = assignment.get("canonical_repo_path")
-            if bound_repo is not None:
-                if os.path.normcase(os.path.normpath(str(bound_repo))) != os.path.normcase(
-                    os.path.normpath(str(canonical_repo))
-                ):
-                    return _omitted(
-                        status="scope_denied",
-                        reason_codes=("worktree_binding_mismatch",),
-                        project=assigned_project,
-                        principal_id=principal_id,
-                        policy_id=policy_id,
-                    )
-
-            grant, auth_reasons = active_policy.authorize(
-                project=assigned_project,
+            scope, deny_status, deny_reasons = self._validate_project_card_scope_locked(
+                slot_id=slot_id,
+                launch_id=launch_id,
                 provider=normalized_provider,
-                principal_id=principal_id,
                 environment_id=environment_id,
-                canonical_repo_path=canonical_repo,
+                repo_path=repo_path,
+                policy=policy,
             )
-            if grant is None:
+            if scope is None:
                 return _omitted(
-                    status="scope_denied",
-                    reason_codes=auth_reasons or ("authorization_denied",),
-                    project=assigned_project,
+                    status=deny_status or "scope_denied",
+                    reason_codes=deny_reasons,
                     principal_id=principal_id,
                     policy_id=policy_id,
                 )
+
+            active_policy = scope["policy"]
+            policy_id = scope["policy_id"]
+            principal_id = scope["principal_id"]
+            assigned_project = scope["project"]
+            canonical_repo = scope["canonical_repo"]
+            bound_repo = scope["bound_repo"]
+            grant = scope["grant"]
 
             # Atomically reserve the single disclosure opportunity BEFORE calling Memory.
             self._emit_project_card_metadata_event(
@@ -4138,31 +4214,21 @@ class DispatcherService:
         # Reauthorize immediately before returning composed advisory for submission.
         with _mutation_lock(self.home_dir):
             self._sync()
-            latest_slot = self._slot_snapshot_ro(slot_id=slot_id)
-            latest_pending = self._row(
-                "SELECT * FROM dispatcher_pending_launches WHERE launch_id = ? AND slot_id = ?",
-                (launch_id, slot_id),
-            )
-            latest_assignment = self.get_slot_project_assignment(slot_id)
-            latest_grant, latest_auth_reasons = active_policy.authorize(
-                project=assigned_project,
+            reauth_scope, reauth_status, reauth_reasons = self._validate_project_card_scope_locked(
+                slot_id=slot_id,
+                launch_id=launch_id,
                 provider=normalized_provider,
-                principal_id=principal_id,
                 environment_id=environment_id,
-                canonical_repo_path=canonical_repo,
+                repo_path=canonical_repo,
+                policy=policy,
+                expected_project=assigned_project,
+                expected_bound_repo=bound_repo,
+                expected_policy_id=policy_id,
+                expected_principal_id=principal_id,
+                require_canonical_repo=canonical_repo,
             )
-            if (
-                not latest_slot
-                or latest_slot.get("state") != "active"
-                or not latest_pending
-                or latest_pending.get("status") != "pending"
-                or latest_pending.get("provider") != normalized_provider
-                or latest_pending.get("environment_id") != environment_id
-                or not latest_assignment
-                or latest_assignment.get("project") != assigned_project
-                or latest_grant is None
-            ):
-                reauth_reasons = latest_auth_reasons or ("reauthorization_failed",)
+            if reauth_scope is None:
+                reasons = reauth_reasons or ("reauthorization_failed",)
                 self._emit_project_card_metadata_event(
                     outcome="p3d_card_disclosure_omitted",
                     slot_id=slot_id,
@@ -4173,12 +4239,12 @@ class DispatcherService:
                     project=assigned_project,
                     principal_id=principal_id,
                     policy_id=policy_id,
-                    status="revoked",
-                    reason_codes=reauth_reasons,
+                    status=reauth_status or "revoked",
+                    reason_codes=reasons,
                 )
                 return _omitted(
-                    status="revoked",
-                    reason_codes=reauth_reasons,
+                    status=reauth_status or "revoked",
+                    reason_codes=reasons,
                     project=assigned_project,
                     principal_id=principal_id,
                     policy_id=policy_id,
@@ -4216,6 +4282,8 @@ class DispatcherService:
             total_delivered_chars=total_chars,
             delivery_prompt=composed_prompt,
             advisory_block=advisory_block,
+            canonical_repo_path=str(canonical_repo),
+            bound_repo_path=bound_repo,
         )
 
     def mark_project_card_submitted(
@@ -4226,26 +4294,117 @@ class DispatcherService:
         provider: str,
         environment_id: str,
         advisory_result: Any = None,
+        repo_path: Path | str | None = None,
+        policy: Any = None,
         status: str = "submitted_uncertain",
-    ) -> None:
-        """Durably record submission attempt before/at provider spawn to block replay."""
+    ) -> bool:
+        """Revalidate exact current authorization and durably record submission before spawn."""
+        if advisory_result is not None and not getattr(advisory_result, "applied", False):
+            return False
+
         with _mutation_lock(self.home_dir):
             self._sync()
+            prior_events = self._project_card_events_for_launch(launch_id)
+            terminal_outcomes = {
+                "p3d_card_disclosure_submitted",
+                "p3d_card_disclosure_confirmed",
+                "p3d_card_disclosure_omitted",
+                "p3d_card_session_closed",
+            }
+            if any(str(ev["payload"].get("outcome") or "") in terminal_outcomes for ev in prior_events):
+                return False
+
+            prepared_payload: dict[str, Any] = {}
+            for ev in reversed(prior_events):
+                if ev["payload"].get("outcome") in {"p3d_card_disclosure_prepared", "p3d_card_disclosure_reserved"}:
+                    prepared_payload = ev["payload"]
+                    break
+
+            expected_project = getattr(advisory_result, "project", None) or prepared_payload.get("project")
+            expected_principal_id = getattr(advisory_result, "principal_id", None) or prepared_payload.get("principal_id")
+            expected_policy_id = getattr(advisory_result, "policy_id", None) or prepared_payload.get("policy_id")
+            confirmed_native_session_id = getattr(advisory_result, "confirmed_native_session_id", None)
+            effective_repo = repo_path or getattr(advisory_result, "canonical_repo_path", None)
+            if effective_repo is None:
+                pending = self._row(
+                    "SELECT cwd FROM dispatcher_pending_launches WHERE launch_id = ? AND slot_id = ?",
+                    (launch_id, slot_id),
+                )
+                if pending and pending.get("cwd"):
+                    effective_repo = pending["cwd"]
+
+            if advisory_result is not None:
+                expected_bound_repo = getattr(advisory_result, "bound_repo_path", None)
+            else:
+                current_assignment = self.get_slot_project_assignment(slot_id)
+                expected_bound_repo = current_assignment.get("canonical_repo_path") if current_assignment else None
+
+            normalized_provider = str(provider or "").strip().casefold()
+            if confirmed_native_session_id and self._has_confirmed_session_disclosure(
+                slot_id=slot_id,
+                provider=normalized_provider,
+                environment_id=environment_id,
+                native_session_id=confirmed_native_session_id,
+            ):
+                self._emit_project_card_metadata_event(
+                    outcome="p3d_card_disclosure_omitted",
+                    slot_id=slot_id,
+                    launch_id=launch_id,
+                    provider=normalized_provider,
+                    environment_id=environment_id,
+                    confirmed_native_session_id=confirmed_native_session_id,
+                    project=expected_project,
+                    principal_id=expected_principal_id,
+                    policy_id=expected_policy_id,
+                    status="budget_exhausted",
+                    reason_codes=("session_disclosure_already_consumed",),
+                )
+                return False
+
+            scope, deny_status, deny_reasons = self._validate_project_card_scope_locked(
+                slot_id=slot_id,
+                launch_id=launch_id,
+                provider=normalized_provider,
+                environment_id=environment_id,
+                repo_path=effective_repo,
+                policy=policy,
+                expected_project=expected_project,
+                expected_bound_repo=expected_bound_repo,
+                expected_policy_id=expected_policy_id,
+                expected_principal_id=expected_principal_id,
+            )
+            if scope is None:
+                self._emit_project_card_metadata_event(
+                    outcome="p3d_card_disclosure_omitted",
+                    slot_id=slot_id,
+                    launch_id=launch_id,
+                    provider=normalized_provider,
+                    environment_id=environment_id,
+                    confirmed_native_session_id=confirmed_native_session_id,
+                    project=expected_project,
+                    principal_id=expected_principal_id,
+                    policy_id=expected_policy_id,
+                    status=deny_status or "revoked",
+                    reason_codes=deny_reasons or ("reauthorization_failed",),
+                )
+                return False
+
             self._emit_project_card_metadata_event(
                 outcome="p3d_card_disclosure_submitted",
                 slot_id=slot_id,
                 launch_id=launch_id,
-                provider=provider,
+                provider=scope["provider"],
                 environment_id=environment_id,
-                confirmed_native_session_id=getattr(advisory_result, "confirmed_native_session_id", None),
-                project=getattr(advisory_result, "project", None),
-                principal_id=getattr(advisory_result, "principal_id", None),
-                policy_id=getattr(advisory_result, "policy_id", None),
+                confirmed_native_session_id=confirmed_native_session_id,
+                project=scope["project"],
+                principal_id=scope["principal_id"],
+                policy_id=scope["policy_id"],
                 status=status,
                 chars_used=getattr(advisory_result, "chars_used", 0),
                 framing_chars=getattr(advisory_result, "framing_chars", 0),
                 total_delivered_chars=getattr(advisory_result, "total_delivered_chars", 0),
             )
+            return True
 
     def confirm_project_card_native_session(
         self,
