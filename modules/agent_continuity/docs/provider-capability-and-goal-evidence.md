@@ -1,0 +1,19 @@
+# Provider Capability & Goal Interface Evidence (D5-01.3 / D5-02 / D4-04)
+
+This document records bounded read-only CLI capability and version evidence observed on `2026-12-06`, together with the current `agent_continuity` workflow and goal interface semantics. No live provider execution, model inference, authentication mutation, or configuration write was performed.
+
+## 1. Installed CLI Versions & Read-Only `--help` Observations
+
+| Provider | Executable & Version | Observed CLI / Runtime Surfaces | Workflow Init (`workflows.py`) | Native Goal / Channels Status |
+| --- | --- | --- | --- | --- |
+| **Codex** | `C:\Users\mcarls\AppData\Roaming\npm\codex.cmd` (`codex-cli 0.174.0`) | `exec`, `review`, `resume`, `fork`, `agents`, `queue --thread <THREAD> --message <TEXT> [--resume] [--remote]`, `app-server` (`daemon`, `proxy`, `--listen stdio://\|unix://\|ws://`, `--ws-auth`), `remote-control`, `--no-daemon`, `--add-dir`, `--worktree`, `-p/--profile`, `-s/--sandbox`, `-a/--ask-for-approval`, `--dangerously-bypass-hook-trust` | `supported` (new-session additive init; never replayed on exact resume) | `unknown` for installed exact-session goal persistence/authority (`codex --help` / `app-server --help` / `queue --help` expose no standalone `goal` subcommand; live trial gated under D5-04/D4-04.6) |
+| **Antigravity (AGY)** | `C:\Users\mcarls\AppData\Local\Microsoft\WinGet\Links\agy.EXE` (`1.5.25`) | `acp` (stdio JSON-RPC, `--add-dir`, `--process-per-session`, `--worker`, `--sandbox`), `conversations` (`list`, `clean`, `compact`), `--conversation`/`-r`/`--resume`, `--continue`/`-c`, `--settings`, `--add-dir`, `--mode` (`accept-edits\|auto\|plan`), `--project`, `--new-project`, `--remote-control` | `supported` for CLI new-session init; native AGY allocation rejects prompt/advisory delivery | `unsupported` / `unknown` via observed CLI (`agy --help` lists no `goal` subcommand; `PreInvocation` hook & ACP remain gated under D2-03.6/D5-04) |
+| **Claude Code** | `C:\Users\mcarls\.local\bin\claude.exe` (`2.1.337 (Claude Code)`) | `--bg`/`--background`, `attach <id\|name>`, `agents [--json] [--all] [--cwd] [--add-dir] [--settings]`, `logs`, `stop\|kill`, `rm`, `respawn`, `--system-prompt[-file]`, `--append-system-prompt[-file]`, `--input-format stream-json`, `--output-format stream-json`, `--bare` | `unsupported` (`prepare_additive_workflow_init` returns `status="unsupported"`, `provider_snapshot_status="unsupported"`) | Native goal `unsupported` (plain-objective/slot `workflow_type` metadata only). No `channel` flag matched in `claude --help` search; targeted channel/supervisor control remains `unverified`/`unsupported` pending D5-03/D5-04 |
+
+## 2. Goal & Slot-Type Semantics (`D4-03.3`, `D4-04`)
+
+- **Distinct concepts:** `slot.workflow_type` (`standard`, `handoff`, `goal`, `hybrid`, or `None`/untyped), active native goal state, task authorization, and independent completion evidence are strictly separate.
+- **No implicit native goal activation:** Setting `workflow_type="goal"` persists slot metadata and selects `workflow.goal` additive workflow instructions for new Codex/AGY CLI sessions only; it never emits `--goal` or starts a native goal or extra turn.
+- **Preservation across lifecycle operations:** `workflow_type` is preserved across `transfer_slot`, `switch`, `restore` (`rebuild_index`), and native-session replacement (`-N`), and can be explicitly cleared with `llmd workflow-type --clear`.
+- **No replay on exact resume:** `prepare_additive_workflow_init(..., is_new_session=False)` returns `status="skipped_resume"` (`reason="resume_never_replays_init"`, `applied=False`, `prompt_submitted=False`).
+- **No competing goal engine:** LLMD does not implement a native goal scheduler or orchestrator; native goal persistence/context survival requires GUI D5 selection and gated live qualification (`D4-04.6`).
