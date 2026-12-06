@@ -1854,21 +1854,42 @@ class DispatcherService:
                  AND json_extract(payload_json, '$.outcome') = 'native_allocation_completed'""",
             (EventType.DISPATCHER_PROCESS_OBSERVED.value, launch["launch_id"]),
         )
+        bootstrap_attempts = self._rows(
+            """SELECT event_id FROM activity_events
+               WHERE event_type = ? AND json_extract(payload_json, '$.launch_id') = ?
+                 AND json_extract(payload_json, '$.outcome') = 'bootstrap_attempt_started'""",
+            (EventType.DISPATCHER_PROCESS_OBSERVED.value, launch["launch_id"]),
+        )
         reserved_ids = {item["native_session_id"] for item in reserved if item["native_session_id"]}
         claim_ids = {item["native_session_id"] for item in claude_claims if item["native_session_id"]}
         reserved_conflict = (len(reserved_ids) > 1
                              or len(reserved_ids) != int((reserved_count or {}).get("event_count", 0)))
         claim_conflict = len(claim_ids) > 1 or len(claim_ids) != len(claude_claims)
-        return {**launch, "captured_session_id": captured[0]["native_session_id"] if len(captured) == 1 else None,
+        captured_id = captured[0]["native_session_id"] if len(captured) == 1 else None
+        reserved_id = next(iter(reserved_ids)) if len(reserved_ids) == 1 else None
+        native_alloc = native_allocations[0] if len(native_allocations) == 1 else None
+        if captured_id:
+            attempt_state = "captured"
+        elif native_alloc and native_alloc.get("persisted") and native_alloc.get("resumable"):
+            attempt_state = "native_allocated"
+        elif launch.get("provider") == "claude" and reserved_id:
+            attempt_state = "claude_reserved_attempted" if claude_claims else "claude_reserved_unattempted"
+        elif bootstrap_attempts or claude_claims or native_allocation_attempts:
+            attempt_state = "spawn_attempted_uncertain"
+        else:
+            attempt_state = "pre_spawn_unattempted"
+        return {**launch, "captured_session_id": captured_id,
                 "captured_session_conflict": len(captured) > 1,
-                "reserved_session_id": next(iter(reserved_ids)) if len(reserved_ids) == 1 else None,
+                "reserved_session_id": reserved_id,
                 "reserved_session_conflict": reserved_conflict,
                 "reserved_effective_cwds": [item.get("effective_cwd") for item in reserved_contexts],
                 "claude_launch_attempted": bool(claude_claims),
                 "claude_launch_claim_conflict": claim_conflict,
+                "bootstrap_attempted": bool(bootstrap_attempts),
+                "attempt_state": attempt_state,
                 "native_allocation_attempted": bool(native_allocation_attempts),
                 "native_allocation_attempt_conflict": len(native_allocation_attempts) > 1,
-                "native_allocation": native_allocations[0] if len(native_allocations) == 1 else None,
+                "native_allocation": native_alloc,
                 "native_allocation_conflict": len(native_allocations) > 1}
 
     def begin_native_allocation(
@@ -2350,6 +2371,112 @@ class DispatcherService:
                 self.continuity._emit_and_materialize([event])
         return {"action": "launch-failed", "applied": apply, "summary": "Marked pending launch as failed.",
                 "details": {"launch_id": launch_id, "status": "failed"}, "events": [event.to_dict()]}
+
+    def cancel_unattempted_launch(
+        self, *, gui: str, name: str, launch_id: str | None = None, apply: bool = False,
+    ) -> dict[str, Any]:
+        """Preview or cancel a pending launch only when proven unattempted before provider spawn."""
+        self._sync()
+        conversation = self._row(
+            "SELECT * FROM dispatcher_gui_conversations WHERE alias_key = ? OR gui_id = ?",
+            (gui.strip().casefold(), gui.strip()),
+        )
+        if conversation is None:
+            raise ContinuityError(ErrorCode.WORKFLOW_NOT_FOUND, f"GUI conversation not found: {gui!r}.")
+        slot = self._row(
+            "SELECT * FROM agent_slots WHERE gui_id = ? AND (slot_id = ? OR name_key = ?)",
+            (conversation["gui_id"], name.strip(), name.strip().casefold()),
+        )
+        if slot is None:
+            raise ContinuityError(ErrorCode.INVALID_INPUT, f"Agent slot not found: {name!r}.")
+
+        def _validate_unattempted() -> tuple[dict[str, Any], dict[str, Any]]:
+            if launch_id is not None:
+                pending = self._row(
+                    "SELECT * FROM dispatcher_pending_launches WHERE launch_id = ? AND slot_id = ?",
+                    (launch_id, slot["slot_id"]),
+                )
+            else:
+                pending = self._row(
+                    """SELECT * FROM dispatcher_pending_launches
+                       WHERE slot_id = ? AND status = 'pending'
+                       ORDER BY requested_at DESC, launch_id DESC LIMIT 1""",
+                    (slot["slot_id"],),
+                )
+            if pending is None or pending["status"] != "pending":
+                raise ContinuityError(ErrorCode.INVALID_INPUT, "No pending launch exists for this agent.")
+            enriched = self._with_captured_bootstrap_id(pending)
+            if (
+                enriched.get("attempt_state") not in {"pre_spawn_unattempted", "claude_reserved_unattempted"}
+                or enriched.get("bootstrap_attempted")
+                or enriched.get("claude_launch_attempted")
+                or enriched.get("native_allocation_attempted")
+                or enriched.get("captured_session_id")
+                or enriched.get("captured_session_conflict")
+                or enriched.get("native_allocation") is not None
+                or enriched.get("native_allocation_conflict")
+            ):
+                raise ContinuityError(
+                    ErrorCode.INVALID_INPUT,
+                    "Cannot cancel pending launch: provider spawn or capture evidence exists. "
+                    "Inspect provider state and use `llmd attach` or `llmd recover`.",
+                )
+            terminal_row = self._row(
+                """SELECT launch_id FROM dispatcher_terminal_launches
+                   WHERE slot_id = ? AND provider = ? AND launch_started_at >= ? LIMIT 1""",
+                (slot["slot_id"], pending["provider"], pending["requested_at"]),
+            )
+            if terminal_row is not None:
+                raise ContinuityError(
+                    ErrorCode.INVALID_INPUT,
+                    "Cannot cancel pending launch: a terminal launch record exists at or after reservation time.",
+                )
+            return pending, enriched
+
+        pending, enriched = _validate_unattempted()
+        detail = (
+            "Canceled proven unattempted pre-spawn reservation via `llmd recover --cancel-unattempted`; "
+            "no provider spawn evidence recorded."
+        )
+        if not apply:
+            return {
+                "action": "recover",
+                "applied": False,
+                "status": "preview",
+                "summary": (
+                    f"Dry-run: would cancel proven unattempted {pending['provider']} reservation "
+                    f"{pending['launch_id']} (no provider spawn evidence recorded)."
+                ),
+                "details": {
+                    "launch_id": pending["launch_id"],
+                    "slot_id": slot["slot_id"],
+                    "provider": pending["provider"],
+                    "attempt_state": enriched["attempt_state"],
+                },
+            }
+        with self._hold_slot_lock(slot["slot_id"]), _mutation_lock(self.home_dir):
+            self._sync()
+            pending_now, enriched_now = _validate_unattempted()
+            event = self._event(
+                EventType.DISPATCHER_LAUNCH_FAILED,
+                environment_id=pending_now["environment_id"],
+                provider=pending_now["provider"],
+                payload={"launch_id": pending_now["launch_id"], "detail": detail},
+            )
+            self.continuity._emit_and_materialize([event])
+        return {
+            "action": "recover",
+            "applied": True,
+            "status": "canceled",
+            "summary": f"Canceled proven unattempted {pending_now['provider']} reservation {pending_now['launch_id']}.",
+            "details": {
+                "launch_id": pending_now["launch_id"],
+                "slot_id": slot["slot_id"],
+                "provider": pending_now["provider"],
+                "attempt_state": enriched_now["attempt_state"],
+            },
+            "events": [event.to_dict()],
+        }
 
     def recover_captured_launch(
         self, *, gui: str, name: str, apply: bool = False, require_stopped: bool = False,

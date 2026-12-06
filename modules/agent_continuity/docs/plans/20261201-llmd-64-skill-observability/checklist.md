@@ -1,0 +1,25 @@
+# LLMD-64 checklist
+
+- [x] Reserve feature number and identify ownership boundaries.
+- [x] Create isolated worktree from current main.
+- [x] Update Dispatcher roadmap with LLMD-64 and LLMD-65 contracts.
+- [x] Define normalized skill identity, revision, evidence, attribution, and coverage types.
+- [x] Implement deterministic event IDs and content-free payload validation.
+- [x] Implement existing `scan_state` cursor API with file-incarnation anchors and replay-safe event publication.
+- [x] Add bounded JSONL scanning and reject unrecognized source schemas without advancing their cursor.
+- [x] Attribute by exact historical activation timestamp; preserve ambiguous/unattributed cases and reconstruct historical GUI/agent identity from events.
+- [x] Implement `llmd skills` list, coverage, sync preview/apply status, and filters.
+- [x] Register and document CLI; bump package and registry versions consistently to 2.6.0.
+- [x] Add tests for positive, negative, replay, malformed input, privacy, historical transfer, and filtering.
+- [x] Preserve native-record historical revision instead of substituting the current packaged digest; qualify only exact matching resource IDs.
+- [x] Record explicit procedure started/succeeded/failed outcomes without inferring failures from `succeeded: false` alone.
+- [x] Survey bounded sanitized metadata from local Codex, Claude, and AGY records; no qualified native skill schema was found, so no provider-specific reader was added.
+- [x] Review the published Agent #6 provider-event contract at `87e05a81ce161974a75071d9ac371281c860114f`.
+- [x] Static-review changed code; focused consumer-boundary qualification: 20 skill/CLI/help/version tests passed.
+- [x] Follow-up provenance and procedure-outcome consumer selection: 24 passed with four workers; see the updated `STATUS.md` receipt.
+- [x] `scripts_help` registry/help selection: 59 passed.
+- [x] Full four-worker `agent_continuity` attempt: 642 passed, 6 failed; four failures reproduced on clean baseline or explained by using the Toolkit interpreter, and two stale candidate assertions were fixed with focused green rerun. Do not treat as a fully green release suite.
+- [x] Reconcile onto `main` `a4067e70` (`2.7.0`) at proposed `2.8.0` and complete full applicable offline qualification (`agent_continuity`: 747 passed; `scripts_help`: 72 passed, 1 skipped; `terminal_launcher`: 79 passed; `import_provenance.verified: true`).
+- [ ] Implement native ingestion only against a verified fixture-backed provider event contract; until then report Codex, AGY, and Claude coverage as unsupported.
+- [x] Review Agent #6 provider-event contract (`87e05a81`), complete task-only diff review, and publish `integration/llmd-64-skill-observability-20261206` for Agent #6 independent review under A1/A2 before `main` merge.
+- [x] Resolve all three Agent #6 review findings (`40fac2ab`): remove unused `SKILL.md.read_bytes()`, stop cursor before malformed declared-schema records with `partial` coverage and replay recovery, and implement single-pass bounded historical identity reconstruction + deterministic `query_page` pagination (`29 passed` focused; `752 passed` full `agent_continuity` suite).

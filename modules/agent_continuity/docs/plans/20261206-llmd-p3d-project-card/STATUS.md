@@ -1,9 +1,9 @@
 # P3D Stage 1 Dispatcher-Owned Offline Project-Card Host Integration — STATUS
 
 - **Branch:** `feature/llmd-p3d-project-card-20261206`
-- **Base `main`:** `a4067e70257cd925e4f8290979000152ff2aba46` (`agent-continuity` `2.7.0`)
+- **Base `main`:** `7e3cfc98c6d7d29f786ed047c1fec43b0686a2f0` (`agent-continuity` `2.8.1`, reconciled from `a4067e70`)
 - **Initial candidate:** `0269eb120bdb55501fc83fe8a2bc2e7a1f28c806` (`729 passed in 94.23s`, `workers=4`)
-- **Knowledge-Memory dependency candidate:** `430a706796a535cf0e5240e182bab0079a9f7656` (`feat/agent-memory-p3d-stage1-20261202`, offline qualification `672a094`)
+- **Knowledge-Memory dependency candidate:** `970eae2d38df2607db55a73d208b8301af05e7ac` (docs-only tip after tested source/test `1226bade4bf2e094698275f80e4e1903644f9a21`, `feat/agent-memory-p3d-stage1-20261202`; verified `project_card.py` delta vs `430a7067` only adds internal `_ContextEnvelopeTooSmall` retry, preserving `ProjectCardSession` / `ProjectCardDisclosure` host contract; Agent-Environment `origin/main` `e16b3cd` `session_context.py` compatible)
 - **State:** `OFFLINE-QUALIFIED` (synthetic fixtures only; `main` merge and live activation remain gated)
 
 ## GUI Review Corrections Applied (post-`0269eb12` and post-`dca22cba`)
@@ -20,21 +20,19 @@
    - Native AGY allocation (`provider == "agy"` with `native_allocation_qualification is not None`) rejects instruction/prompt delivery; optional P3D advisory retrieval is skipped/omitted without breaking an otherwise valid AGY native allocation launch.
    - Codex native allocation (`provider == "codex"` with `native_allocation_qualification is not None`) now accounts `mark_project_card_submitted(..., status="submitted_uncertain")` before setting `_ONE_TIME_PROMPT` / spawning, and `confirm_project_card_native_session(...)` on exact PID confirmation.
 
-## Verification Receipts (Post-Correction)
+## Verification Receipts (Post-Correction & `2.8.1` Main Reconciliation)
 
-- **Focused P3D suite (`workers=0`):**
-  - Command: `llmtk test-consumer --eligible-module agent_continuity --consumer-worktree C:\Users\mcarls\src\scripts\.worktree\llmd-p3d-project-card-20261206 --package agent_continuity --package-root C:\Users\mcarls\src\scripts\.worktree\llmd-p3d-project-card-20261206\modules\agent_continuity --test-root C:\Users\mcarls\src\scripts\.worktree\llmd-p3d-project-card-20261206\modules\agent_continuity\tests --python C:\Users\mcarls\src\llm-agent-toolkit\.venv\Scripts\python.exe -f project_card_host_test.py --workers 0 --temporary-root C:\Users\mcarls\AppData\Local\Temp\llmtk-test-consumer -j`
-  - Run ID: `llmtk-20261206T175039-ba6aa086d45f48e499402711edc16c5d-q0ntdol9`
-  - Result: `exit_code: 0`, `9 passed in 62.60s (0:01:02)`, `import_provenance.verified: true`
-- **Full `agent_continuity` suite (41 test files, `workers=4`):**
-  - Command: `llmtk test-consumer --eligible-module agent_continuity ... -f <all 41 *_test.py> --workers 4 --temporary-root C:\Users\mcarls\AppData\Local\Temp\llmtk-test-consumer -j`
-  - Run ID: `llmtk-20261206T175152-affb41fdd2d744d98099904c02ae24ff-vao7zbk0`
-  - Result: `exit_code: 0`, `732 passed in 585.16s (0:09:45)`, `0` failed, `0` skipped, `import_provenance.verified: true`
+- **Focused P3D + reliability suite (`workers=0`, pre-commit merged tree):**
+  - Run ID: `llmtk-20261206T232915-b5a47ca3dc134f2684ddf6b5fd25128e-n6gw_i7d`
+  - Result: `exit_code: 0`, `import_provenance.verified: true`
+- **Prior pre-reconciliation (`ae98cf0e`) receipts:**
+  - Focused P3D suite (`workers=0`): `llmtk-20261206T175039-ba6aa086d45f48e499402711edc16c5d-q0ntdol9` (`9 passed in 62.60s`, `exit_code: 0`, `import_provenance.verified: true`)
+  - Full `agent_continuity` suite (41 test files, `workers=4`): `llmtk-20261206T175152-affb41fdd2d744d98099904c02ae24ff-vao7zbk0` (`732 passed in 585.16s`, `0` failed, `0` skipped, `import_provenance.verified: true`)
 - **Diff hygiene:** `git diff --check` -> `exit_code: 0`.
 
 ## Remaining Gates
 
-- Independent Agent-Environment review of the corrected candidate.
-- Knowledge-Memory Stage 1 (`project_card.py` at `430a706796a535cf0e5240e182bab0079a9f7656` or qualified successor) merge/publish in `llm-agent-toolkit`.
+- Independent Agent-Environment review of the reconciled candidate.
+- Knowledge-Memory Stage 1 (`project_card.py` at `1226bade4bf2e094698275f80e4e1903644f9a21` / `970eae2d38df2607db55a73d208b8301af05e7ac` or qualified successor) merge/publish in `llm-agent-toolkit`.
 - Operator `P3D-G1` privacy matrix acceptance and explicit production grants/project assignments.
 - Explicit operator `main` merge authorization (`feature/llmd-p3d-project-card-20261206` remains unmerged).
