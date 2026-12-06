@@ -296,16 +296,16 @@ REGISTRY: dict = {
             {
                 "name": "agents (module)",
                 "path": "modules/agent_continuity",
-                "desc": "Manage legacy workflow associations, durable session continuity, and the LLMD messaging inbox",
+                "desc": "Manage legacy workflow associations, durable session continuity, the LLMD messaging inbox, and passive skill evidence",
                 "help_cmd": ["agents", "--help"],
-                "version": "2.7.1",
+                "version": "2.8.0",
             },
             {
                 "name": "llmd / llm-dispatcher (module)",
                 "path": "modules/agent_continuity",
-                "desc": "Manage Codex, AGY, and Claude sessions with portable launch context, profiles, workspace recovery, and a preview-first active-session messaging inbox",
+                "desc": "Manage Codex, AGY, and Claude sessions with portable launch context, session instructions, profiles, passive skill-usage evidence, a preview-first active-session messaging inbox, workspace save/restore, checkpoints, and recovery queue",
                 "help_cmd": ["llmd", "--help"],
-                "version": "2.7.1",
+                "version": "2.8.0",
             },
             {
                 "name": "run_tests.py",

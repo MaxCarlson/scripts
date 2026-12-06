@@ -239,7 +239,7 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
             "Resume named Codex, AGY, and Claude Code sessions associated with local GUI conversation aliases.\n\n"
-            "Primary: start, continue, switch, review, return, save, restore, list, open, history, send, messages.\n"
+            "Primary: start, continue, switch, review, return, save, restore, list, open, history, send, messages, skills.\n"
             "Workspace: checkpoints, queue.\n"
             "Administration: gui, slot, register.\n"
             "Recovery and diagnostics: attach, pending, recover, doctor."
@@ -262,6 +262,34 @@ def build_parser() -> argparse.ArgumentParser:
         "agy-preinvocation-hook",
         help="Handle one AGY PreInvocation message for an exact managed conversation.",
     )
+
+    skills = sub.add_parser("skills", help="Read passive skill-usage evidence and provider coverage.")
+    skills_sub = skills.add_subparsers(dest="skills_action")
+
+    def add_skill_filters(command: argparse.ArgumentParser) -> None:
+        command.add_argument("-H", "--home", default=argparse.SUPPRESS,
+                             help="Override the shared registry directory.")
+        command.add_argument("-g", "--gui", help="Filter by historical GUI alias or immutable ID.")
+        command.add_argument("-n", "--agent", help="Filter by historical agent name or number.")
+        command.add_argument("-p", "--provider", choices=("codex", "agy", "claude"))
+        command.add_argument("-s", "--skill", help="Filter by skill name or canonical resource ID.")
+        command.add_argument("-b", "--since", help="Include evidence at or after this ISO-8601 timestamp.")
+        command.add_argument("-u", "--until", help="Include evidence at or before this ISO-8601 timestamp.")
+        command.add_argument("-G", "--group-by", choices=("gui", "agent", "provider", "skill", "day"))
+        command.add_argument("--limit", type=int, help="Maximum observations to return per page.")
+        command.add_argument("--cursor", help="Opaque pagination cursor returned by a prior --limit query.")
+        command.add_argument("-j", "--json", dest="json_output", action="store_true", default=argparse.SUPPRESS)
+
+    add_skill_filters(skills)
+    skills_list = skills_sub.add_parser("list", help="List matching skill observations.")
+    add_skill_filters(skills_list)
+    skills_coverage = skills_sub.add_parser("coverage", help="Show provider reader support and scan coverage.")
+    skills_coverage.add_argument("-H", "--home", default=argparse.SUPPRESS)
+    skills_coverage.add_argument("-j", "--json", dest="json_output", action="store_true", default=argparse.SUPPRESS)
+    skills_sync = skills_sub.add_parser("sync", help="Preview or explicitly apply passive skill-record ingestion.")
+    skills_sync.add_argument("-H", "--home", default=argparse.SUPPRESS)
+    skills_sync.add_argument("-a", "--apply", action="store_true", help="Apply ingestion (default: preview).")
+    skills_sync.add_argument("-j", "--json", dest="json_output", action="store_true", default=argparse.SUPPRESS)
 
     profile = sub.add_parser("profile", help="Manage persistent, provider-scoped launch profiles.")
     profile_sub = profile.add_subparsers(dest="profile_command")
@@ -5826,6 +5854,10 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
         from .messaging_cli import handle_messaging_command
 
         return handle_messaging_command(args, dispatcher, stream=output_stream)
+    if args.command == "skills":
+        from .skill_observability_cli import handle_skills_command
+
+        return handle_skills_command(args, dispatcher, stream=output_stream)
     prompt = _load_prompt_for_command(args, dispatcher)
     if prompt is not None:
         _LAUNCH_PROMPT.set(prompt)
