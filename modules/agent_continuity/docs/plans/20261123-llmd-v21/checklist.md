@@ -1,5 +1,13 @@
 # LLMD v2.1 Implementation Checklist
 
+## LLMD-66 — Cross-provider switching and destination-policy authorization (2026-12-06)
+
+- [x] Register LLMD-66 and reconcile Rev 1.4 planning records; preserve `2.5.4` version pending release composition.
+- [x] Implement one coherent cross-provider resolution path in `launch_context.py` and `dispatcher_cli.py` (all 6 directed pairs).
+- [x] Add `-D`/`--accept-destination-defaults` (`--destination-defaults`) on `switch` and `start -N`, make interactive option 4 acceptance effective, keep `-d -j` previews non-failing, and pass resolved context without reconstructing discarded settings.
+- [x] Add Codex/provider wrapper-exit detachment safeguard (`detached_still_running`) when `observe_runtime_session` sees a live native process, and document the shared-daemon blocker.
+- [x] Qualify with `tests/provider_switching_test.py` and Toolkit `test-consumer` validation.
+
 ## LLMD-60 native allocation integration and LLMD-62 instructions — 2026-11-27
 
 - [x] Integrate Agent #3 native allocation checkpoints `a095044f` and `91906f3f` without importing unrelated branch changes.
@@ -261,3 +269,40 @@
 - [x] Document exact future Codex disposable-home procedure, expected zero-turn allocation/attach and optional one-turn smoke; keep it unexecuted pending explicit authorization.
 - [ ] Obtain a provider-supported isolated AGY CLI store and a verified pre-turn workspace receipt before live qualification or activation.
 - [ ] Separately authorize and run live provider qualification; keep all production allocation gates closed until evidence is reviewed.
+
+## LLMD-65 active-session messaging foundation
+
+- [x] Verify LLMD-64/65 number availability and record Agent #6 ownership of notification/shared-hook work.
+- [x] Add versioned inbox, recipient snapshots, TTL, deduplication, cancellation, exclusive claims, attempt history, and no-retry uncertainty state.
+- [x] Resolve only exact active managed sessions with complete process identity, terminal-launch evidence, and activation ID/sequence; revalidate against dispatcher state before and immediately after claim.
+- [x] Add guarded Codex app-server request adapter and fake state-machine transport with method-specific acceptance evidence; keep live delivery and native allocation disabled.
+- [x] Add an offline AGY PreInvocation consumer that atomically claims exact recipients and records uncertain until actual consumption is confirmed. Do not edit Agent #6 hook files or take Agent-Environment hook distribution ownership.
+- [x] Add preview-first `llmd send` and `llmd messages`; explicit apply only queues messages; redact body from diagnostics/list/preview.
+- [x] Requalify changed store, exact-recipient, guarded transport, stale-activation, and CLI tests through Toolkit's qualified Windows windowless execution boundary: 32 passed with four workers.
+- [ ] Run the full agent_continuity suite only after reviewing the preserved baseline stream-capture failures; the authorized Toolkit consumer runner currently caps at four workers.
+- [x] Run scoped Ruff on the changed Python files and `git diff --check`.
+- [ ] Review actual Codex app-server owner/session correlation and record native delivery limitations; no live delivery is authorized.
+- [ ] Final review, commit and push the isolated LLMD-65 branch.
+
+## Rev 1.1 D1/D2 integration candidate
+
+- [x] Verify current Rev 1.1 planning inputs and start a clean isolated integration candidate from refreshed main.
+- [x] Integrate the AGY hook descendant once and the reviewed D1 runtime-diagnostics and terminal-invocation correlation corrections.
+- [x] Enforce exact process ownership on claim finalization and pre-injection release; conservatively mark activation changes during transport uncertain.
+- [x] Cover >64 stale activation rows, concurrent claim recovery with uncertain completion, wrong-owner/late finalization, and one atomic claim per AGY consumer call.
+- [x] Focused store/transport/AGY hook qualification: receipt `C:\llmd57\.scratch\llmd-rev11-hardening\llmtk-20261202T072001-a99302c3b6e345e0bfc12b6545ef04d4-53jasbih\evidence.json`, four workers, exit 0.
+- [x] Complete focused D1/D2/CLI selections: 114 passed with four workers; both D1 diagnostic nodes also passed serially.
+- [x] Measure guarded exact-session AGY hook handling at 0.1823 seconds excluding process startup; no provider activity occurred.
+- [x] Verify cwd/worktree provenance via the exact terminal launch ID and authoritative existing terminal launch record.
+- [x] Complete scripts_help (72 passed, 1 environment-dependent skip), terminal_launcher (79 passed), and all 39 agent_continuity files (692 passed, 4 failed), with the managed Toolkit boundary. Ruff, version consistency, registry coverage, import provenance, and diff hygiene were checked.
+- [x] Classify the two additional full-suite failures on both the candidate and clean `origin/main`: workflow launcher test assumes the Toolkit bridge is unavailable, and workspace ownership test times out waiting on its guarded relay. Both exact selectors failed on both trees. The two stream-capture timeout parameter cases remain the previously documented baseline failures; no unchanged rerun was made.
+- [x] Publish only the isolated integration feature branch after final review. Checkpoint `99ebd0870ce31bafb8653fd46f7fde0e98808389` is pushed and independently verified; no main merge, install, hook activation or live provider use.
+
+### Correctness follow-up — 2026-12-02
+
+- [x] Prevent stale activation rows from consuming the slot-query candidate limit; use bounded keyset pages while preserving exact transactional claims.
+- [x] Treat slot polling as the claim operation; document that consumers finalize via its `claim_id` and must not call `claim_recipient` again for that item.
+- [x] Bound live-owner claims by their lease; recover to uncertain without retry and constrain late completion to a conclusive receipt from the exact same owner process.
+- [x] Replace provider-text diagnostic redaction with bounded reason categories; verify multiline and truncated bodies cannot leak.
+- [x] Compare activation ID/sequence between preview and apply and reject stale changes before queue creation.
+- [x] Exercise disposable CLI-to-managed-recipient flow through `GuardedTransport`; scoped store/transport/CLI validation passed 39 tests with four verified workers. Receipt: `C:\llmd57\.scratch\llmd65-hardening\llmtk-20261202T012225-35020241e4ae4936b031a2cf930dd0f5-1uvr0107\evidence.json`.

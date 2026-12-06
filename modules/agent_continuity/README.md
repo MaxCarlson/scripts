@@ -52,7 +52,7 @@ Release review boundaries: persistent profiles are the v2.2.0 slice; workflow ty
 
 ## Portable launch context (LLMD v2.4.0 candidate)
 
-Provider switches and workspace restoration resolve exact repository/worktree observations, effective and explicit working directories, authorized additional directories, runtime identity, workflow and logical agent identity, compatible terminal settings, portable instructions, and destination-scoped provider preferences from saved session/workspace records. Common semantic settings are translated only where the destination adapter has verified support. Previews classify values as preserved, translated, restored, unsupported, or conflicting; missing paths and permission broadening block execution. Raw source-provider arguments are never replayed. Unsupported provider-specific options do not erase unrelated portable context.
+Provider switches and workspace restoration resolve exact repository/worktree observations, effective and explicit working directories, authorized additional directories, runtime identity, workflow and logical agent identity, compatible terminal settings, portable instructions, and destination-scoped provider preferences from saved session/workspace records. Common semantic settings (`reasoning_effort`, `additional_directories`) are translated individually where the destination adapter has verified support; incompatible non-material options (such as Codex `--search` or `--no-alt-screen`, and source `model`/profile) are discarded with diagnostics. Previews classify values as preserved, translated, restored, discarded, unsupported, or conflicting; missing paths and permission broadening block execution. AGY boolean `--sandbox` is never equated to Codex filesystem sandboxing (`--sandbox read-only|workspace-write|danger-full-access`) or approval policies (`--ask-for-approval`), nor to Claude `--permission-mode`. Unsupported material permission differences require explicit destination-defaults authorization (`-D`/`--accept-destination-defaults` / `--destination-defaults` on `switch` and `start -N`, or interactive confirmation in exit-menu option 4) while `-d/--dry-run` previews remain non-failing and report `destination_policy`. Once resolved, preview, authorization, reservation, and execution consume the same context without reconstructing discarded settings. Raw source-provider arguments are never replayed. If a Codex/provider wrapper exits `0` while `observe_runtime_session` still sees the native session process running, LLMD records `detached_still_running`, keeps the slot `active`, and withholds terminal-exit menu transitions.
 
 The qualified six-direction matrix uses guarded Codex, AGY, and Claude substitutes. Resource snapshots retain exact resource IDs, revisions, and byte digests, while workflow content is delivered through session-specific additive initialization where supported. Provider-loaded context, context surviving compaction/resume, and Claude workflow initialization remain unverified or unsupported; inherited Claude workflow initialization is rejected before provider invocation.
 
@@ -63,6 +63,8 @@ The qualified six-direction matrix uses guarded Codex, AGY, and Claude substitut
 The v2.5.3 maintenance candidate validates pending-session cwd and provider settings before applying recovery, then rechecks the exact pending launch, session identity, slot selection, and stopped-process evidence while committing recovery. Inherited workflow resources and custom instruction digests are included in destination previews and checked again during execution; stale or unavailable resources block a new launch before its reservation is created.
 
 The v2.5.4 maintenance candidate binds post-exit lifecycle actions to the exact provider session that ran and exited. It refreshes the slot after bootstrap/exit reconciliation, refuses menu actions if the selected session changed, and carries only invocation-scoped arguments (not injected profile settings) into provider-switch choices. Lifecycle state updates compare the expected native session under registry and slot locks.
+
+The v2.5.5 maintenance update makes `llmd doctor` explain indeterminate runtime observations, including skipped local discovery, absent exact observations, partial process inventories, and unavailable evidence sources. `NOT OBSERVED` explicitly does not establish that a provider session exited. Diagnostic evidence includes only safe component codes and counts.
 
 ```powershell
 llmd start Project Agent -p codex -N -I .\AGENTS.md --instructions-file .\review\rules.md -d
@@ -97,6 +99,7 @@ llmd continue -g AgentImprovement -n AgentClaude
 llmd attach -g AgentImprovement -n AgentPerf -p agy -i <native-session-id>
 llmd attach -g AgentImprovement -n AgentClaude -p claude -i <session-uuid>
 llmd switch -g AgentImprovement -n AgentPerf -p codex
+llmd switch -g AgentImprovement -n AgentPerf -p agy -D
 llmd switch -g AgentImprovement -n AgentPerf -p agy -r
 llmd list -g AgentImprovement
 llmd history -g AgentImprovement -n AgentPerf
@@ -293,3 +296,18 @@ llmd doctor -g "LLM-Dispatcher" -n "shared-python-integration" -j
 llmd recover -g "LLM-Dispatcher" -n "shared-python-integration"
 llmd recover -g "LLM-Dispatcher" -n "shared-python-integration" -a
 ```
+
+## Active-session messaging inbox (LLMD 2.7.0 foundation)
+
+`llmd send` snapshots only currently running, exact managed sessions. It previews without reading the selected message source; `-a/--apply` stores the bounded message (16 KiB UTF-8) in the LLMD inbox. This foundation queues messages only; the CLI does not invoke a provider transport. Broadcast membership is fixed at queue time, and stale sessions are not retargeted.
+
+```powershell
+llmd send -g Research -M "Please report your current status" -d
+llmd send -g Research -n Builder -F .\status.txt -a
+llmd send -G -Q -t 1800 -a
+llmd messages list -j
+llmd messages show <message-id>
+llmd messages cancel <message-id> -a
+```
+
+Message bodies are omitted from previews, JSON listings, and delivery diagnostics. `messages show` explicitly displays content. Cancellation previews by default and affects queued recipients only. Provider transport adapters are experimental guarded components: no live delivery is enabled. Codex requires an injected exact existing app-server owner; AGY requires the separately owned invocation hook; Claude requires preconfigured Channels. No terminal input automation or replacement server is used.

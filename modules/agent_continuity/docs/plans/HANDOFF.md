@@ -2,6 +2,12 @@
 
 ## Active Plan
 
+- [`20261202-llmd-rev11-agy-messaging/`](./20261202-llmd-rev11-agy-messaging/STATUS.md) — Rev 1.1 D1/D2 integration, AGY offline messaging and final candidate qualification (`2.7.0`).
+
+- [`20261202-llmd-58405-runtime-diagnostics/`](./20261202-llmd-58405-runtime-diagnostics/STATUS.md) — runtime process-discovery diagnostics, `terminal_launch_id` correlation, open-terminal-launch vs pending-session separation, designated scratch-root isolation, and `2.6.1`/`2.6.2` integration onto LLMD-66 (`2.6.0`).
+
+- [`20261206-llmd-66-provider-switching/`](./20261206-llmd-66-provider-switching/STATUS.md) — cross-provider launch-context translation, explicit destination-policy authorization (`-D/--accept-destination-defaults`), exit-menu option 4 parity, and Codex detachment safeguard (`LLMD-INC-20261206-01`).
+
 - [`20261201-llmd-v253-lifecycle-preflight/`](./20261201-llmd-v253-lifecycle-preflight/STATUS.md) — reconcile current AGY launch corrections and validate pending-session recovery and inherited workflow resources before state mutation.
 
 - [`20261201-llmd-workflow-resource-reliability/`](./20261201-llmd-workflow-resource-reliability/STATUS.md) — resolve workflow resources from the installed Toolkit bridge runtime, report accurate preflight status, and gate new-session initialization before launch reservation.

@@ -1,3 +1,9 @@
+## LLMD-66 — Cross-provider launch-context translation and explicit destination-policy authorization (2026-12-06)
+
+**Status:** Implemented and offline-qualified on `feature/llmd-provider-switching-20261206` (resolving `LLMD-INC-20261206-01`); detailed plan, status, and checklist live in [`../20261206-llmd-66-provider-switching/STATUS.md`](../20261206-llmd-66-provider-switching/STATUS.md).
+
+**Contract:** Translate compatible settings (`reasoning_effort`, `additional_directories`) individually; discard incompatible non-material options (`search`, `no_alt_screen`, `no_daemon`, `strict_config`, source `model`/profile) with diagnostics; preserve repositories/worktrees, logical identity, workflow, instruction provenance, history, and destination-scoped preferences. Material permission differences (`filesystem`, `approval`, `network`, `agy_terminal_sandbox`, `permission_mode`) are never silently equated across providers (e.g., AGY boolean `--sandbox` vs Codex filesystem sandboxing) and require explicit destination-defaults authorization (`-D`/`--accept-destination-defaults` / `--destination-defaults` on `switch` and `start -N`, or interactive confirmation in exit-menu option 4). Dry-run previews (`-d`/`-d -j`) remain non-failing and report `destination_policy`. Preview, authorization, reservation, and execution consume the same resolved context without reconstructing discarded settings. Wrapper exit `0` while `observe_runtime_session` still sees a live native process records `detached_still_running`, keeps the slot `active`, and withholds terminal-exit transitions.
+
 ## Current feature batch — LLMD-25 / LLMD-48 / LLMD-49 (v2.3.0 candidate)
 
 **Status:** Implementation, release documentation, focused validation, Claude/review tests, help-registry compatibility, and disposable install qualification are complete on `feature/llmd-25-48-49-20261127` at pushed commit `78d9674de7d3edd7a2a0ffc9a7acb689c103ffac`. The comprehensive module run had 8 failures; every failed case passed in a subsequent focused rerun, and the suite was not repeated per instruction. Final Ruff, diff, and version checks pass. The candidate awaits independent GUI review; no main merge has occurred.
@@ -384,3 +390,25 @@ Add mutually exclusive `-Q/--clipboard-prompt`, `-F/--prompt-file`, and `-M/--pr
 All new worktrees provisioned by scripts-owned LLMD functionality live at repository-root `/.worktree/<short-name>` using singular `.worktree`. Add a root ignore rule and exclude this directory from recursive repository discovery. Preserve existing worktrees and do not relocate them during execution. Apply the convention only to LLMD provisioning owned by this repository; do not modify tooling owned by other repositories.
 
 **Acceptance:** Path-planning and discovery tests cover nested repositories, existing active worktrees, singular path spelling, ignore behavior, and exclusion from recursive discovery. No existing worktree is moved and no external repository tooling is changed.
+
+## LLMD-63 — Lifecycle notifications (separately owned)
+
+LLMD-63 is reserved by the active `feature/llmd-63-lifecycle-notifications` branch. Agent #6 owns notifications and shared provider-hook implementation. LLMD-65 must consume a versioned interface from that work and must not edit or duplicate its hook implementation.
+
+## LLMD-64 — Skill-usage observability (deferred)
+
+Record provider-reported skill invocation as bounded, session-correlated lifecycle evidence when a provider supplies a stable event. Keep this read-only and distinct from inferred skill use, model activity, prompt content, and delivery status. Defer implementation until shared hook ownership and provider event contracts are independently qualified.
+
+## LLMD-65 — Active-session messaging and broadcast
+
+Add a durable inbox under the existing LLMD state home. Messages target immutable snapshots of authoritative GUI, slot, environment, provider, runtime, and native-session identities; broadcast recipient sets are frozen when queued. Resolve recipients only from active, managed slots with exact current-session and running-process evidence. Exclude paused, pending, inactive, stale, and ambiguously observed sessions. Apply-time delivery revalidates the full identity and lifecycle state under existing dispatcher ownership locks; provider/session changes never retarget queued messages.
+
+Support bounded message bodies, optional idempotency keys, TTL/expiration, cancellation, exclusive attempt claims, per-attempt outcomes, and explicit `queued`, `delivering`, `delivered`, `acknowledged`, `failed`, and `uncertain` states. Expired/cancelled are terminal queue outcomes. A crash during delivery becomes uncertain and is never automatically retried. Diagnostics expose identities and status but redact message content.
+
+`llmd send` accepts exactly one GUI-scoped target (optionally narrowed to one agent) or all-running-managed target, and exactly one inline `-M`, file `-F`, or clipboard `-Q` body source. It previews by default; `-a/--apply` is required to persist a recipient snapshot. `llmd messages` inspects inbox/history and supports explicit cancellation. Any API that starts a model turn requires a separate explicit idle-turn intent and is out of scope for default delivery.
+
+Use a sidecar SQLite database in the existing LLMD state home rather than altering dispatcher schema v4. This avoids forcing older active wrappers through a schema upgrade while retaining transactional, cross-process claim serialization. The dispatcher registry remains authoritative for recipient identity and liveness.
+
+Codex delivery may use only an already-owned app-server handle; do not launch another server to reach an existing session. AGY messages may be supplied only at an explicitly supported hook boundary; idle sessions do not receive them until an invocation unless a future native push surface is independently qualified. Claude Channels require the channel already to be enabled and authenticated for that running session. The LLMD-65 foundation provides transport interfaces and guarded protocol/state-machine tests; it does not enable live provider delivery or modify shared hooks.
+
+**Acceptance:** Test concurrent broadcast snapshots, duplicate idempotency keys, partial recipient delivery, expiration, cancellation, process crash recovery, exact-session revalidation after provider switch/GUI transfer, unknown liveness, provider-specific uncertain results, redacted diagnostics, and no implicit model-turn initiation. Native adapters must be guarded by exact owner/session correlation. Simulated adapter qualification is reported separately from native-provider qualification.

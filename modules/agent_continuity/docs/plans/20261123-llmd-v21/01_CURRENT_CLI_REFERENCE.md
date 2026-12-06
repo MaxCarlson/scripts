@@ -152,3 +152,10 @@ Listing column widths are allocated from the data in each result. A real 36-char
 ### LLMD-62 session-specific instruction files
 
 New-session `start`, `switch`, and reviewer-session creation accept repeatable `-I/--instructions-file PATH`; `--instruction-file` remains a compatible alias. Relative paths resolve from the effective launch workspace. LLMD records ordered canonical resource identities, paths, and exact-byte digests in the versioned workflow snapshot, so same-basename files remain distinct and legacy schema-v1 single-file snapshots remain readable. `-Y/--replace-instructions` explicitly authorizes replacing changed content when a requested file is present. Missing, changed, unreadable, conflicting, or unsupported resources fail closed before provider invocation. Workflow changes preserve independent custom files. Exact-session resumes never replay initialization instructions, and previews or resume summaries do not expose their contents.
+
+## LLMD-65 messaging inbox (2.6.0 foundation)
+
+- `llmd send -g GUI [-n AGENT] (-M TEXT | -F FILE | -Q) [-t TTL] [-D DEDUPE] [-a] [-j]` previews a fixed snapshot of exact running managed recipients. `-G` selects all running managed agents across active GUIs. It does not read the message source or persist anything without `-a/--apply`.
+- Applying `send` stores a bounded message in the sidecar inbox and reports `queued`; this candidate's CLI does not invoke native provider delivery.
+- `llmd messages [list|show|cancel] [MESSAGE_ID] [-a] [-j]` lists redacted status, shows content only through explicit `show`, and previews cancellation by default. Applying cancellation only affects queued recipient rows.
+- The Codex adapter requires a caller-injected exact app-server thread handle; AGY's `PreInvocation` payload and Claude Channels remain future integration paths. No provider messaging or idle turn is enabled by the CLI.
