@@ -62,5 +62,17 @@
 - [ ] Re-run Ruff on the current Python diff when available in the approved Toolkit environment; Ruff is absent there and no dependency installation is authorized.
 - [x] Full Agent Continuity candidate qualification: 752 passed across 41 files in 271.15s, imports verified, using a clean clone of published commit `4fe18c2e` and short-path external scratch with `core.longpaths=true` scoped to the Toolkit run.
 - [ ] Notifications synthetic E2E and complete suite after Toolkit owner supplies the declared `pyotp` and cross-module dependencies in the approved interpreter.
-- [ ] GUI review and release sequencing approval before main merge.
+- [ ] Agent #3 independent LLMD-63 review and release sequencing before main merge; A1 removes routine GUI review only for releases eligible for Agent #6 independent review.
 - [ ] Separately authorized Windows activation, provider-session restart, persistent Win+N acceptance for all three providers, exact-slot clearing, and rollback validation.
+
+## 2026-12-06 persistent assignment follow-up
+
+- [x] Reverify notification branch and `origin/main` heads using read-only HTTPS refs; both remain at the previously qualified SHAs.
+- [x] Recheck approved Toolkit environment package availability without installing: `pyotp`, `remote_control`, and `scheduler` remain absent.
+- [x] Independently review Agent #3's D4-01 candidate at `cf5dede651ae8dbe9ccff1abc4579dda760bd721`; record a rejection and three source-level findings in `STATUS.md`. Do not modify the D4 candidate or Agent #3-owned planning files.
+- [x] Preserve successful Scripts Help receipt ID `llmtk-20261206T155211-b64661522a5f4b56b691a645633fa6bf-987rzs09` and its `import_provenance.verified` result; document the unresolved invocation-receipt-path limitation and D4's separate collection failure.
+- [ ] Run excluded synthetic E2E and complete Notifications suite only after Toolkit supplies the declared and cross-module dependencies in its approved windowless interpreter.
+- [ ] Obtain approved full static qualification; Ruff is absent from the approved environment.
+- [ ] Receive concrete Agent #3 review findings for LLMD-63, resolve them, and complete independent acceptance/release review.
+- [ ] Coordinate Scripts release version and D3/D4 integration sequencing with Agent #3; no main merge by Agent #6.
+- [ ] Preserve Agent-Environment receipt-managed activation ownership and complete Windows Scheduler/Win+N interactive acceptance only after separate authorization.
