@@ -768,3 +768,183 @@ def test_interactive_exit_menu_historical_reuse_consolidated_informed_prompt(tmp
     assert "approval='on-request'" in out.getvalue()
     assert "Authorization scope:" in out.getvalue()
     assert invoked == [["fake-agy", "agy-prior", "--effort", "high"]]
+
+
+def test_real_runtime_discovery_complete_not_observed_allows_switch_without_lockout(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Real RuntimeDiscovery with COMPLETE empty inventory yields NOT_OBSERVED and permits switching."""
+    from datetime import UTC, datetime
+
+    from agent_continuity.runtime_discovery import ProcessInventory, PsutilProcessEnumerator
+
+    dispatcher, slot, worktree = _seed_slot_with_launch(
+        tmp_path,
+        provider="codex",
+        settings={"sandbox": "workspace-write", "approval_policy": "on-request", "reasoning_effort": "high"},
+        workflow_type=None,
+    )
+    monkeypatch.setattr(
+        PsutilProcessEnumerator, "enumerate_processes",
+        lambda _self: ProcessInventory(
+            records=(),
+            availability=EvidenceAvailability.COMPLETE,
+            captured_at=datetime.now(UTC),
+        ),
+    )
+    invoked: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        invoked.append(list(argv))
+        if "--print" in argv:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({"conversation_id": "agy-real-obs", "status": "SUCCESS", "response": "READY"}),
+                stderr="",
+            )
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(dispatcher_cli, "_native_argv",
+                        lambda _d, provider, session_id, **_kw: [f"fake-{provider}", session_id, *(_kw.get("native_args") or ())])
+    monkeypatch.setattr(dispatcher_cli, "_bootstrap_native_argv",
+                        lambda _d, provider, **_kw: [f"fake-{provider}-bootstrap", "--print", "READY"])
+    monkeypatch.setattr(dispatcher_cli, "_run_provider_process", fake_run)
+    monkeypatch.setattr(dispatcher_cli, "detect_runtime_kind", lambda: "windows")
+
+    out = StringIO()
+    rc = dispatcher_cli._run_pane(
+        dispatcher, slot_id=slot["slot_id"], launch_id=None,
+        input_stream=StringIO("4\n2\ny\ny\n1\n"), output_stream=out,
+    )
+    assert rc == 0
+    assert "LLMD exit summary - normal (exit 0)" in out.getvalue()
+    assert invoked[-1] == ["fake-agy", "agy-real-obs", "--effort", "high"]
+
+
+def test_real_runtime_discovery_partial_blocks_direct_switch_reuse_and_start_new_until_evidenced(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Real RuntimeDiscovery PARTIAL->UNKNOWN persists across restart and blocks switch/reuse/start -N until COMPLETE."""
+    from datetime import UTC, datetime
+
+    from agent_continuity.runtime_discovery import ProcessInventory, PsutilProcessEnumerator
+
+    dispatcher, slot, worktree = _seed_slot_with_launch(
+        tmp_path,
+        provider="codex",
+        session_id="codex-unproven",
+        settings={"sandbox": "workspace-write", "approval_policy": "on-request", "reasoning_effort": "high"},
+        workflow_type=None,
+    )
+    dispatcher.attach_session(
+        gui="Knowledge-Memory", name="memory-core", provider="agy", session_id="agy-hist",
+        cwd=str(worktree), apply=True,
+    )
+    dispatcher.attach_session(
+        gui="Knowledge-Memory", name="memory-core", provider="codex", session_id="codex-unproven",
+        cwd=str(worktree), apply=True,
+    )
+    availability_mode = {"value": EvidenceAvailability.PARTIAL}
+    monkeypatch.setattr(
+        PsutilProcessEnumerator, "enumerate_processes",
+        lambda _self: ProcessInventory(
+            records=(),
+            availability=availability_mode["value"],
+            captured_at=datetime.now(UTC),
+        ),
+    )
+    monkeypatch.setattr(dispatcher_cli, "_native_argv",
+                        lambda _d, provider, session_id, **_kw: [f"fake-{provider}", session_id, *(_kw.get("native_args") or ())])
+    monkeypatch.setattr(dispatcher_cli, "_bootstrap_native_argv",
+                        lambda _d, provider, **_kw: [f"fake-{provider}-bootstrap", "--print", "READY"])
+    monkeypatch.setattr(
+        dispatcher_cli, "_run_provider_process",
+        lambda argv, **kwargs: (
+            SimpleNamespace(returncode=0, stdout=json.dumps({"conversation_id": "agy-unblocked", "status": "SUCCESS", "response": "READY"}), stderr="")
+            if "--print" in argv else SimpleNamespace(returncode=0, stdout="", stderr="")
+        ),
+    )
+    monkeypatch.setattr(dispatcher_cli, "detect_runtime_kind", lambda: "windows")
+
+    out = StringIO()
+    assert dispatcher_cli._run_pane(
+        dispatcher, slot_id=slot["slot_id"], launch_id=None,
+        input_stream=StringIO("4\n1\n"), output_stream=out,
+    ) == 0
+    assert "LLMD exit summary - wrapper_exited_liveness_unknown (exit 0)" in out.getvalue()
+    assert "Refused: cannot complete, deactivate, or switch" in out.getvalue()
+
+    # Simulate fresh process / restart after wrapper locks are released.
+    parser = build_parser()
+    for cmd in (
+        ["-H", str(dispatcher.home_dir), "switch", "-g", "Knowledge-Memory", "-n", "memory-core", "-p", "agy", "-D", "-a"],
+        ["-H", str(dispatcher.home_dir), "switch", "-g", "Knowledge-Memory", "-n", "memory-core", "-p", "agy", "-r", "-D", "-a"],
+        ["-H", str(dispatcher.home_dir), "start", "Knowledge-Memory", "memory-core", "-p", "codex", "-N", "-a"],
+    ):
+        with pytest.raises(ContinuityError, match="termination remains unproven"):
+            dispatch(parser.parse_args(cmd), parser, input_stream=StringIO(), output_stream=StringIO())
+
+    # Once real RuntimeDiscovery achieves COMPLETE inventory with NOT_OBSERVED, switching is unblocked.
+    availability_mode["value"] = EvidenceAvailability.COMPLETE
+    assert dispatch(parser.parse_args([
+        "-H", str(dispatcher.home_dir), "switch",
+        "-g", "Knowledge-Memory", "-n", "memory-core", "-p", "agy", "-D", "-a",
+    ]), parser, input_stream=StringIO(), output_stream=StringIO()) == 0
+    assert dispatcher.get_slot(gui="Knowledge-Memory", name="memory-core")["current"]["native_session_id"] == "agy-unblocked"
+
+
+def test_real_runtime_discovery_positive_detachment_records_detached_and_blocks_switch(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Real RuntimeDiscovery observing a live codex process records detached_still_running and blocks switch."""
+    from datetime import UTC, datetime
+
+    from agent_continuity.runtime_discovery import (
+        ProcessIdentity,
+        ProcessInventory,
+        ProcessRecord,
+        PsutilProcessEnumerator,
+    )
+
+    dispatcher, slot, worktree = _seed_slot_with_launch(
+        tmp_path,
+        provider="codex",
+        session_id="codex-live-bg",
+        workflow_type=None,
+    )
+    monkeypatch.setattr(
+        PsutilProcessEnumerator, "enumerate_processes",
+        lambda _self: ProcessInventory(
+            records=(
+                ProcessRecord(
+                    identity=ProcessIdentity(pid=4242, creation_time_ns=1000),
+                    parent_pid=1,
+                    image_name="codex.exe",
+                    argv=("codex.exe", "resume", "codex-live-bg"),
+                ),
+            ),
+            availability=EvidenceAvailability.COMPLETE,
+            captured_at=datetime.now(UTC),
+        ),
+    )
+    monkeypatch.setattr(dispatcher_cli, "_native_argv", lambda _d, provider, session_id, **_kw: ["fake-codex", session_id])
+    monkeypatch.setattr(
+        dispatcher_cli, "_run_provider_process",
+        lambda argv, **kwargs: SimpleNamespace(returncode=0, stdout="", stderr=""),
+    )
+    monkeypatch.setattr(dispatcher_cli, "detect_runtime_kind", lambda: "windows")
+
+    out = StringIO()
+    rc = dispatcher_cli._run_pane(
+        dispatcher, slot_id=slot["slot_id"], launch_id=None,
+        input_stream=StringIO("2\n"), output_stream=out,
+    )
+    assert rc == 0
+    assert "LLMD exit summary - detached_still_running (exit 0)" in out.getvalue()
+    assert "still running in the background" in out.getvalue()
+    parser = build_parser()
+    with pytest.raises(ContinuityError, match="still running"):
+        dispatch(parser.parse_args([
+            "-H", str(dispatcher.home_dir), "switch",
+            "-g", "Knowledge-Memory", "-n", "memory-core", "-p", "agy", "-D", "-a",
+        ]), parser, input_stream=StringIO(), output_stream=StringIO())

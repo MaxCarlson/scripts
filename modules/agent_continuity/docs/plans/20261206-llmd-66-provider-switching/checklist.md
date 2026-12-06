@@ -9,5 +9,6 @@
 - [x] Add wrapper-exit `detached_still_running` safeguard and document shared-daemon detachment blocker.
 - [x] Verify setting names and value domains (`VERIFIED_REASONING_EFFORT_DOMAINS`, `VERIFIED_SETTING_CONTRACTS`), informed destination-policy disclosure, `portable_context_resolved=True` directory/roundtrip invariants, `unclassified_permission` classification, and `f6d3e6f9` reconciliation delta.
 - [x] Consolidate `_switch_after_exit` informed authorization across invocation and persisted settings, preserve compatible `-C` overrides, and block unsafe `[2]-[6]` menu transitions on unproven Codex termination (`UNKNOWN`/`AMBIGUOUS`/unavailable).
-- [x] Add guarded regression suite `tests/provider_switching_test.py` and run Toolkit `test-consumer` qualification (212 passed).
+- [x] Align `_is_sufficiently_evidenced_termination` with real `RuntimeDiscovery` observer semantics (`NOT_OBSERVED`/`EXITED` + `COMPLETE`), prevent direct `switch`/`switch -r`/`start -N` circumvention via `_guard_unproven_session_termination`, and reconcile `_finish_terminal_launch`/`record_process_observation`/`emit_exit_summary` ordering.
+- [x] Add guarded regression suite `tests/provider_switching_test.py` (including real `RuntimeDiscovery` `PsutilProcessEnumerator` fixtures) and run Toolkit `test-consumer` qualification (215 passed).
 - [x] Update `README.md`, `20261123-llmd-v21` register, `HANDOFF.md`, and `STATUS.md`.

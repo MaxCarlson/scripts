@@ -3322,12 +3322,6 @@ def _run_pane_locked(
             )
     _finish_terminal_launch(dispatcher, terminal_record, exit_code=result.returncode,
                             status="exited" if result.returncode == 0 else "abnormal_exit")
-    emit_exit_summary(
-        "normal" if result.returncode == 0 else "abnormal",
-        result.returncode,
-        resume_available=(not reservation_consumed or reservation_startup_confirmed)
-        and (not native_allocation_pending or native_allocation_startup_confirmed),
-    )
     claude_launch_outcome_recorded = False
     claude_reconcile: dict[str, Any] | None = None
     if provider == "claude" and launch_id and result.returncode == 0:
@@ -3349,6 +3343,7 @@ def _run_pane_locked(
         )
         if claude_reconcile["status"] in {"resolved", "already_resolved"}:
             if result.returncode == 0 and not claude_reconcile.get("transcript_observed"):
+                emit_exit_summary("normal", result.returncode, resume_available=False)
                 print(
                     f"No exact Claude transcript was observed for {session_id} at exit; "
                     "association remains unverified for resume.",
@@ -3364,6 +3359,11 @@ def _run_pane_locked(
                 launch_identity = (provider, environment_id, session_id)
                 launch_id = None
         elif claude_reconcile["status"] == "pending_no_transcript":
+            emit_exit_summary(
+                "normal" if result.returncode == 0 else "abnormal",
+                result.returncode,
+                resume_available=False,
+            )
             print(
                 f"No exact Claude transcript was present for reserved UUID {session_id} at exit; "
                 "the launch remains pending for exact-ID recovery and will not be relaunched.",
@@ -3373,7 +3373,7 @@ def _run_pane_locked(
     still_running_after_wrapper_exit = False
     unknown_liveness_after_wrapper_exit = False
     if result.returncode == 0 and session_id and not claude_launch_outcome_recorded:
-        from .runtime_discovery import EvidenceAvailability, ProcessLiveness
+        from .runtime_discovery import ProcessLiveness
 
         try:
             post_exit_observation = dispatcher.observe_runtime_session(provider, environment_id, session_id)
@@ -3384,21 +3384,8 @@ def _run_pane_locked(
             or getattr(post_exit_observation, "known_process_liveness", None) is ProcessLiveness.RUNNING
         ):
             still_running_after_wrapper_exit = True
-        elif provider == "codex":
-            liveness = getattr(post_exit_observation, "process_liveness", None)
-            availability = getattr(post_exit_observation, "process_availability", None)
-            has_conflict = bool(
-                getattr(post_exit_observation, "identity_conflict", False)
-                or getattr(post_exit_observation, "evidence_conflict", False)
-            )
-            evidenced_exit = (
-                post_exit_observation is not None
-                and liveness is ProcessLiveness.EXITED
-                and availability is EvidenceAvailability.COMPLETE
-                and not has_conflict
-            )
-            if not evidenced_exit:
-                unknown_liveness_after_wrapper_exit = True
+        elif provider == "codex" and not _is_sufficiently_evidenced_termination(post_exit_observation):
+            unknown_liveness_after_wrapper_exit = True
     if not claude_launch_outcome_recorded:
         exit_outcome = (
             "detached_still_running" if still_running_after_wrapper_exit
@@ -3428,6 +3415,23 @@ def _run_pane_locked(
         except ContinuityError as exc:
             raise ContinuityError(ErrorCode.METADATA_INACCESSIBLE,
                 f"{provider} process exited with code {result.returncode}, but LLMD could not record the result. Do not relaunch blindly; run `llmd doctor` and inspect provider state.") from exc
+    summary_outcome = (
+        "detached_still_running" if still_running_after_wrapper_exit
+        else (
+            "wrapper_exited_liveness_unknown" if unknown_liveness_after_wrapper_exit
+            else ("normal" if result.returncode == 0 else "abnormal")
+        )
+    )
+    emit_exit_summary(
+        summary_outcome,
+        result.returncode,
+        resume_available=(
+            not still_running_after_wrapper_exit
+            and not unknown_liveness_after_wrapper_exit
+            and (not reservation_consumed or reservation_startup_confirmed)
+            and (not native_allocation_pending or native_allocation_startup_confirmed)
+        ),
+    )
     if still_running_after_wrapper_exit:
         print(
             f"{provider.upper()} wrapper exited 0, but session {session_id} is still running in the background; "
@@ -4362,6 +4366,67 @@ def _collect_runtime_observations(
         return dispatcher.observe_runtime_sessions(valid)
     except Exception:
         return {}
+
+
+def _is_sufficiently_evidenced_termination(observation: Any) -> bool:
+    """Return True only when complete, unconflicted runtime observation shows no live process."""
+    from .runtime_discovery import EvidenceAvailability, ProcessLiveness
+
+    if observation is None:
+        return False
+    liveness = getattr(observation, "process_liveness", None)
+    availability = getattr(observation, "process_availability", None)
+    has_conflict = bool(
+        getattr(observation, "identity_conflict", False)
+        or getattr(observation, "evidence_conflict", False)
+    )
+    return (
+        liveness in {ProcessLiveness.EXITED, ProcessLiveness.NOT_OBSERVED}
+        and availability is EvidenceAvailability.COMPLETE
+        and not has_conflict
+    )
+
+
+def _guard_unproven_session_termination(
+    dispatcher: DispatcherService,
+    current_identity: tuple[str, str, str] | None,
+) -> None:
+    """Prevent switch/start -N from bypassing unproven termination or live detachment."""
+    if not current_identity:
+        return
+    from .runtime_discovery import ProcessLiveness
+
+    try:
+        observation = dispatcher.observe_runtime_session(*current_identity)
+    except Exception:
+        observation = None
+    if observation is not None and (
+        getattr(observation, "process_liveness", None) is ProcessLiveness.RUNNING
+        or getattr(observation, "known_process_liveness", None) is ProcessLiveness.RUNNING
+    ):
+        raise ContinuityError(
+            ErrorCode.INVALID_INPUT,
+            f"Current {current_identity[0].upper()} session {current_identity[2]} is still running; session selection cannot change.",
+        )
+    rows = dispatcher._rows(
+        """SELECT payload_json FROM activity_events
+           WHERE event_type = 'dispatcher.process_observed'
+             AND provider = ? AND environment_id = ? AND native_session_id = ?
+           ORDER BY rowid DESC LIMIT 1""",
+        current_identity,
+    )
+    if not rows:
+        return
+    try:
+        payload = json.loads(rows[0]["payload_json"])
+    except (TypeError, ValueError, KeyError):
+        return
+    outcome = payload.get("outcome")
+    if outcome in {"detached_still_running", "wrapper_exited_liveness_unknown"} and not _is_sufficiently_evidenced_termination(observation):
+        raise ContinuityError(
+            ErrorCode.INVALID_INPUT,
+            f"Cannot replace {current_identity[0].upper()} session {current_identity[2]} while native-task termination remains unproven (last observation: {outcome}).",
+        )
 
 
 def _guard_current_session_change(
@@ -5802,6 +5867,7 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
             target_identity = (old["provider"], old["environment_id"], old["native_session_id"])
             if args.apply:
                 _guard_current_session_change(dispatcher, expected_current, target_identity)
+                _guard_unproven_session_termination(dispatcher, expected_current)
             if args.cwd:
                 _validate_cwd_override(dispatcher, old["environment_id"], args.cwd)
             resolved_native_args, portable_cwd, portable_snapshot, portability_preview = _portable_invocation(
@@ -5827,6 +5893,7 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
                     _render_launch_preview(preview, output_stream)
                     return 0
             if args.apply:
+                _guard_unproven_session_termination(dispatcher, expected_current)
                 _raise_material_portability_conflicts(portability_preview)
                 if _session_in_use(dispatcher, *target_identity):
                     raise ContinuityError(ErrorCode.INVALID_INPUT, "Requested session is already in use.")
@@ -5891,6 +5958,7 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
                 source_slot_id=current_slot["slot_id"], expected_source=expected_current,
             )
             if args.apply:
+                _guard_unproven_session_termination(dispatcher, expected_current)
                 _raise_material_portability_conflicts(portability_preview)
                 _require_instruction_preview_ready(new_preview)
                 if native_args or "session_instructions" in new_preview:
@@ -6311,6 +6379,8 @@ def _start(
     if args.apply and (native_args or "session_instructions" in new_preview):
         _render_launch_preview(new_preview, output_stream)
 
+    if args.apply and expected_current:
+        _guard_unproven_session_termination(dispatcher, expected_current)
     _startup_progress("reserving the pending launch under the registry lock")
     result = dispatcher.prepare_start(
         gui=args.gui,
