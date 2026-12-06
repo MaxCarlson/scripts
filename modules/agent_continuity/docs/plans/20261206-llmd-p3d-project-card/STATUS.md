@@ -22,13 +22,17 @@
 
 ## Verification Receipts (Post-Correction & `2.8.1` Main Reconciliation)
 
+- **Full `agent_continuity` suite on reconciled clean commit `983e69b7` (44 test files, `workers=4`):**
+  - Run ID: `llmtk-20261206T233208-74e26c7adf974296966aed674de82855-nuimc4ur`
+  - Result: `786 passed in 107.83s (0:01:47)`, `0` failed, `0` skipped, `exit_code: 0`, `import_provenance.verified: true`
+- **Independent A1 review of `983e69b7` (`794c2982`):** `APPROVED` (no blocking findings).
 - **Focused P3D + reliability suite (`workers=0`, pre-commit merged tree):**
   - Run ID: `llmtk-20261206T232915-b5a47ca3dc134f2684ddf6b5fd25128e-n6gw_i7d`
   - Result: `exit_code: 0`, `import_provenance.verified: true`
 - **Prior pre-reconciliation (`ae98cf0e`) receipts:**
   - Focused P3D suite (`workers=0`): `llmtk-20261206T175039-ba6aa086d45f48e499402711edc16c5d-q0ntdol9` (`9 passed in 62.60s`, `exit_code: 0`, `import_provenance.verified: true`)
   - Full `agent_continuity` suite (41 test files, `workers=4`): `llmtk-20261206T175152-affb41fdd2d744d98099904c02ae24ff-vao7zbk0` (`732 passed in 585.16s`, `0` failed, `0` skipped, `import_provenance.verified: true`)
-- **Diff hygiene:** `git diff --check` -> `exit_code: 0`.
+- **Diff hygiene:** `git diff --check main..983e69b7` -> `exit_code: 0`.
 
 ## Remaining Gates
 
