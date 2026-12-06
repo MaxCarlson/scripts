@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict
 from unittest.mock import MagicMock
@@ -524,8 +525,11 @@ def test_observer_bounds_transport_and_rejects_arbitrary_paths() -> None:
 def test_prune_old_rc_observations(storage: StorageEngine) -> None:
     """Observations are pruned based on age and maximum record limits."""
     # Seed 5 observations
+    timestamps = []
+    base_time = datetime.now(timezone.utc) - timedelta(days=5)
     for i in range(5):
-        ts = f"2026-11-0{i+1}T12:00:00Z"
+        ts = (base_time + timedelta(days=i)).isoformat().replace("+00:00", "Z")
+        timestamps.append(ts)
         storage.save_rc_observation({
             "observed_at": ts,
             "status": "available",
@@ -542,7 +546,7 @@ def test_prune_old_rc_observations(storage: StorageEngine) -> None:
     # Latest record is still preserved
     latest = storage.get_latest_rc_observation()
     assert latest is not None
-    assert latest["observed_at"] == "2026-11-05T12:00:00Z"
+    assert latest["observed_at"] == timestamps[-1]
 
 
 def test_coordinator_task_management_dry_run() -> None:

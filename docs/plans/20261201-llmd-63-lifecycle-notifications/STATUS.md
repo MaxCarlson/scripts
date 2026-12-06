@@ -2,7 +2,7 @@
 
 ## Current state
 
-Implementation and deployment preparation are in progress on `feature/llmd-63-lifecycle-notifications` in `C:\Users\mcarls\.codex\worktrees\7b8a\scripts`. The original published candidate at `87e05a81ce161974a75071d9ac371281c860114f` was reconciled with `origin/main` at `7959e8b8ea824b909a6b10c7ddd5f41e10c3ea23` by merge commit `807af36e821f8931a70d8a012ee9b83e46d29618`; the incoming main change touched only `.gitignore` and unrelated `snips` code. The candidate remains offline-only and not production-qualified.
+Implementation and deployment preparation are in progress on `feature/llmd-63-lifecycle-notifications` in `C:\Users\mcarls\.codex\worktrees\7b8a\scripts`. The candidate now includes released `origin/main` `a4067e70257cd925e4f8290979000152ff2aba46` (LLMD 2.7.0), merged as `697be37e96ca080d28466f59be6d8bf6086d3958`. It preserves the released messaging, provider-switching, launch-correlation and validation changes. The notification candidate remains offline-only; production activation and GUI acceptance have not occurred.
 
 ## 2026-12-02 lifecycle correction
 
@@ -84,8 +84,60 @@ Before receiving the replacement instruction, two direct `python -m pytest` atte
 
 ## Next actions
 
-1. Complete whole-module notifications qualification in the approved Toolkit boundary with declared `pyotp` and its dependent `remote_control`/`scheduler` packages available; no installation is authorized in this assignment.
-2. Let Toolkit's owner repair/qualify child stdout capture and pane-run behavior, then rerun the full Agent Continuity suite. Do not repeat the unchanged failing run or weaken consumer tests.
+1. Have the Toolkit owner provide the declared `pyotp` and cross-module dependencies in the approved validation environment; rerun the excluded synthetic Notifications E2E file and then the complete suite.
+2. Have the Toolkit owner diagnose Git staging/initialization failures in disposable Windows test repositories. Re-run the 31 continuity failures only after that validation boundary is repaired/qualified; do not change provider-switch or Git contracts to suppress them.
 3. Agent-Environment must implement the documented receipt-managed hook fragment preview/apply/rollback for Codex, AGY and Claude. Before activation, confirm AGY's installed version from authoritative package metadata and validate hook executable, registry, token and loopback access in each provider trust/sandbox context.
 4. Native Task Scheduler registration/runtime and interactive Notification Center behavior remain unqualified. With separate activation authorization, follow the reversible preview sequence in `agent-lifecycle-notifications.md`, restart provider sessions after trusting updated hooks, then confirm persistent items for all three providers, exact-slot clearing on resume, and owned-component rollback.
 5. Keep the candidate labeled offline-only until the missing suite and interactive acceptance gates pass. No managed hooks, broker task, helper task, outbox task, shortcut, production token, registry mutation or toast delivery has been applied.
+
+## 2026-12-06 LLMD 2.7.0 reconciliation and qualification
+
+- Merged `origin/main` `a4067e70257cd925e4f8290979000152ff2aba46` into this feature branch. Merge commit `697be37e96ca080d28466f59be6d8bf6086d3958` has current main as its second parent. Resolved the three package-version conflicts to `agent-continuity==2.7.0` in `pyproject.toml`, `__version__`, and its version test. Scripts Help registry metadata is 2.7.0 from main; Notifications remains 1.0.0. Accepted Agent #3 messaging changes are present from main; LLMD-63 remains an observational hook and does not combine or duplicate LLMD-65 injection.
+- Approved Toolkit environment: Toolkit `e86b4f59108b6808a940f3010fde0a5c8770f531`, Python `3.12.10`, pytest `9.2.0`, serial workers `0`. Its checkout has unrelated untracked files and was not modified. `pyotp` is absent from that interpreter; it is declared by `notifications[dev]` as `pyotp>=2.9.0`. The excluded `test_phase09_synthetic_e2e.py` also imports `remote_control` and `scheduler`. No dependency was installed.
+- Ruff is also absent from the approved Toolkit interpreter. Ruff checks from the prior feature candidate remain evidence for unchanged implementation sources; the current modified test fixture was imported and executed by pytest. No lint dependency was installed or run from the out-of-boundary Scripts environment.
+- Impacted continuity/lifecycle files (`claude_provider_test.py`, `installer_test.py`, `lifecycle_notifications_test.py`, `m2_review_regression_test.py`, `mixed_version_recovery_test.py`): run `llmtk-20261206T155318-2be7219e7d8d4238bbc8187d6230e434-y52869hy`, 127 passed in 98.43s, imports verified.
+- Notifications runnable selection: all 23 `test_*.py` files except `test_phase09_synthetic_e2e.py`. Final run `llmtk-20261206T155040-24cd7c55f8b04904bd71819b047a859f-qnhl5hgx`: 239 passed, 1 skipped in 75.20s, imports verified. The first run found a calendar-stale fixture in `test_prune_old_rc_observations`: November 1–5, 2026 timestamps exceeded the 30-day cutoff on Dec 6. Changed only test timestamps to derive from current UTC; exact node run `llmtk-20261206T155025-6633484e692142f39621a334771e8b9c-iaa_v2b3` passed. Production retention behavior was not changed.
+- Scripts Help full four-file selection: run `llmtk-20261206T155211-b64661522a5f4b56b691a645633fa6bf-987rzs09`, 72 passed, 1 skipped in 24.11s, imports verified. `pwsh_integration_test.py` skipped because adjacent `W11-powershell` is absent.
+- Full reconciled Agent Continuity selection: run `llmtk-20261206T155536-be9df629d3df44829bd5e35e14527af7-jyl1ujlg`, 41 `*_test.py` files, 720 passed, 1 skipped, 31 failed in 959.39s, imports verified. Exact failures are recorded immediately below.
+- Exact failing node IDs from that run:
+  - `dispatcher_cli_test.py::test_scratch_policy_containment_import_provenance_and_runtime_boundaries`
+  - `dispatcher_launch_test.py::test_cross_provider_execution_preserves_portable_context_and_destination_preferences[codex-agy]`
+  - `dispatcher_launch_test.py::test_cross_provider_execution_preserves_portable_context_and_destination_preferences[agy-codex]`
+  - `dispatcher_launch_test.py::test_cross_provider_execution_preserves_portable_context_and_destination_preferences[codex-claude]`
+  - `dispatcher_launch_test.py::test_cross_provider_execution_preserves_portable_context_and_destination_preferences[claude-codex]`
+  - `dispatcher_launch_test.py::test_cross_provider_execution_preserves_portable_context_and_destination_preferences[agy-claude]`
+  - `dispatcher_launch_test.py::test_cross_provider_execution_preserves_portable_context_and_destination_preferences[claude-agy]`
+  - `git_launch_context_test.py::test_git_launch_context_matches_independent_queries_for_attached_and_detached_heads`
+  - `git_launch_context_test.py::test_git_launch_context_distinguishes_linked_worktree_commit_and_root`
+  - `git_launch_context_test.py::test_git_launch_context_unborn_repository_reports_branch_but_no_commit`
+  - `git_launch_context_test.py::test_cli_start_preview_reports_independent_commit_and_portable_context`
+  - `git_launch_context_test.py::test_provider_switch_preview_drops_malformed_historical_commit_without_rewriting_event`
+  - `provider_switching_test.py::test_incident_codex_to_agy_direct_switch_preview_refusal_and_authorized_execution`
+  - `provider_switching_test.py::test_incident_interactive_exit_menu_option_four_accepts_destination_defaults_and_cancels_safely`
+  - `provider_switching_test.py::test_all_six_directed_provider_pairs_require_authorization_and_translate_cleanly[codex-agy-source_settings0-expected_material_keys0---effort]`
+  - `provider_switching_test.py::test_all_six_directed_provider_pairs_require_authorization_and_translate_cleanly[codex-claude-source_settings1-expected_material_keys1---effort]`
+  - `provider_switching_test.py::test_all_six_directed_provider_pairs_require_authorization_and_translate_cleanly[agy-codex-source_settings2-expected_material_keys2-model_reasoning_effort=high]`
+  - `provider_switching_test.py::test_all_six_directed_provider_pairs_require_authorization_and_translate_cleanly[agy-claude-source_settings3-expected_material_keys3---effort]`
+  - `provider_switching_test.py::test_all_six_directed_provider_pairs_require_authorization_and_translate_cleanly[claude-codex-source_settings4-expected_material_keys4-model_reasoning_effort=high]`
+  - `provider_switching_test.py::test_all_six_directed_provider_pairs_require_authorization_and_translate_cleanly[claude-agy-source_settings5-expected_material_keys5---effort]`
+  - `provider_switching_test.py::test_codex_client_detachment_keeps_slot_active_and_withholds_exit_menu`
+  - `provider_switching_test.py::test_reused_historical_session_switch_preview_refusal_and_authorized_execution`
+  - `provider_switching_test.py::test_direct_and_interactive_provider_switch_produce_identical_argv_and_context`
+  - `provider_switching_test.py::test_switch_restart_recovery_preserves_pending_launch_and_blocks_duplicate_launch`
+  - `provider_switching_test.py::test_informed_destination_policy_and_no_non_material_reconstruction_across_roundtrip`
+  - `provider_switching_test.py::test_unclassified_config_and_unknown_options_are_material_not_harmless`
+  - `provider_switching_test.py::test_codex_unknown_liveness_on_exit_zero_is_explicitly_classified`
+  - `provider_switching_test.py::test_interactive_exit_menu_historical_reuse_consolidated_informed_prompt`
+  - `provider_switching_test.py::test_real_runtime_discovery_complete_not_observed_allows_switch_without_lockout`
+  - `provider_switching_test.py::test_real_runtime_discovery_partial_blocks_direct_switch_reuse_and_start_new_until_evidenced`
+  - `provider_switching_test.py::test_real_runtime_discovery_positive_detachment_records_detached_and_blocks_switch`
+- Four representative failed nodes rerun with identical selectors on exact main `a4067e70257cd925e4f8290979000152ff2aba46`, same Toolkit runner/interpreter/workers: `llmtk-20261206T161328-e2afa4dec1534ea0a55c83f0a0e33d11-ogey93jm`. All four failed there too (scratch-policy Git setup, one cross-provider launch, one provider-switch pair, attached/detached Git context). Tracebacks end at Git writes in disposable test repositories (`git add .../tracked.txt`, exit 128); the full candidate output also shows `git init` exit 128. These four failures are confirmed on both main and candidate under this environment. The remaining 27 failures cluster in Git-context/provider-switching tests but are not individually baseline-matched; classify them as suspected environment-induced, not confirmed. Do not weaken provider-switch or Git contracts.
+- The user-supplied main baseline is 723 managed continuity passes, but its receipt is not present here. The candidate run is not a full green. An earlier silent run was stopped before the runner ceiling and is not evidence; the final run completed normally.
+- Existing Windows setup, provider fragment previews, Agent-Environment ownership requirements, restart-after-hook-change guidance, and rollback commands remain documented in `agent-lifecycle-notifications.md`. Production shortcut/task/token/broker/helper setup, hooks, external delivery, registry mutation, live provider calls, WSL2 and interactive Win+N acceptance remain unperformed and unauthorized. GUI review is still required before any main merge.
+
+### Remaining gates
+
+1. Toolkit owner provides `pyotp>=2.9.0` and the synthetic E2E cross-module dependencies in the approved environment; then run the excluded notification E2E file and complete Notifications suite.
+2. Toolkit owner diagnoses Git staging/initialization failures in disposable Windows test repositories. Re-run the 31 continuity failures after that boundary is repaired/qualified.
+3. GUI review approves release sequencing; no main merge is performed by this task.
+4. Agent-Environment implements receipt-managed hook ownership for Codex, AGY and Claude. A separate activation authorization is required for package refresh, shortcut/task/broker/helper setup, trust and hook activation, external delivery, and interactive persistence/targeted-clear acceptance.
