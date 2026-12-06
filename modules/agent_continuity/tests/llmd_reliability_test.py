@@ -726,3 +726,83 @@ def test_r09_cancel_unattempted_launch_preview_apply_and_refuses_spawned(tmp_pat
             launch_id=launch2_id,
             apply=True,
         )
+
+
+def test_concurrent_cancel_unattempted_blocked_while_launcher_holds_slot_lock(tmp_path, monkeypatch):
+    import threading
+
+    dispatcher, slot = _seed_slot(tmp_path)
+    launch = dispatcher.begin_launch(
+        gui="LLM-Dispatcher",
+        name="agent-notifications",
+        provider="agy",
+        cwd=str(tmp_path / "workspace"),
+        expected_current=(
+            slot["current"]["provider"],
+            slot["current"]["environment_id"],
+            slot["current"]["native_session_id"],
+        ),
+        check_current=True,
+        apply=True,
+    )
+    launch_id = launch["details"]["launch_id"]
+
+    in_pre_spawn_prep = threading.Event()
+    cancel_attempted = threading.Event()
+    launcher_result: dict[str, object] = {}
+
+    def synchronized_bootstrap_argv(*args, **kwargs):
+        in_pre_spawn_prep.set()
+        assert cancel_attempted.wait(timeout=10)
+        return ["agy", "--print", "init"]
+
+    monkeypatch.setattr("agent_continuity.dispatcher_cli._bootstrap_native_argv", synchronized_bootstrap_argv)
+    monkeypatch.setattr("agent_continuity.dispatcher_cli._native_argv", lambda *a, **k: ["agy", "interactive"])
+    monkeypatch.setattr(
+        "agent_continuity.dispatcher_cli._run_provider_with_progress",
+        lambda *a, **k: SimpleNamespace(
+            returncode=0,
+            stdout='{"status":"SUCCESS","conversation_id":"agy-concurrent"}\n',
+            stderr="",
+        ),
+    )
+    monkeypatch.setattr(
+        "agent_continuity.dispatcher_cli._run_provider_process",
+        lambda *a, **k: SimpleNamespace(returncode=0, stdout="", stderr=""),
+    )
+
+    def run_launcher():
+        try:
+            launcher_result["rc"] = _run_pane(
+                DispatcherService(ContinuityService(dispatcher.home_dir)),
+                slot_id=slot["slot_id"],
+                launch_id=launch_id,
+                input_stream=StringIO("1\n"),
+                output_stream=StringIO(),
+                show_summary=False,
+            )
+        except BaseException as exc:
+            launcher_result["exc"] = exc
+
+    worker = threading.Thread(target=run_launcher, daemon=True)
+    worker.start()
+    try:
+        assert in_pre_spawn_prep.wait(timeout=10)
+        concurrent = DispatcherService(ContinuityService(dispatcher.home_dir))
+        with pytest.raises(ContinuityError):
+            concurrent.cancel_unattempted_launch(
+                gui="LLM-Dispatcher",
+                name="agent-notifications",
+                launch_id=launch_id,
+                apply=True,
+            )
+    finally:
+        cancel_attempted.set()
+        worker.join(timeout=10)
+
+    assert "exc" not in launcher_result, repr(launcher_result.get("exc"))
+    assert launcher_result.get("rc") == 0
+    refreshed = DispatcherService(ContinuityService(dispatcher.home_dir)).get_slot_by_id(slot["slot_id"])
+    assert refreshed["current"]["provider"] == "agy"
+    assert refreshed["current"]["native_session_id"] == "agy-concurrent"
+    assert DispatcherService(ContinuityService(dispatcher.home_dir)).list_pending_launches(gui="LLM-Dispatcher") == []
