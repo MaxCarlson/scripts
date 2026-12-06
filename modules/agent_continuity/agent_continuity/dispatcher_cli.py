@@ -5660,7 +5660,7 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
                 recovery_applied = True
             reconcile_terminal_launch = recovery_applied or open_terminal_launch
             if reconcile_terminal_launch:
-                dispatcher._require_stopped_pending_session(*target_identity)
+                dispatcher._require_stopped_pending_session(*target_identity, pending=recovery_applied)
         else:
             reconcile_terminal_launch = open_terminal_launch
         if not args.apply:
@@ -5705,13 +5705,13 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
                 apply=True, provenance="dispatcher_reuse",
             )
             if reconcile_terminal_launch:
-                dispatcher._require_stopped_pending_session(*target_identity)
+                dispatcher._require_stopped_pending_session(*target_identity, pending=recovery_applied)
                 if open_terminal_launch:
                     dispatcher._reconcile_interrupted_terminal_launches(
                         slot_id=slot["slot_id"], provider=target_identity[0],
                         environment_id=target_identity[1], session_id=target_identity[2],
                     )
-                dispatcher._require_stopped_pending_session(*target_identity)
+                dispatcher._require_stopped_pending_session(*target_identity, pending=recovery_applied)
             current_slot = dispatcher.get_slot_by_id(slot["slot_id"])
             return _run_pane(dispatcher, slot_id=current_slot["slot_id"], launch_id=None,
                              input_stream=input_stream, output_stream=output_stream,

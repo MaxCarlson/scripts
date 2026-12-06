@@ -28,6 +28,7 @@ def _default_designated_scratch_parent() -> Path:
     return Path(tempfile.gettempdir()) / "llmd-scratch"
 
 
+_CALLER_ENV_TMP_ROOT = os.environ.get("LLMD_TEST_TMP_ROOT", "").strip()
 _DEFAULT_RUN_DIR: Path | None = None
 
 
@@ -38,15 +39,21 @@ def resolve_llmd_tmp_root(
 ) -> Path:
     """Resolve the isolated LLMD test scratch root without falling back into the repository."""
     global _DEFAULT_RUN_DIR
-    env = os.environ if environ is None else environ
     args = sys.argv[1:] if argv is None else argv
-    configured = env.get("LLMD_TEST_TMP_ROOT", "").strip()
+    if environ is not None:
+        configured = environ.get("LLMD_TEST_TMP_ROOT", "").strip()
+        worker_id = environ.get("PYTEST_XDIST_WORKER", "master")
+    else:
+        configured = _CALLER_ENV_TMP_ROOT
+        worker_id = os.environ.get("PYTEST_XDIST_WORKER", "master")
     if configured:
         base = Path(configured).expanduser().resolve()
     else:
         parsed_bt = Path(basetemp).expanduser().resolve() if basetemp else _basetemp_from_argv(args)
         if parsed_bt is not None:
-            base = parsed_bt.expanduser().resolve() / "_llmd_tmp"
+            resolved_bt = parsed_bt.expanduser().resolve()
+            # Keep custom fixtures in a sibling directory so pytest's basetemp cleanup cannot erase them.
+            base = resolved_bt.parent / f"{resolved_bt.name}_llmd_tmp"
         else:
             if _DEFAULT_RUN_DIR is None or (basetemp is None and argv is not None):
                 parent = _default_designated_scratch_parent()
@@ -57,7 +64,6 @@ def resolve_llmd_tmp_root(
                 base = run_dir
             else:
                 base = _DEFAULT_RUN_DIR
-    worker_id = env.get("PYTEST_XDIST_WORKER", "master")
     if worker_id != "master" and base.name != worker_id:
         return base / worker_id
     return base
@@ -67,7 +73,6 @@ def _apply_tmp_root(root: Path) -> Path:
     global TMP_ROOT
     root.mkdir(parents=True, exist_ok=True)
     TMP_ROOT = root
-    os.environ["LLMD_TEST_TMP_ROOT"] = str(root)
     os.environ["TMPDIR"] = str(root)
     os.environ["TEMP"] = str(root)
     os.environ["TMP"] = str(root)
@@ -79,6 +84,7 @@ def pytest_configure(config: object) -> None:
     option = getattr(config, "option", None)
     raw_basetemp = getattr(option, "basetemp", None) if option is not None else None
     resolved = _apply_tmp_root(resolve_llmd_tmp_root(basetemp=raw_basetemp))
+    config._llmd_tmp_root = resolved  # type: ignore[attr-defined]
     if option is not None and not raw_basetemp:
         option.basetemp = str(resolved / "pytest")
 

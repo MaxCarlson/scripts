@@ -22,9 +22,12 @@ resolve_llmd_tmp_root = _ROOT_CONFTEST.resolve_llmd_tmp_root
 
 
 @pytest.fixture(scope="session")
-def fake_provider_bin() -> Path:
+def fake_provider_bin(request: pytest.FixtureRequest) -> Path:
     """Expose controlled provider names for discovery without a real CLI on PATH."""
-    fake_bin = _ROOT_CONFTEST.TMP_ROOT / "fake-providers"
+    base = getattr(request.config, "_llmd_tmp_root", None)
+    if base is None:
+        base = resolve_llmd_tmp_root(basetemp=getattr(request.config.option, "basetemp", None))
+    fake_bin = Path(base) / "fake-providers"
     fake_bin.mkdir(parents=True, exist_ok=True)
     for provider in ("codex", "agy", "claude"):
         fake_executable = fake_bin / f"{provider}.exe"

@@ -1298,11 +1298,11 @@ def test_scratch_policy_containment_import_provenance_and_runtime_boundaries(tmp
     )
     assert env_override == Path(r"E:\scratch\explicit-env\gw1").resolve()
     bt_parsed = resolve_llmd_tmp_root(basetemp=tmp_path / "pytest-main-bt", argv=[], environ={})
-    assert bt_parsed == (tmp_path / "pytest-main-bt" / "_llmd_tmp").resolve()
+    assert bt_parsed == (tmp_path / "pytest-main-bt_llmd_tmp").resolve()
     bt_space = resolve_llmd_tmp_root(argv=["--basetemp", r"E:\scratch\tk-run\pytest-tmp"], environ={})
-    assert bt_space == Path(r"E:\scratch\tk-run\pytest-tmp\_llmd_tmp").resolve()
+    assert bt_space == Path(r"E:\scratch\tk-run\pytest-tmp_llmd_tmp").resolve()
     bt_eq = resolve_llmd_tmp_root(argv=[r"--basetemp=E:\scratch\tk-run2"], environ={"PYTEST_XDIST_WORKER": "gw0"})
-    assert bt_eq == Path(r"E:\scratch\tk-run2\_llmd_tmp\gw0").resolve()
+    assert bt_eq == Path(r"E:\scratch\tk-run2_llmd_tmp\gw0").resolve()
     default_a = resolve_llmd_tmp_root(argv=[], environ={})
     default_b = resolve_llmd_tmp_root(argv=[], environ={})
     assert default_a != default_b
@@ -1312,25 +1312,33 @@ def test_scratch_policy_containment_import_provenance_and_runtime_boundaries(tmp
     else:
         assert default_a.parent.name == "llmd-scratch"
 
-    # Real pytest.main caller check: explicit --basetemp routes pytest_configure TMP_ROOT.
+    # Real pytest.main caller check: explicit --basetemp absent from sys.argv, repeated in-process,
+    # and sibling custom-fixture root preserved across pytest basetemp cleanup.
     import subprocess
     import sys
 
     explicit_bt = tmp_path / "explicit-bt"
+    explicit_bt2 = tmp_path / "explicit-bt2"
+    sibling_tmp = tmp_path / "explicit-bt_llmd_tmp"
+    sibling_tmp.mkdir(parents=True, exist_ok=True)
+    sentinel = sibling_tmp / "keep-custom-fixture.txt"
+    sentinel.write_text("active", encoding="utf-8")
     env_clean = {k: v for k, v in os.environ.items() if k not in {"LLMD_TEST_TMP_ROOT", "PYTEST_XDIST_WORKER"}}
     proc = subprocess.run(
         [
             sys.executable,
             "-c",
             (
-                "import pytest, sys; "
-                "rc = pytest.main(sys.argv[1:]); "
-                "import conftest; "
-                "print('PROBE_TMP_ROOT=' + str(conftest.TMP_ROOT)); "
-                "raise SystemExit(rc)"
+                "import os, pytest, sys; "
+                "rc1 = pytest.main(['-q', f'--basetemp={sys.argv[1]}', sys.argv[3]]); "
+                "r1 = os.environ['TMPDIR']; "
+                "rc2 = pytest.main(['-q', f'--basetemp={sys.argv[2]}', sys.argv[3]]); "
+                "r2 = os.environ['TMPDIR']; "
+                "print('PROBE_R1=' + r1); print('PROBE_R2=' + r2); "
+                "raise SystemExit(rc1 or rc2)"
             ),
-            "-q",
-            f"--basetemp={explicit_bt}",
+            str(explicit_bt),
+            str(explicit_bt2),
             str(module_root / "tests" / "packaging_test.py"),
         ],
         cwd=str(module_root),
@@ -1340,7 +1348,9 @@ def test_scratch_policy_containment_import_provenance_and_runtime_boundaries(tmp
         check=False,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert f"PROBE_TMP_ROOT={explicit_bt / '_llmd_tmp'}" in proc.stdout
+    assert f"PROBE_R1={sibling_tmp}" in proc.stdout
+    assert f"PROBE_R2={tmp_path / 'explicit-bt2_llmd_tmp'}" in proc.stdout
+    assert sentinel.read_text(encoding="utf-8") == "active"
     assert not (module_root / ".pytest_tmp_root").exists()
 
     # Codex workspace-write / on-request -> AGY actionable refusal without weakening
@@ -1395,3 +1405,27 @@ def test_scratch_policy_containment_import_provenance_and_runtime_boundaries(tmp
     doc = dispatcher_cli._doctor_report(dispatcher)
     assert doc["agents"][0]["runtime"] == "IN USE"
     assert doc["agents"][0]["duplicate_resume"] == "blocked"
+
+    # Open terminal launch on confirmed session without pending launch reports confirmed-session diagnostic
+    from agent_continuity.errors import ContinuityError
+
+    slot_info = dispatcher.get_slot(gui="GUI", name="Agent")
+    dispatcher.record_terminal_launch({
+        "launch_id": "tlaunch-open-1",
+        "terminal_session_id": str(uuid4()),
+        "slot_id": slot_info["slot_id"],
+        "provider": "codex",
+        "environment_id": slot_info["current"]["environment_id"],
+        "native_session_id": "sess-exact",
+        "launcher_terminal_context": "ctx-1",
+        "requested_cwd": str(tmp_path),
+        "effective_cwd": str(tmp_path),
+        "launch_started_at": "2026-12-06T00:00:00Z",
+        "status": "launching",
+    })
+    monkeypatch.setattr(PsutilProcessEnumerator, "enumerate_processes",
+                        lambda self: ProcessInventory((), EvidenceAvailability.PARTIAL, datetime.now(UTC), 173))
+    with pytest.raises(ContinuityError, match="Open terminal launch record exists for this confirmed session"):
+        dispatcher._require_stopped_pending_session(
+            "codex", slot_info["current"]["environment_id"], "sess-exact", pending=False
+        )
