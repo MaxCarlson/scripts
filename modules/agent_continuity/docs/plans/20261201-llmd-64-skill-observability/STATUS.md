@@ -1,0 +1,45 @@
+# LLMD-64 status
+
+- **Branch:** `integration/llmd-64-skill-observability-20261206` (reconciled from `feature/llmd-64-skill-observability-20261201` @ `a05f9f0fd1bc34282a4c3b21ba7f46c929a66d47`)
+- **Base:** `main` `a4067e70257cd925e4f8290979000152ff2aba46` (`agent-continuity` `2.7.0`)
+- **Proposed release version:** `2.8.0` (`main` merge remains `GATED` pending independent review / `D6-03`)
+- **State:** `INTEGRATED` & `OFFLINE-QUALIFIED` (`D4-01` passive skill observation foundation); `D4-02` native provider readers remain `UNSUPPORTED` / `DEFERRED` pending versioned schema contracts and sanitized fixtures.
+
+## Reconciled Integration & Qualification (2026-12-06)
+
+- Merged `a05f9f0fd1bc34282a4c3b21ba7f46c929a66d47` onto `main` `a4067e70257cd925e4f8290979000152ff2aba46`, preserving `2.7.0` messaging (`send`, `messages`, `agy-preinvocation-hook`) alongside `skills`, and updating candidate version metadata to `2.8.0`.
+- **Focused LLMD-64 + CLI + version suite (`workers=0`):**
+  - Run ID: `llmtk-20261206T153139-71fea45e8f84430c9bdf5ded8009268d-1fkk_du_`
+  - Result: `exit_code: 0`, `106 passed in 21.37s`, `import_provenance.verified: true`
+- **Full `agent_continuity` suite (42 test files, `workers=4`):**
+  - Run ID: `llmtk-20261206T153211-9fc97df59ec642ff997cb6a2a5e61440-cphv9sze`
+  - Result: `exit_code: 0`, `747 passed in 93.23s (0:01:33)`, `0` failed, `0` skipped, `import_provenance.verified: true`
+- **Diff hygiene:** `git diff --check` -> `exit_code: 0`.
+- **Note on `scripts_help`:** `scripts_help` registry entries updated to `2.8.0` with passive skill evidence descriptions; `llmtk test-consumer --eligible-module scripts_help` exited `2` (`ModuleNotFoundError: No module named 'scripts_help.registry'` during collection in the Toolkit consumer runner) and is recorded `not_run` under CR-05.
+- **Validation boundary:** used `test-consumer` from Toolkit commit `a9d587b8fba030d8c6d050eb57e82b0792adcade`, exported read-only from the Toolkit repository to `C:\llmd57\.scratch\toolkit-validation-a9` after its original detached worktree disappeared. The runner receipt records the Toolkit venv Python, not the rejected Scripts venv. No dependencies were installed.
+- **LLMD-65:** preserved separately in `C:\llmd57\.worktree\llmd-messaging`; LLMD-58 continuation-summary correction is present with regression assertions, not rerun here.
+
+## Completed
+
+- [x] Verified LLMD-64/65 roadmap identifiers and Agent #6 hook/notification ownership.
+- [x] Created this worktree from current `origin/main` without changing the LLMD-65 worktree.
+- [x] Replaced the historical LLMD-64 deferral with a passive evidence, identity, attribution, cursor, coverage, and privacy contract.
+- [x] Implement compact normalized observations, provider-local unresolved identities, Toolkit-verified packaged resource IDs/digests, exact historical activation attribution, deterministic event IDs, bounded JSONL scanning, replay-safe publication, and incarnation/anchor-aware cursors.
+- [x] Add `llmd skills` query filters, grouping, JSON output, coverage reporting, and explicit sync preview/apply status. Since provider adapters are unqualified, sync correctly reads/writes no native data.
+- [x] Author regression tests for evidence distinctions, identity collisions, historical GUI transfer, cursor boundaries, event deduplication, malformed input, CLI parsing, and unsupported-reader reporting.
+- [x] Correct malformed/oversized JSONL coverage classification; unknown complete schemas remain unsupported and do not advance cursors.
+- [x] Focused `skill_observability_test.py`, `skill_observability_cli_test.py`, updated CLI-help assertion, and release-version assertion: **20 passed** serially. Receipt: `C:\llmd57\.scratch\llmd64-focused-validation\llmtk-20261202T001418-6c3e54ca600441f18b1ff049ced6ed94-69b4kt3f\evidence.json`.
+- [x] `scripts_help` `registry_ag_test.py` and `scripts_help_test.py`: **59 passed** serially. Receipt: `C:\llmd57\.scratch\llmd64-scripts-help\llmtk-20261202T001547-004a3fa728e3460d88c09351b8759ae7-c8jbp8z4\evidence.json`.
+- [x] Full `agent_continuity` suite under four workers: **642 passed, 6 failed** in 566.24s. The stale help/version assertions were corrected and their focused rerun passed. Differential baseline checks at `db576324b3587fa9045ed256121dc5db6dd676c9` reproduced the two stream-capture failures, the 20-second cross-process ownership-transfer timeout, and the launcher-selection test failure under the same Toolkit interpreter. The latter imports the installed `local_agent_bridge` before exercising PATH fallback. These are not silently waived or assertions weakened.
+- [x] The stream-capture tests fail on both candidate and clean baseline with empty `capfd` output. The runner's exact a9 Windows hook adds `CREATE_NO_WINDOW` to Python child processes; a runner-level standard-handle capture interaction is a plausible shared cause, but the current differential proves only that the result is not LLMD-64-specific. Keep this report for Toolkit validation-owner follow-up.
+- [x] Follow-up review: historical observation revisions are no longer overwritten by the currently packaged resource digest. Packaged metadata can confirm a stable resource ID only when the native record names that same ID; name-only matches do not rewrite historical identity or revision.
+- [x] Procedure execution observations now preserve explicit `started`, `succeeded`, or `failed` outcomes. A legacy `succeeded: true` record maps only to `succeeded`; a false boolean alone does not prove a procedure failure.
+- [x] Read-only bounded format survey of installed native records: inspected at most four recent JSON/JSONL files per provider, each no larger than 512 KiB, and at most 40 records per file. The sanitized key/type summaries found no explicit skill-evidence schema in sampled Codex, Claude, or AGY records. Claude records exposed generic command/tool-use shapes only; those do not establish skill activation or procedure success. No transcript or instruction text was emitted.
+- [x] Focused provenance/outcome regression selection: **24 passed** with four verified workers. Receipt: `C:\llmd57\.scratch\llmd64-provenance-validation\llmtk-20261202T005207-2c3f713634194421aa1737828c7bef8c-qofusvn7\evidence.json`.
+- [ ] Full post-correction suite, Ruff, and the launcher test with the intended consumer interpreter remain pending. The current Toolkit venv has no Ruff; the Scripts venv is refused by the runner, and dependency installation is not authorized.
+- [ ] Native Codex/AGY/Claude readers remain unimplemented: no provider schema is accepted without fixture/contract evidence. Coverage is explicitly unsupported, and `llmd skills sync` ingests no native data.
+- [x] Review Agent #6's published `provider-event-contract.md` from checkpoint `87e05a81ce161974a75071d9ac371281c860114f`; its passive skill-evidence family does not claim transcript or instruction contents, and remains distinct from LLMD-65 delivery.
+
+## Next
+
+Next, resolve the shared Windows descendant stream/relay failures with Toolkit's validation owner and obtain an existing compatible consumer interpreter (without installing dependencies). Native provider readers remain unimplemented because the bounded installed-record survey exposed no qualified skill schema; keep Codex, Claude, and AGY coverage explicitly unsupported until a native contract and sanitized fixtures are available.

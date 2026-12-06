@@ -306,3 +306,9 @@
 - [x] Replace provider-text diagnostic redaction with bounded reason categories; verify multiline and truncated bodies cannot leak.
 - [x] Compare activation ID/sequence between preview and apply and reject stale changes before queue creation.
 - [x] Exercise disposable CLI-to-managed-recipient flow through `GuardedTransport`; scoped store/transport/CLI validation passed 39 tests with four verified workers. Receipt: `C:\llmd57\.scratch\llmd65-hardening\llmtk-20261202T012225-35020241e4ae4936b031a2cf930dd0f5-1uvr0107\evidence.json`.
+## LLMD-64 native evidence follow-up
+
+- [x] Preserve recorded historical revisions and require exact packaged resource-ID matches before using current bridge metadata.
+- [x] Distinguish deterministic procedure start, success, and failure outcomes in normalized evidence.
+- [x] Survey bounded, sanitized metadata from existing local Codex, Claude, and AGY records; keep provider coverage unsupported because no native skill schema was verified.
+- [x] Qualify changed skill observation/CLI tests through Toolkit consumer validation: 24 passed with four workers; receipt is recorded in the LLMD-64 `STATUS.md`.

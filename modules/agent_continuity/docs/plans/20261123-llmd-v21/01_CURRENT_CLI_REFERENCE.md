@@ -159,3 +159,6 @@ New-session `start`, `switch`, and reviewer-session creation accept repeatable `
 - Applying `send` stores a bounded message in the sidecar inbox and reports `queued`; this candidate's CLI does not invoke native provider delivery.
 - `llmd messages [list|show|cancel] [MESSAGE_ID] [-a] [-j]` lists redacted status, shows content only through explicit `show`, and previews cancellation by default. Applying cancellation only affects queued recipient rows.
 - The Codex adapter requires a caller-injected exact app-server thread handle; AGY's `PreInvocation` payload and Claude Channels remain future integration paths. No provider messaging or idle turn is enabled by the CLI.
+### LLMD-64 skill-usage evidence
+
+`llmd skills` queries normalized usage observations and supports `-g/--gui`, `-n/--agent`, `-p/--provider`, `-s/--skill`, `--since`, `--until`, `--group-by`, and `-j/--json`. `llmd skills coverage` reports source support and persisted scan cursors. `llmd skills sync --apply` is explicit; until a provider reader is qualified it reports that no source was read or written. Evidence is limited to deterministic native records and is attributed only to one matching historical activation. Unknown schemas and ambiguous sessions remain visible as coverage gaps; no prompt/transcript content or inferred compliance is stored.
