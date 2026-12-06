@@ -76,5 +76,11 @@
 - [x] Complete changed-file offline static review with Ruff 0.15.12 and `git diff --check`; broader static qualification is limited to these applicable checks.
 - [x] Record Agent #3's independent review of pre-fix LLMD-63 candidate `1a6f191d`: auth/token, lifecycle classification, exact activation and reversible task/hook ownership were found sound; synthetic E2E remains an explicit merge blocker.
 - [x] Publish the qualification/status reconciliation at `388fe597e901ebeb59f39512e4d17a3008725198`; no implementation source or qualification evidence changed in this docs-only checkpoint.
-- [ ] Obtain peer review of the post-review outbox-preference fix `f7c60a34`, complete final LLMD-63 acceptance after full applicable qualification, and coordinate D3/D4 release sequencing with Agent #3; no main merge by Agent #6.
+- [x] Obtain peer review of the post-review outbox-preference fix `f7c60a34` (accepted by Agent #3 at `ac039340`); complete final LLMD-63 acceptance after full applicable qualification (`D3-02.1` / `D6-02.1`) and coordinate D3/D4 release sequencing with Agent #3; no main merge by Agent #8.
 - [ ] Preserve Agent-Environment receipt-managed activation ownership and complete Windows Scheduler/Win+N interactive acceptance only after separate authorization.
+
+## 2026-12-06 Agent #8 continuation
+
+- [x] Record ownership transfer from Agent #6 to Agent #8 (`notifications-continuation`) on `feature/llmd-63-lifecycle-notifications`.
+- [x] Reverify Toolkit approved environment (`pyotp` absent; `remote_control`/`scheduler` namespace-only; `D3-02.1` / `D6-02.1` remains blocked without dependency installation).
+- [x] Independently re-review Agent #3's D4-01 candidate at `d8c5699a51da06e2c5576f06b12ac50775d38f4e`: reject pending 2 residual contract violations (invalid declared-schema `outcome`/`succeeded` returning `None` and advancing cursor; `--group-by --limit` discarding continuation info), while classifying default `query()`/CLI page accumulation as intentional compatibility behavior.
