@@ -23,6 +23,9 @@ from typing import Any, TextIO
 from uuid import uuid4
 
 from . import __version__
+from . import native_bootstrap as _native_bootstrap
+from . import runtime_discovery as _runtime_discovery
+from . import workspace_ownership as _workspace_ownership
 from .dispatcher import DispatcherService
 from .environment import (
     detect_runtime_kind,
@@ -2340,14 +2343,40 @@ def _bootstrap_native_argv(
 
 def _native_allocation_qualification(provider: str) -> Any | None:
     """Return a code-bound live qualification; Codex and AGY remain disabled by default."""
-    from .native_bootstrap import provider_native_bootstrap_readiness
-
-    readiness = provider_native_bootstrap_readiness().get(provider, {})
+    readiness = _native_bootstrap.provider_native_bootstrap_readiness().get(provider, {})
     if not readiness.get("safe_to_enable_now"):
         return None
     # Codex and AGY must remain explicitly code-qualified for the exact installed
     # version/runtime/mechanism. No user config or provider preference enables this.
     return None
+
+
+def _preflight_new_launch(
+    dispatcher: DispatcherService,
+    *,
+    provider: str,
+    environment_id: str,
+    cwd: str | None,
+    native_args: Sequence[str] = (),
+    allow_native_unknown: bool = False,
+    allow_instruction_replacement: bool = False,
+    requested_instruction_paths: Sequence[str] = (),
+) -> None:
+    """Validate pre-reservation launch prerequisites before creating a pending launch."""
+    if allow_instruction_replacement and not requested_instruction_paths:
+        raise ContinuityError(
+            ErrorCode.INVALID_INPUT,
+            "--replace-instructions requires at least one --instructions-file path.",
+        )
+    qualification = _native_allocation_qualification(provider) if provider in {"codex", "agy"} else None
+    if provider in {"codex", "agy"} and qualification is None:
+        _bootstrap_native_argv(dispatcher, provider, environment_id=environment_id, cwd=cwd)
+    elif provider == "claude":
+        _native_argv(
+            dispatcher, provider, None, environment_id=environment_id, cwd=cwd,
+            native_args=native_args, allow_native_unknown=allow_native_unknown,
+            new_session_id="00000000-0000-4000-8000-000000000000",
+        )
 
 
 def _extract_bootstrap_session_id(provider: str, stdout: str) -> str | None:
@@ -2399,9 +2428,7 @@ def _mark_restoration_execution_uncertain(
 ) -> None:
     if not reservation_id:
         return
-    from .workspace_ownership import RestorationReservationStore
-
-    RestorationReservationStore(dispatcher.home_dir).mark_ambiguous_locked(
+    _workspace_ownership.RestorationReservationStore(dispatcher.home_dir).mark_ambiguous_locked(
         reservation_id, reason=reason, launch_id=launch_id, pane_id=pane_id,
     )
 
@@ -2637,11 +2664,6 @@ def _run_pane_locked(
     if launch_id:
         process_cwd = None if cross_wsl else cwd
     effective_cwd = cwd if target_environment and target_environment.runtime_kind == "wsl" else (process_cwd or os.getcwd())
-    if launch_id and provider == "claude":
-        allocation_cwd = cwd or process_cwd or os.getcwd()
-        session_id = dispatcher.reserve_claude_session_id(
-            launch_id=launch_id, slot_id=slot_id, cwd=allocation_cwd,
-        )
     native_record = dispatcher.materializer.get_session(provider, environment_id, session_id) if session_id else None
     terminal_record = _terminal_launch_record(
         dispatcher, slot, provider=provider, environment_id=environment_id, session_id=session_id,
@@ -2656,6 +2678,8 @@ def _run_pane_locked(
     reservation_startup_confirmed = False
     native_allocation_pending = False
     native_allocation_startup_confirmed = False
+    spawn_attempted = False
+    launch_failed_recorded = False
     native_workflow_prompt: str | None = None
     workflow_prep = None
 
@@ -2676,96 +2700,114 @@ def _run_pane_locked(
             + "\n"
         )
 
-    inherited_workflow_snapshot: dict[str, Any] | None = None
-    inherited_instruction_paths: list[str] = []
-    inherited_digests: dict[str, str] = {}
-    inherited_workflow_selection: str | None = None
-    if launch_id:
-        inherited_workflow_selection, inherited_instruction_paths, inherited_digests, inherited_workflow_snapshot = (
-            _inherited_workflow_context(
-                dispatcher,
-                source_slot_id=transition_source.get("slot_id") if transition_source else slot_id,
-                expected_source=transition_source.get("expected_source") if transition_source else None,
-                workflow_selection=workflow_selection,
+    def _mark_pre_spawn_failure(detail: str) -> None:
+        nonlocal launch_failed_recorded
+        if launch_id and not spawn_attempted and not launch_failed_recorded:
+            try:
+                dispatcher.mark_launch_failed(launch_id=launch_id, detail=detail, apply=True)
+                launch_failed_recorded = True
+            except ContinuityError:
+                pass
+
+    try:
+        if launch_id and provider == "claude":
+            allocation_cwd = cwd or process_cwd or os.getcwd()
+            session_id = dispatcher.reserve_claude_session_id(
+                launch_id=launch_id, slot_id=slot_id, cwd=allocation_cwd,
+            )
+            if terminal_record:
+                terminal_record["native_session_id"] = session_id
+        inherited_workflow_snapshot: dict[str, Any] | None = None
+        inherited_instruction_paths: list[str] = []
+        inherited_digests: dict[str, str] = {}
+        inherited_workflow_selection: str | None = None
+        if launch_id:
+            inherited_workflow_selection, inherited_instruction_paths, inherited_digests, inherited_workflow_snapshot = (
+                _inherited_workflow_context(
+                    dispatcher,
+                    source_slot_id=transition_source.get("slot_id") if transition_source else slot_id,
+                    expected_source=transition_source.get("expected_source") if transition_source else None,
+                    workflow_selection=workflow_selection,
+                    allow_replacement=allow_instruction_replacement,
+                )
+            )
+        selected_workflow = workflow_selection if workflow_selection is not None else (
+            slot.get("workflow_type") or inherited_workflow_selection
+        )
+        requested_instruction_paths = list(custom_instruction_paths)
+        if custom_instruction_path:
+            requested_instruction_paths.append(custom_instruction_path)
+        if launch_id and inherited_instruction_paths and not allow_instruction_replacement:
+            requested_instruction_paths = [*inherited_instruction_paths, *requested_instruction_paths]
+        if allow_instruction_replacement and not requested_instruction_paths:
+            raise ContinuityError(
+                ErrorCode.INVALID_INPUT,
+                "--replace-instructions requires at least one --instructions-file path.",
+            )
+        expected_workflow_digests: dict[str, str] | None = None
+        if launch_id and inherited_workflow_snapshot:
+            same_workflow = selected_workflow == inherited_workflow_snapshot.get("selection")
+            expected_workflow_digests = {}
+            for resource_id, digest in inherited_digests.items():
+                is_custom = resource_id.startswith("custom:")
+                is_shared_common = resource_id.endswith(".common") or ".common." in resource_id
+                if (same_workflow and not (allow_instruction_replacement and is_custom)
+                        or (is_custom and not allow_instruction_replacement) or is_shared_common):
+                    expected_workflow_digests[resource_id] = digest
+        if launch_id and (getattr(dispatcher, "workflow_bridge", None) is not None
+                          or selected_workflow is not None or requested_instruction_paths):
+            def reject_unavailable_instructions(message: str, detail: dict[str, Any] | None = None) -> None:
+                nonlocal launch_failed_recorded
+                if launch_id and not launch_failed_recorded:
+                    dispatcher.mark_launch_failed(launch_id=launch_id, detail=message, apply=True)
+                    launch_failed_recorded = True
+                raise ContinuityError(ErrorCode.INVALID_INPUT, message, detail)
+
+            workflow_prep = dispatcher.prepare_new_session_workflow(
+                slot_id=slot_id,
+                launch_id=launch_id,
+                provider=provider,
+                environment_id=environment_id,
+                bridge=dispatcher.workflow_bridge,
+                workflow_selection=selected_workflow,
+                expected_digests=expected_workflow_digests,
+                custom_instruction_paths=requested_instruction_paths,
+                effective_cwd=cwd,
                 allow_replacement=allow_instruction_replacement,
             )
-        )
-    selected_workflow = workflow_selection if workflow_selection is not None else (
-        slot.get("workflow_type") or inherited_workflow_selection
-    )
-    requested_instruction_paths = list(custom_instruction_paths)
-    if custom_instruction_path:
-        requested_instruction_paths.append(custom_instruction_path)
-    if launch_id and inherited_instruction_paths and not allow_instruction_replacement:
-        requested_instruction_paths = [*inherited_instruction_paths, *requested_instruction_paths]
-    if allow_instruction_replacement and not requested_instruction_paths:
-        raise ContinuityError(
-            ErrorCode.INVALID_INPUT,
-            "--replace-instructions requires at least one --instructions-file path.",
-        )
-    expected_workflow_digests: dict[str, str] | None = None
-    if launch_id and inherited_workflow_snapshot:
-        same_workflow = selected_workflow == inherited_workflow_snapshot.get("selection")
-        expected_workflow_digests = {}
-        for resource_id, digest in inherited_digests.items():
-            is_custom = resource_id.startswith("custom:")
-            is_shared_common = resource_id.endswith(".common") or ".common." in resource_id
-            if (same_workflow and not (allow_instruction_replacement and is_custom)
-                    or (is_custom and not allow_instruction_replacement) or is_shared_common):
-                expected_workflow_digests[resource_id] = digest
-    if launch_id and (getattr(dispatcher, "workflow_bridge", None) is not None
-                      or selected_workflow is not None or requested_instruction_paths):
-        def reject_unavailable_instructions(message: str, detail: dict[str, Any] | None = None) -> None:
-            if launch_id:
-                dispatcher.mark_launch_failed(launch_id=launch_id, detail=message, apply=True)
-            raise ContinuityError(ErrorCode.INVALID_INPUT, message, detail)
-
-        workflow_prep = dispatcher.prepare_new_session_workflow(
-            slot_id=slot_id,
-            launch_id=launch_id,
-            provider=provider,
-            environment_id=environment_id,
-            bridge=dispatcher.workflow_bridge,
-            workflow_selection=selected_workflow,
-            expected_digests=expected_workflow_digests,
-            custom_instruction_paths=requested_instruction_paths,
-            effective_cwd=cwd,
-            allow_replacement=allow_instruction_replacement,
-        )
-        if selected_workflow is not None and workflow_prep.get("status") in {"unsupported", "unavailable"}:
-            reject_unavailable_instructions(
-                f"Workflow selection {selected_workflow!r} cannot be delivered to {provider}; resolve the workflow preview before launching.",
-            )
-        if expected_workflow_digests:
-            delivered_digests = {
-                str(resource["id"]): str(resource["sha256"])
-                for resource in (workflow_prep.get("resource_snapshot") or {}).get("resources", ())
-                if isinstance(resource, dict) and resource.get("id") and resource.get("sha256")
-            }
-            changed_resources = [resource_id for resource_id, digest in expected_workflow_digests.items()
-                                 if delivered_digests.get(resource_id) != digest]
-            if changed_resources:
+            if selected_workflow is not None and workflow_prep.get("status") in {"unsupported", "unavailable"}:
                 reject_unavailable_instructions(
-                    "Saved workflow resources changed or are unavailable; no replacement instructions were submitted.",
-                    {"resource_ids": sorted(changed_resources),
-                     "expected_digests": {key: inherited_digests[key] for key in sorted(changed_resources)},
-                     "observed_digests": {key: delivered_digests.get(key) for key in sorted(changed_resources)}},
+                    f"Workflow selection {selected_workflow!r} cannot be delivered to {provider}; resolve the workflow preview before launching.",
                 )
-        if workflow_prep.get("limitations"):
-            limitation_ids = sorted({
-                str(item.get("resource_id", "unknown"))
-                for item in workflow_prep["limitations"] if isinstance(item, dict)
-            })
-            reject_unavailable_instructions(
-                "One or more requested instruction resources are missing, changed, conflicting, or unsupported; "
-                "no partial instruction payload was submitted.",
-                {"resource_ids": limitation_ids},
-            )
-    native_allocation_qualification = (
-        _native_allocation_qualification(provider) if launch_id and provider in {"codex", "agy"} else None
-    )
-    _startup_progress("environment, executable and Git worktree context resolved")
-    try:
+            if expected_workflow_digests:
+                delivered_digests = {
+                    str(resource["id"]): str(resource["sha256"])
+                    for resource in (workflow_prep.get("resource_snapshot") or {}).get("resources", ())
+                    if isinstance(resource, dict) and resource.get("id") and resource.get("sha256")
+                }
+                changed_resources = [resource_id for resource_id, digest in expected_workflow_digests.items()
+                                     if delivered_digests.get(resource_id) != digest]
+                if changed_resources:
+                    reject_unavailable_instructions(
+                        "Saved workflow resources changed or are unavailable; no replacement instructions were submitted.",
+                        {"resource_ids": sorted(changed_resources),
+                         "expected_digests": {key: inherited_digests[key] for key in sorted(changed_resources)},
+                         "observed_digests": {key: delivered_digests.get(key) for key in sorted(changed_resources)}},
+                    )
+            if workflow_prep.get("limitations"):
+                limitation_ids = sorted({
+                    str(item.get("resource_id", "unknown"))
+                    for item in workflow_prep["limitations"] if isinstance(item, dict)
+                })
+                reject_unavailable_instructions(
+                    "One or more requested instruction resources are missing, changed, conflicting, or unsupported; "
+                    "no partial instruction payload was submitted.",
+                    {"resource_ids": limitation_ids},
+                )
+        native_allocation_qualification = (
+            _native_allocation_qualification(provider) if launch_id and provider in {"codex", "agy"} else None
+        )
+        _startup_progress("environment, executable and Git worktree context resolved")
         if launch_id and provider == "claude":
             if not session_id:
                 raise ContinuityError(ErrorCode.INVALID_INPUT, "Claude launch did not reserve a session UUID.")
@@ -2773,7 +2815,8 @@ def _run_pane_locked(
                                 native_args=native_args, allow_native_unknown=allow_native_unknown,
                                 new_session_id=session_id)
         elif launch_id and provider in {"codex", "agy"} and native_allocation_qualification is not None:
-            from .native_bootstrap import NativeBootstrapRequest, allocate_native_session
+            NativeBootstrapRequest = _native_bootstrap.NativeBootstrapRequest
+            allocate_native_session = _native_bootstrap.allocate_native_session
 
             native_workflow_prompt = (
                 workflow_prep.get("delivery_prompt")
@@ -2816,6 +2859,7 @@ def _run_pane_locked(
                 agy_home=agy_home,
                 live_qualification=native_allocation_qualification,
             )
+            spawn_attempted = True
             dispatcher.begin_native_allocation(
                 launch_id=launch_id, slot_id=slot_id, provider=provider,
                 environment_id=environment_id, cwd=request.cwd,
@@ -2828,6 +2872,7 @@ def _run_pane_locked(
                     detail=f"Native allocation raised {type(exc).__name__}; do not retry or fall back automatically.",
                     apply=True,
                 )
+                launch_failed_recorded = True
                 raise ContinuityError(
                     ErrorCode.PROVIDER_UNAVAILABLE,
                     "Native allocation failed after its one-shot attempt was claimed; automatic fallback and retry are disabled.",
@@ -2861,6 +2906,7 @@ def _run_pane_locked(
             if terminal_record:
                 dispatcher.record_terminal_launch(terminal_record)
                 terminal_record_written = True
+            spawn_attempted = True
             dispatcher.record_process_observation(
                 slot_id=slot_id,
                 launch_id=launch_id,
@@ -3027,74 +3073,62 @@ def _run_pane_locked(
         else:
             argv = _native_argv(dispatcher, provider, session_id, environment_id=environment_id, cwd=cwd,
                                 native_args=native_args, allow_native_unknown=allow_native_unknown)
-    except ContinuityError as exc:
-        if launch_id and bootstrap_completed:
-            pending_now = dispatcher._row(
-                "SELECT failure_detail FROM dispatcher_pending_launches WHERE launch_id = ? AND status = 'pending'",
-                (launch_id,),
-            )
-            if pending_now is not None and not pending_now["failure_detail"]:
-                dispatcher.mark_launch_failed(launch_id=launch_id, detail=str(exc), apply=True)
-        if terminal_record_written:
-            _finish_terminal_launch(dispatcher, terminal_record, exit_code=1)
-        raise
 
-    def acknowledge_native_session_start(provider_pid: int) -> None:
-        nonlocal launch_id, launch_identity, native_allocation_startup_confirmed
-        if not native_allocation_pending or not launch_id or not session_id or provider_pid <= 0:
-            raise ContinuityError(ErrorCode.ASSOCIATION_CONFLICT,
-                                  "Exact native startup evidence did not match a pending allocation.")
-        dispatcher.record_process_observation(
-            slot_id=slot_id, launch_id=launch_id, return_code=0,
-            outcome="native_interactive_startup_confirmed",
-            detail=f"Exact provider process PID {provider_pid} was observed for the allocated native session.",
-            native_session_id=session_id,
-        )
-        if transition_source:
-            if transition_source.get("review_cycle"):
-                transition_source["review_cycle"].update({
-                    "reviewer_provider": provider,
-                    "reviewer_environment_id": environment_id,
-                    "reviewer_session_id": session_id,
-                })
-            dispatcher.complete_agent_transition(
-                gui=slot["gui_alias"], source_slot_id=transition_source["slot_id"],
-                destination_slot_id=slot_id, provider=provider, environment_id=environment_id,
-                session_id=session_id,
-                source_state=transition_source.get("source_state", "inactive"),
-                destination_state=transition_source.get("destination_state", "active"),
-                expected_source=transition_source["expected_source"], expected_destination=None,
-                cwd=bootstrap_cwd, launch_id=launch_id,
-                provenance=transition_source.get("provenance", "agent_transition"),
-                allow_inactive_source=transition_source.get("allow_inactive_source", False),
-                review_cycle=transition_source.get("review_cycle"), apply=True,
-                _execution_locks_held=True,
+        def acknowledge_native_session_start(provider_pid: int) -> None:
+            nonlocal launch_id, launch_identity, native_allocation_startup_confirmed
+            if not native_allocation_pending or not launch_id or not session_id or provider_pid <= 0:
+                raise ContinuityError(ErrorCode.ASSOCIATION_CONFLICT,
+                                      "Exact native startup evidence did not match a pending allocation.")
+            dispatcher.record_process_observation(
+                slot_id=slot_id, launch_id=launch_id, return_code=0,
+                outcome="native_interactive_startup_confirmed",
+                detail=f"Exact provider process PID {provider_pid} was observed for the allocated native session.",
+                native_session_id=session_id,
             )
-        else:
-            dispatcher.attach_session(
-                gui=slot["gui_alias"], name=slot["name"], provider=provider,
-                session_id=session_id, environment_selector=environment_id,
-                cwd=bootstrap_cwd, launch_id=launch_id, apply=True,
-                provenance="native_allocation_exact_runtime_observation",
-                _execution_locks_held=True,
-            )
-        if native_workflow_prompt and workflow_prep:
-            dispatcher.confirm_workflow_init_delivered(
-                slot_id=slot_id, launch_id=launch_id, provider=provider,
-                environment_id=environment_id, session_id=session_id,
-                provenance=workflow_prep.get("provenance", ()),
-                resource_snapshot=workflow_prep.get("resource_snapshot"),
-            )
-        if terminal_record:
-            terminal_record["native_session_id"] = session_id
-            terminal_record["native_cwd"] = bootstrap_cwd
-            dispatcher.record_terminal_launch(terminal_record)
-        native_allocation_startup_confirmed = True
-        launch_identity = (provider, environment_id, session_id)
-        launch_id = None
+            if transition_source:
+                if transition_source.get("review_cycle"):
+                    transition_source["review_cycle"].update({
+                        "reviewer_provider": provider,
+                        "reviewer_environment_id": environment_id,
+                        "reviewer_session_id": session_id,
+                    })
+                dispatcher.complete_agent_transition(
+                    gui=slot["gui_alias"], source_slot_id=transition_source["slot_id"],
+                    destination_slot_id=slot_id, provider=provider, environment_id=environment_id,
+                    session_id=session_id,
+                    source_state=transition_source.get("source_state", "inactive"),
+                    destination_state=transition_source.get("destination_state", "active"),
+                    expected_source=transition_source["expected_source"], expected_destination=None,
+                    cwd=bootstrap_cwd, launch_id=launch_id,
+                    provenance=transition_source.get("provenance", "agent_transition"),
+                    allow_inactive_source=transition_source.get("allow_inactive_source", False),
+                    review_cycle=transition_source.get("review_cycle"), apply=True,
+                    _execution_locks_held=True,
+                )
+            else:
+                dispatcher.attach_session(
+                    gui=slot["gui_alias"], name=slot["name"], provider=provider,
+                    session_id=session_id, environment_selector=environment_id,
+                    cwd=bootstrap_cwd, launch_id=launch_id, apply=True,
+                    provenance="native_allocation_exact_runtime_observation",
+                    _execution_locks_held=True,
+                )
+            if native_workflow_prompt and workflow_prep:
+                dispatcher.confirm_workflow_init_delivered(
+                    slot_id=slot_id, launch_id=launch_id, provider=provider,
+                    environment_id=environment_id, session_id=session_id,
+                    provenance=workflow_prep.get("provenance", ()),
+                    resource_snapshot=workflow_prep.get("resource_snapshot"),
+                )
+            if terminal_record:
+                terminal_record["native_session_id"] = session_id
+                terminal_record["native_cwd"] = bootstrap_cwd
+                dispatcher.record_terminal_launch(terminal_record)
+            native_allocation_startup_confirmed = True
+            launch_identity = (provider, environment_id, session_id)
+            launch_id = None
 
-    print(f"Launching {slot['name']}: {provider} {session_id or '(new session)'}", file=output_stream)
-    try:
+        print(f"Launching {slot['name']}: {provider} {session_id or '(new session)'}", file=output_stream)
         session_lock = contextlib.nullcontext()
         if session_id:
             lock_key = hashlib.sha256(f"{provider}\0{environment_id}\0{session_id}".encode()).hexdigest()[:24]
@@ -3128,6 +3162,7 @@ def _run_pane_locked(
                     "Restoration reservation was not consumed; provider execution was refused.",
                 )
             if launch_id and provider == "claude":
+                spawn_attempted = True
                 dispatcher.claim_claude_launch(launch_id=launch_id, slot_id=slot_id, session_id=session_id)
             if terminal_record and not terminal_record_written:
                 dispatcher.record_terminal_launch(terminal_record)
@@ -3135,9 +3170,7 @@ def _run_pane_locked(
             _startup_progress("interactive provider handoff")
             _STARTUP_PROGRESS.set(False)
             if reservation_consumed:
-                from .workspace_ownership import RestorationReservationStore
-
-                reservation_store = RestorationReservationStore(dispatcher.home_dir)
+                reservation_store = _workspace_ownership.RestorationReservationStore(dispatcher.home_dir)
 
                 def acknowledge_provider_startup(provider_pid: int) -> None:
                     nonlocal reservation_startup_confirmed
@@ -3203,6 +3236,7 @@ def _run_pane_locked(
                         "Native session allocation completed, but exact interactive provider startup was not observed; no fallback was attempted.",
                     )
             else:
+                spawn_attempted = True
                 result = _run_provider_process(argv, cwd=process_cwd, check=False)
     except KeyboardInterrupt:
         if reservation_consumed:
@@ -3211,17 +3245,15 @@ def _run_pane_locked(
                 pane_id=pane_id, reason="provider_interrupted_after_ownership_consumption",
             )
         if launch_id:
-            if provider == "claude":
+            if not spawn_attempted:
+                _mark_pre_spawn_failure("Provider launch was interrupted before provider spawn.")
+            elif provider == "claude":
                 dispatcher.record_process_observation(
                     slot_id=slot_id, launch_id=launch_id, return_code=130,
                     outcome="claude_initialization_interrupted",
                     detail="Claude launch was interrupted after UUID reservation; exact transcript recovery may be attempted.",
                     native_session_id=session_id,
                 )
-            elif launch_id and not native_allocation_pending:
-                dispatcher.mark_launch_failed(launch_id=launch_id,
-                                               detail="Provider launch was interrupted; inspect provider state before retrying.",
-                                               apply=True)
             elif native_allocation_pending:
                 dispatcher.record_process_observation(
                     slot_id=slot_id, launch_id=launch_id, return_code=130,
@@ -3229,9 +3261,16 @@ def _run_pane_locked(
                     detail="Interactive attach was interrupted after allocation; inspect and explicitly recover the persisted exact session.",
                     native_session_id=session_id,
                 )
-        _finish_terminal_launch(dispatcher, terminal_record, exit_code=130, status="interrupted")
+            elif bootstrap_completed:
+                dispatcher.mark_launch_failed(launch_id=launch_id,
+                                               detail="Provider launch was interrupted; inspect provider state before retrying.",
+                                               apply=True)
+                launch_failed_recorded = True
+        if terminal_record_written:
+            _finish_terminal_launch(dispatcher, terminal_record, exit_code=130, status="interrupted")
         emit_exit_summary("interrupted", 130, resume_available=(
-            (not reservation_consumed or reservation_startup_confirmed)
+            not launch_id
+            and (not reservation_consumed or reservation_startup_confirmed)
             and (not native_allocation_pending or native_allocation_startup_confirmed)
         ))
         raise
@@ -3241,7 +3280,15 @@ def _run_pane_locked(
                 dispatcher, reservation_id=reservation_id, launch_id=reservation_launch_id,
                 pane_id=pane_id, reason=f"provider_execution_error:{type(exc).__name__}",
             )
-        if launch_id and native_allocation_pending:
+        if launch_id and bootstrap_completed:
+            pending_now = dispatcher._row(
+                "SELECT failure_detail FROM dispatcher_pending_launches WHERE launch_id = ? AND status = 'pending'",
+                (launch_id,),
+            )
+            if pending_now is not None and not pending_now["failure_detail"]:
+                dispatcher.mark_launch_failed(launch_id=launch_id, detail=str(exc), apply=True)
+                launch_failed_recorded = True
+        elif launch_id and native_allocation_pending:
             dispatcher.record_process_observation(
                 slot_id=slot_id, launch_id=launch_id, return_code=1,
                 outcome="native_interactive_startup_error",
@@ -3251,7 +3298,8 @@ def _run_pane_locked(
         if terminal_record_written:
             _finish_terminal_launch(dispatcher, terminal_record, exit_code=1, status="failed")
         emit_exit_summary("abnormal", 1, resume_available=(
-            (not reservation_consumed or reservation_startup_confirmed)
+            (not launch_id or spawn_attempted)
+            and (not reservation_consumed or reservation_startup_confirmed)
             and (not native_allocation_pending or native_allocation_startup_confirmed)
         ))
         raise
@@ -3261,8 +3309,11 @@ def _run_pane_locked(
                 dispatcher, reservation_id=reservation_id, launch_id=reservation_launch_id,
                 pane_id=pane_id, reason=f"provider_spawn_error:{type(exc).__name__}",
             )
-        if launch_id and not native_allocation_pending:
+        if launch_id and not spawn_attempted:
+            _mark_pre_spawn_failure(f"Pre-spawn OS error ({type(exc).__name__}): {exc}")
+        elif launch_id and not native_allocation_pending:
             dispatcher.mark_launch_failed(launch_id=launch_id, detail=str(exc), apply=True)
+            launch_failed_recorded = True
         elif launch_id and native_allocation_pending:
             dispatcher.record_process_observation(
                 slot_id=slot_id, launch_id=launch_id, return_code=-1,
@@ -3275,12 +3326,42 @@ def _run_pane_locked(
                 slot_id=slot_id, launch_id=None, return_code=-1, outcome="spawn_failed",
                 session_identity=(provider, environment_id, session_id),
             )
-        _finish_terminal_launch(dispatcher, terminal_record, exit_code=1, status="spawn_failed")
+        if terminal_record_written:
+            _finish_terminal_launch(dispatcher, terminal_record, exit_code=1, status="spawn_failed")
         emit_exit_summary("abnormal", 1, resume_available=(
-            (not reservation_consumed or reservation_startup_confirmed)
+            (not launch_id or spawn_attempted)
+            and (not reservation_consumed or reservation_startup_confirmed)
             and (not native_allocation_pending or native_allocation_startup_confirmed)
         ))
         raise ContinuityError(ErrorCode.PROVIDER_UNAVAILABLE, f"Failed to launch {provider}: {exc}") from exc
+    except Exception as exc:
+        if reservation_consumed:
+            _mark_restoration_execution_uncertain(
+                dispatcher, reservation_id=reservation_id, launch_id=reservation_launch_id,
+                pane_id=pane_id, reason=f"provider_unexpected_error:{type(exc).__name__}",
+            )
+        if launch_id and not spawn_attempted:
+            _mark_pre_spawn_failure(f"Pre-spawn failure ({type(exc).__name__}): {exc}")
+        elif launch_id and native_allocation_pending:
+            dispatcher.record_process_observation(
+                slot_id=slot_id, launch_id=launch_id, return_code=1,
+                outcome="native_interactive_startup_error",
+                detail=f"Interactive attach failed unexpectedly ({type(exc).__name__}); inspect and explicitly recover.",
+                native_session_id=session_id,
+            )
+        if terminal_record_written:
+            _finish_terminal_launch(dispatcher, terminal_record, exit_code=1, status="failed")
+        emit_exit_summary("abnormal", 1, resume_available=(
+            (not launch_id or spawn_attempted)
+            and (not reservation_consumed or reservation_startup_confirmed)
+            and (not native_allocation_pending or native_allocation_startup_confirmed)
+        ))
+        raise ContinuityError(
+            ErrorCode.PROVIDER_UNAVAILABLE,
+            f"Pre-spawn failure before {provider} launch ({type(exc).__name__}): {exc}"
+            if launch_id and not spawn_attempted
+            else f"Unexpected failure during {provider} launch ({type(exc).__name__}): {exc}",
+        ) from exc
     if result.returncode == 0 and session_id and (
         portable_context_snapshot is not None or (workflow_prep and workflow_prep.get("resource_snapshot"))
     ):
@@ -3383,7 +3464,7 @@ def _run_pane_locked(
     unknown_liveness_after_wrapper_exit = False
     codex_not_observed_complete = False
     if result.returncode == 0 and session_id and not claude_launch_outcome_recorded:
-        from .runtime_discovery import ProcessLiveness
+        ProcessLiveness = _runtime_discovery.ProcessLiveness
 
         try:
             post_exit_observation = dispatcher.observe_runtime_session(provider, environment_id, session_id)
@@ -3874,6 +3955,13 @@ def _switch_after_exit(
         source_slot_id=slot["slot_id"], expected_source=expected_current,
     )
     _require_instruction_preview_ready(preview)
+    _preflight_new_launch(
+        dispatcher,
+        provider=provider,
+        environment_id=environment_id,
+        cwd=effective_cwd,
+        native_args=destination_args,
+    )
     if destination_args:
         _render_launch_preview(preview, output_stream)
     launch = dispatcher.begin_launch(
@@ -4150,6 +4238,13 @@ def _create_agent_after_exit(
         source_slot_id=source["slot_id"], expected_source=_session_identity(source),
     )
     _require_instruction_preview_ready(preview)
+    _preflight_new_launch(
+        dispatcher,
+        provider=provider,
+        environment_id="local",
+        cwd=str(cwd),
+        native_args=destination_args,
+    )
     if destination_args:
         _render_launch_preview(preview, output_stream)
     latest_source = dispatcher.get_slot_by_id(source["slot_id"])
@@ -4258,6 +4353,16 @@ def _review(dispatcher: DispatcherService, args: argparse.Namespace,
                 _render_launch_preview(preview, output_stream)
             return 0
     if create_reviewer:
+        _preflight_new_launch(
+            dispatcher,
+            provider=args.provider,
+            environment_id=args.environment or "local",
+            cwd=args.cwd,
+            native_args=native_args,
+            allow_native_unknown=allow_native_unknown,
+            allow_instruction_replacement=getattr(args, "replace_instructions", False),
+            requested_instruction_paths=getattr(args, "instruction_files", ()),
+        )
         if native_args or "session_instructions" in preview:
             _render_launch_preview(preview, output_stream)
         _startup_progress("reserving reviewer bootstrap and review-cycle intent")
@@ -4387,7 +4492,8 @@ def _has_complete_no_live_process_evidence(observation: Any) -> bool:
     Note: for Codex, absence of a matching local process (`NOT_OBSERVED`) does not prove
     shared-daemon task termination (deferred to D2-04/D5).
     """
-    from .runtime_discovery import EvidenceAvailability, ProcessLiveness
+    EvidenceAvailability = _runtime_discovery.EvidenceAvailability
+    ProcessLiveness = _runtime_discovery.ProcessLiveness
 
     if observation is None:
         return False
@@ -4411,7 +4517,7 @@ def _guard_unproven_session_termination(
     """Prevent switch/start -N from bypassing unproven termination or live detachment."""
     if not current_identity:
         return
-    from .runtime_discovery import ProcessLiveness
+    ProcessLiveness = _runtime_discovery.ProcessLiveness
 
     try:
         observation = dispatcher.observe_runtime_session(*current_identity)
@@ -4920,9 +5026,24 @@ def _doctor_report(dispatcher: DispatcherService, gui: str | None = None, agent:
                     dispatcher, pending["provider"], pending["environment_id"],
                     pending_session, pending=True, observations=observations,
                 )
+                attempt_state = pending.get("attempt_state") or "pre_spawn_unattempted"
+                if attempt_state in {"pre_spawn_unattempted", "claude_reserved_unattempted"}:
+                    recovery_guidance = (
+                        f"No provider spawn attempt was recorded for {pending['launch_id']}; verify whether an unmanaged session was started externally, "
+                        f"then attach a verified ID with `llmd attach ... --launch-id {pending['launch_id']} --apply`. Do not assume inactivity without verification."
+                    )
+                elif attempt_state in {"spawn_attempted_uncertain", "claude_reserved_attempted"}:
+                    recovery_guidance = (
+                        f"Provider launch {pending['launch_id']} was attempted without an exact captured ID; inspect provider sessions before "
+                        f"associating with `llmd attach ... --launch-id {pending['launch_id']} --apply`."
+                    )
+                else:
+                    recovery_guidance = f"Use `llmd recover --gui {row['alias']} --agent {row['name']} --apply` when ready."
                 pending_destination = {
                     "provider": pending["provider"], "environment_id": pending["environment_id"],
                     "session_id": pending_session, "state": "pending",
+                    "attempt_state": attempt_state,
+                    "recovery_guidance": recovery_guidance,
                     "identity_state": "captured" if pending.get("captured_session_id") else (
                         "reserved" if pending.get("reserved_session_id") else "unresolved"
                     ),
@@ -6046,11 +6167,21 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
                 _guard_unproven_session_termination(dispatcher, expected_current)
                 _raise_material_portability_conflicts(portability_preview)
                 _require_instruction_preview_ready(new_preview)
+                _preflight_new_launch(
+                    dispatcher,
+                    provider=args.provider,
+                    environment_id=environment_id,
+                    cwd=effective_cwd,
+                    native_args=native_args,
+                    allow_native_unknown=allow_native_unknown,
+                    allow_instruction_replacement=getattr(args, "replace_instructions", False),
+                    requested_instruction_paths=getattr(args, "instruction_files", ()),
+                )
                 if native_args or "session_instructions" in new_preview:
                     _render_launch_preview(new_preview, output_stream)
                 _startup_progress("reserving new-provider launch under the registry lock")
             result = dispatcher.begin_launch(gui=args.gui, name=args.agent_name, provider=args.provider,
-                                             cwd=args.cwd, environment_selector=launch_environment_selector,
+                                             cwd=effective_cwd, environment_selector=launch_environment_selector,
                                              expected_current=expected_current, check_current=True,
                                              reactivate=args.reactivate, apply=args.apply)
             if args.apply:
@@ -6460,6 +6591,16 @@ def _start(
     )
     if args.apply:
         _require_instruction_preview_ready(new_preview)
+        _preflight_new_launch(
+            dispatcher,
+            provider=args.provider,
+            environment_id=environment_id,
+            cwd=args.cwd,
+            native_args=native_args,
+            allow_native_unknown=getattr(args, "allow_native_unknown", False),
+            allow_instruction_replacement=getattr(args, "replace_instructions", False),
+            requested_instruction_paths=getattr(args, "instruction_files", ()),
+        )
     _startup_progress("environment and provider executable discovery completed")
     if args.apply and (native_args or "session_instructions" in new_preview):
         _render_launch_preview(new_preview, output_stream)
