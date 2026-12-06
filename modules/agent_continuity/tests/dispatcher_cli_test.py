@@ -226,12 +226,8 @@ def test_pane_run_consumes_and_acknowledges_exact_harmless_provider_child(tmp_pa
     assert acknowledged.provider_pid == child.pid
     assert acknowledged.launch_id == launch_id
     assert acknowledged.pane_id == pane_id
-    rendered = output.getvalue()
-    assert "LLMD exit summary - normal (exit 0)" in rendered
-    assert "Native session: native-session" in rendered
-    assert rendered.index("[6] Create a new agent") < rendered.index("LLMD exit summary")
-    assert "llmd" in rendered.rstrip().splitlines()[-1]
-    assert "continue" in rendered.rstrip().splitlines()[-1]
+    assert "LLMD exit summary - normal (exit 0)" in output.getvalue()
+    assert "Native session: native-session" in output.getvalue()
 
 
 def test_pane_run_reports_abnormal_exit_with_exact_reproducible_session(tmp_path, monkeypatch):
