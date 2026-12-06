@@ -1381,9 +1381,11 @@ def test_scratch_policy_containment_import_provenance_and_runtime_boundaries(tmp
     )
     by_key = {item.key: item for item in ctx_items}
     assert by_key["filesystem"].status == "unsupported"
-    assert "Proposed contract:" in (by_key["filesystem"].reason or "")
+    assert "-D/--accept-destination-defaults" in (by_key["filesystem"].reason or "")
+    assert "--sandbox" in (by_key["filesystem"].reason or "")
     assert by_key["approval"].status == "unsupported"
-    assert "Proposed contract:" in (by_key["approval"].reason or "")
+    assert "-D/--accept-destination-defaults" in (by_key["approval"].reason or "")
+    assert "--ask-for-approval" in (by_key["approval"].reason or "")
 
     home = tmp_path / "registry"
     dispatcher = DispatcherService(home_dir=home)

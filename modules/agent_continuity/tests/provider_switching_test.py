@@ -16,7 +16,14 @@ from agent_continuity.dispatcher import DispatcherService
 from agent_continuity.dispatcher_cli import build_parser, dispatch
 from agent_continuity.errors import ContinuityError
 from agent_continuity.launch_context import VERIFIED_CAPABILITIES, resolve_portable_launch_context
-from agent_continuity.runtime_discovery import AttachmentState, EvidenceAvailability, EvidenceConfidence, MatchStatus, ProcessLiveness, SessionIdentityState
+from agent_continuity.runtime_discovery import (
+    AttachmentState,
+    EvidenceAvailability,
+    EvidenceConfidence,
+    MatchStatus,
+    ProcessLiveness,
+    SessionIdentityState,
+)
 
 
 def _init_git_repo(path: Path, branch: str = "main") -> None:

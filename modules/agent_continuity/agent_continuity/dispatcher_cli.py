@@ -3572,10 +3572,7 @@ def _run_post_exit_menu(
                 _render_scoped_summary(dispatcher, slot, output_stream)
             return result
         break
-    if termination_unproven:
-        state = "active"
-    else:
-        state = {"2": "completed", "3": "inactive"}.get(choice, "active")
+    state = "active" if termination_unproven else {"2": "completed", "3": "inactive"}.get(choice, "active")
     if state != "active":
         try:
             dispatcher.set_slot_state(
