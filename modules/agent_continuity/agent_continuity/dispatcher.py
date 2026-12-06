@@ -1850,21 +1850,42 @@ class DispatcherService:
                  AND json_extract(payload_json, '$.outcome') = 'native_allocation_completed'""",
             (EventType.DISPATCHER_PROCESS_OBSERVED.value, launch["launch_id"]),
         )
+        bootstrap_attempts = self._rows(
+            """SELECT event_id FROM activity_events
+               WHERE event_type = ? AND json_extract(payload_json, '$.launch_id') = ?
+                 AND json_extract(payload_json, '$.outcome') = 'bootstrap_attempt_started'""",
+            (EventType.DISPATCHER_PROCESS_OBSERVED.value, launch["launch_id"]),
+        )
         reserved_ids = {item["native_session_id"] for item in reserved if item["native_session_id"]}
         claim_ids = {item["native_session_id"] for item in claude_claims if item["native_session_id"]}
         reserved_conflict = (len(reserved_ids) > 1
                              or len(reserved_ids) != int((reserved_count or {}).get("event_count", 0)))
         claim_conflict = len(claim_ids) > 1 or len(claim_ids) != len(claude_claims)
-        return {**launch, "captured_session_id": captured[0]["native_session_id"] if len(captured) == 1 else None,
+        captured_id = captured[0]["native_session_id"] if len(captured) == 1 else None
+        reserved_id = next(iter(reserved_ids)) if len(reserved_ids) == 1 else None
+        native_alloc = native_allocations[0] if len(native_allocations) == 1 else None
+        if captured_id:
+            attempt_state = "captured"
+        elif native_alloc and native_alloc.get("persisted") and native_alloc.get("resumable"):
+            attempt_state = "native_allocated"
+        elif launch.get("provider") == "claude" and reserved_id:
+            attempt_state = "claude_reserved_attempted" if claude_claims else "claude_reserved_unattempted"
+        elif bootstrap_attempts or claude_claims or native_allocation_attempts:
+            attempt_state = "spawn_attempted_uncertain"
+        else:
+            attempt_state = "pre_spawn_unattempted"
+        return {**launch, "captured_session_id": captured_id,
                 "captured_session_conflict": len(captured) > 1,
-                "reserved_session_id": next(iter(reserved_ids)) if len(reserved_ids) == 1 else None,
+                "reserved_session_id": reserved_id,
                 "reserved_session_conflict": reserved_conflict,
                 "reserved_effective_cwds": [item.get("effective_cwd") for item in reserved_contexts],
                 "claude_launch_attempted": bool(claude_claims),
                 "claude_launch_claim_conflict": claim_conflict,
+                "bootstrap_attempted": bool(bootstrap_attempts),
+                "attempt_state": attempt_state,
                 "native_allocation_attempted": bool(native_allocation_attempts),
                 "native_allocation_attempt_conflict": len(native_allocation_attempts) > 1,
-                "native_allocation": native_allocations[0] if len(native_allocations) == 1 else None,
+                "native_allocation": native_alloc,
                 "native_allocation_conflict": len(native_allocations) > 1}
 
     def begin_native_allocation(
