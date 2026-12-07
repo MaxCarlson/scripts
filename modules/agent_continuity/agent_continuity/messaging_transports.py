@@ -10,7 +10,9 @@ from __future__ import annotations
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Protocol
+import subprocess
+import uuid
+from typing import Any, Callable, Protocol
 
 from .errors import ContinuityError
 from .messaging import (
@@ -53,11 +55,128 @@ class CodexSessionOwner(Protocol):
         """Send one request through an already-running owning app-server handle."""
 
 
+class CodexOwnerDiscoveryError(RuntimeError):
+    """Raised when exact Codex App Server owner/thread correlation fails."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass(frozen=True, slots=True)
+class CodexDiscoveredOwner:
+    """Exact already-loaded Codex App Server thread owner verified via read-only RPC."""
+
+    thread_id: str
+    turn_id: str | None
+    client: Any
+    cli_version: str | None = None
+    thread_status: str | None = None
+    can_accept_direct_input: bool | None = None
+
+    def request(self, method: str, params: dict[str, object]) -> object:
+        return _rpc_request(self.client, method, params)
+
+
+def _rpc_request(client: Any, method: str, params: dict[str, object]) -> object:
+    if callable(getattr(client, "request", None)):
+        return client.request(method, params)
+    if callable(getattr(client, "call", None)):
+        return client.call(method, params)
+    raise CodexOwnerDiscoveryError("codex_owner_client_unavailable", "Codex RPC client has no request/call method.")
+
+
+def discover_codex_app_server_owner(
+    client: Any,
+    recipient: RecipientSnapshot,
+    *,
+    expected_cwd: str | None = None,
+    max_pages: int = 20,
+) -> CodexDiscoveredOwner:
+    """Verify exact loaded thread ownership via thread/loaded/list and thread/read.
+
+    Never resumes an unloaded thread, starts a daemon, or attaches to an arbitrary TUI.
+    """
+    if recipient.provider != "codex":
+        raise CodexOwnerDiscoveryError("provider_is_not_codex", "Codex owner discovery requires a codex recipient.")
+    loaded_threads: list[str] = []
+    seen_cursors: set[str] = set()
+    cursor: str | None = None
+    for _ in range(max_pages):
+        params: dict[str, object] = {}
+        if cursor is not None:
+            params["cursor"] = cursor
+        response = _rpc_request(client, "thread/loaded/list", params)
+        if not isinstance(response, dict) or response.get("error"):
+            raise CodexOwnerDiscoveryError("codex_loaded_list_failed", "Codex thread/loaded/list returned an error or invalid payload.")
+        data = response.get("data")
+        if not isinstance(data, list) or not all(isinstance(item, str) for item in data):
+            raise CodexOwnerDiscoveryError("codex_loaded_list_malformed", "Codex thread/loaded/list missing string data list.")
+        loaded_threads.extend(data)
+        next_cursor = response.get("nextCursor")
+        if next_cursor is None:
+            break
+        if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+            raise CodexOwnerDiscoveryError("codex_loaded_list_cursor_invalid", "Codex thread/loaded/list returned an invalid pagination cursor.")
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+    else:
+        raise CodexOwnerDiscoveryError("codex_loaded_list_page_limit", "Codex thread/loaded/list exceeded pagination limit.")
+
+    if recipient.native_session_id not in loaded_threads:
+        raise CodexOwnerDiscoveryError(
+            "codex_thread_not_loaded_on_owner",
+            f"Target thread {recipient.native_session_id!r} is not loaded on this Codex App Server owner.",
+        )
+
+    read_resp = _rpc_request(client, "thread/read", {"threadId": recipient.native_session_id, "includeTurns": True})
+    if not isinstance(read_resp, dict) or read_resp.get("error"):
+        raise CodexOwnerDiscoveryError("codex_thread_read_failed", "Codex thread/read returned an error or invalid payload.")
+    thread = read_resp.get("thread")
+    if not isinstance(thread, dict):
+        raise CodexOwnerDiscoveryError("codex_thread_read_malformed", "Codex thread/read missing thread object.")
+    if thread.get("id") != recipient.native_session_id:
+        raise CodexOwnerDiscoveryError(
+            "codex_owner_thread_identity_mismatch",
+            f"Codex thread/read returned mismatched thread id {thread.get('id')!r}.",
+        )
+    if expected_cwd is not None and thread.get("cwd") != expected_cwd:
+        raise CodexOwnerDiscoveryError(
+            "codex_owner_cwd_mismatch",
+            f"Codex thread/read returned mismatched cwd {thread.get('cwd')!r}.",
+        )
+
+    turn_id: str | None = None
+    turns = thread.get("turns")
+    if isinstance(turns, list) and turns:
+        latest_turn = turns[-1]
+        if isinstance(latest_turn, dict) and latest_turn.get("status") == "inProgress":
+            candidate_id = latest_turn.get("id")
+            if isinstance(candidate_id, str) and candidate_id.strip():
+                turn_id = candidate_id
+
+    cli_version = thread.get("cliVersion") if isinstance(thread.get("cliVersion"), str) else None
+    raw_status = thread.get("status")
+    thread_status = raw_status.get("type") if isinstance(raw_status, dict) and isinstance(raw_status.get("type"), str) else (
+        raw_status if isinstance(raw_status, str) else None
+    )
+    can_direct = thread.get("canAcceptDirectInput") if isinstance(thread.get("canAcceptDirectInput"), bool) else None
+    return CodexDiscoveredOwner(
+        thread_id=recipient.native_session_id,
+        turn_id=turn_id,
+        client=client,
+        cli_version=cli_version,
+        thread_status=thread_status,
+        can_accept_direct_input=can_direct,
+    )
+
+
 class CodexAppServerTransport:
     """Codex app-server adapter requiring an injected exact existing thread owner."""
 
-    def __init__(self, owner: CodexSessionOwner) -> None:
+    def __init__(self, owner: CodexSessionOwner, *, use_queue_add: bool = False) -> None:
         self._owner = owner
+        self._use_queue_add = use_queue_add
 
     def capability(self, recipient: RecipientSnapshot) -> TransportCapability:
         if recipient.provider != "codex":
@@ -66,6 +185,8 @@ class CodexAppServerTransport:
             return TransportCapability(False, "codex_owner_thread_identity_mismatch")
         if not callable(getattr(self._owner, "request", None)):
             return TransportCapability(False, "codex_owner_request_interface_unavailable")
+        if self._use_queue_add:
+            return TransportCapability(True, "codex_exact_existing_thread_queue")
         return TransportCapability(True, "codex_exact_existing_thread")
 
     def deliver(
@@ -75,9 +196,20 @@ class CodexAppServerTransport:
         if not capability.supported:
             raise ValueError(f"Codex message transport unavailable: {capability.code}.")
         turn_id = getattr(self._owner, "turn_id", None)
-        if turn_id:
-            method = "turn/steer"
+        client_message_id: str | None = None
+        if self._use_queue_add:
+            if start_idle_turn:
+                return DeliveryReceipt(TransportOutcome.FAILED, "codex_queue_forbids_implicit_turn_start")
+            client_message_id = f"llmd-{uuid.uuid4().hex[:12]}"
+            method = "thread/queue/add"
             params: dict[str, object] = {
+                "threadId": recipient.native_session_id,
+                "clientUserMessageId": client_message_id,
+                "input": [{"type": "text", "text": body}],
+            }
+        elif turn_id:
+            method = "turn/steer"
+            params = {
                 "threadId": recipient.native_session_id,
                 "expectedTurnId": turn_id,
                 "input": [{"type": "text", "text": body}],
@@ -100,6 +232,21 @@ class CodexAppServerTransport:
             return DeliveryReceipt(TransportOutcome.UNCERTAIN, "codex_server_returned_no_receipt")
         if isinstance(response, dict) and response.get("error"):
             return DeliveryReceipt(TransportOutcome.FAILED, "codex_server_rejected_request")
+        if method == "thread/queue/add":
+            queued = response.get("queuedSubmission") if isinstance(response, dict) else None
+            if (
+                isinstance(queued, dict)
+                and isinstance(queued.get("id"), str)
+                and queued["id"].strip()
+                and queued.get("clientUserMessageId") == client_message_id
+            ):
+                # Enqueue acceptance is never equated with model-visible delivery.
+                return DeliveryReceipt(
+                    TransportOutcome.UNCERTAIN,
+                    "codex_thread_queue_accepted_model_visibility_unconfirmed",
+                    acknowledgement_id=queued["id"],
+                )
+            return DeliveryReceipt(TransportOutcome.UNCERTAIN, "codex_thread_queue_receipt_unverified")
         if method == "turn/steer":
             if isinstance(response, dict) and response.get("turnId") == turn_id:
                 return DeliveryReceipt(TransportOutcome.DELIVERED, "codex_turn_steer_exact_turn_accepted")
@@ -118,6 +265,85 @@ class CodexAppServerTransport:
         ):
             return DeliveryReceipt(TransportOutcome.DELIVERED, "codex_injected_items_exact_thread_accepted")
         return DeliveryReceipt(TransportOutcome.UNCERTAIN, "codex_injected_items_acceptance_unverified")
+
+
+def _default_codex_queue_runner(
+    argv: list[str], *, timeout_seconds: float
+) -> subprocess.CompletedProcess[str]:
+    kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout_seconds,
+        "check": False,
+    }
+    if hasattr(subprocess, "CREATE_NO_WINDOW"):
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    return subprocess.run(argv, **kwargs)
+
+
+class CodexQueueCliTransport:
+    """Bounded adapter for installed `codex queue --thread <id> --message <text>`.
+
+    Never passes `--resume`, never starts a daemon, and never equates queue
+    acceptance with model-visible delivery.
+    """
+
+    def __init__(
+        self,
+        *,
+        executable: str = "codex",
+        remote_addr: str | None = None,
+        cwd: str | None = None,
+        timeout_seconds: float = 10.0,
+        runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    ) -> None:
+        self._executable = executable
+        self._remote_addr = remote_addr
+        self._cwd = cwd
+        self._timeout_seconds = timeout_seconds
+        self._runner = runner or _default_codex_queue_runner
+
+    def capability(self, recipient: RecipientSnapshot) -> TransportCapability:
+        if recipient.provider != "codex":
+            return TransportCapability(False, "provider_is_not_codex")
+        if not recipient.native_session_id.strip():
+            return TransportCapability(False, "codex_thread_identity_missing")
+        return TransportCapability(True, "codex_cli_queue_enqueue_only")
+
+    def deliver(
+        self, recipient: RecipientSnapshot, body: str, *, start_idle_turn: bool
+    ) -> DeliveryReceipt:
+        capability = self.capability(recipient)
+        if not capability.supported:
+            raise ValueError(f"Codex queue transport unavailable: {capability.code}.")
+        if start_idle_turn:
+            return DeliveryReceipt(TransportOutcome.FAILED, "codex_queue_forbids_implicit_resume_or_turn_start")
+        argv = [
+            self._executable,
+            "queue",
+            "--thread",
+            recipient.native_session_id,
+            "--message",
+            body,
+        ]
+        if self._remote_addr:
+            argv.extend(["--remote", self._remote_addr])
+        if self._cwd:
+            argv.extend(["-C", self._cwd])
+        try:
+            completed = self._runner(argv, timeout_seconds=self._timeout_seconds)
+        except subprocess.TimeoutExpired:
+            return DeliveryReceipt(TransportOutcome.UNCERTAIN, "codex_queue_timeout_uncertain")
+        except Exception:
+            return DeliveryReceipt(TransportOutcome.UNCERTAIN, "codex_queue_execution_uncertain")
+        if getattr(completed, "returncode", 1) == 0:
+            return DeliveryReceipt(
+                TransportOutcome.UNCERTAIN,
+                "codex_queue_accepted_model_visibility_unconfirmed",
+            )
+        return DeliveryReceipt(TransportOutcome.FAILED, "codex_queue_rejected")
 
 
 def build_agy_preinvocation_payload(body: str) -> dict[str, object]:
