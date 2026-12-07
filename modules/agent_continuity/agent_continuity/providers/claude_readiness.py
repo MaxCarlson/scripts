@@ -11,29 +11,23 @@ Installed `claude 2.1.337 (Claude Code)` exposes:
 Accordingly, this module:
 1. Provides a read-only `claude agents --json` parser/inspector that keeps
    supervisor short IDs distinct from native `--session-id` UUIDs.
-2. Implements a guarded `ClaudeChannelTransport` (`MessageTransport`) that
-   defaults to explicit unsupported/queue-only for `claude 2.1.337`, and
-   enforces exact session targeting, allowlist/trust, turn semantics, and
-   uncertain-receipt handling against injected fake channel transports.
-3. Preserves explicit unsupported native-goal status and plain-objective fallback.
+2. Keeps `ClaudeChannelTransport` (`MessageTransport`) strictly unsupported /
+   queue-only: Channels remain unqualified, caller Booleans cannot establish
+   trust/ownership/no-turn guarantees, and simulated acceptance is never
+   treated as model-visible delivery.
+3. Preserves explicit unsupported native-goal status and operator-mediated
+   plain-objective fallback.
 """
 
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import Any, Literal
 
 from ..messaging import RecipientSnapshot, TransportOutcome
 from ..messaging_transports import DeliveryReceipt, TransportCapability
 from ..models import Provider
-
-
-class ChannelSender(Protocol):
-    """Injected fake/guarded transport for qualified Claude Channel events."""
-
-    def send_channel_event(self, payload: dict[str, Any]) -> object:
-        """Send one channel notification; return receipt dict or None if unconfirmed."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,50 +98,19 @@ class ClaudeSupervisorInspector:
         return sessions
 
 
-@dataclass(frozen=True, slots=True)
-class ClaudeChannelPreparedState:
-    """Explicit readiness & trust state for one prepared Claude session."""
-
-    session_id: str
-    channels_flag_supported: bool = False
-    channel_enabled_on_session: bool = False
-    allowlist_verified: bool = False
-    trust_verified: bool = False
-    turn_free_guaranteed: bool = False
-    channel_server: str | None = None
-
-
 class ClaudeChannelTransport:
-    """Guarded Claude Channels adapter implementing `MessageTransport`.
+    """Explicitly unsupported/queue-only Claude Channels `MessageTransport` stub.
 
-    By default (`channels_flag_supported=False`, matching installed `claude 2.1.337`),
-    `capability()` returns unsupported so `deliver_one` keeps deliveries queued.
+    Claude Channels (`notifications/claude/channel`) are not supported in
+    installed `claude 2.1.337` and have no qualified model-visible delivery
+    receipt contract. `capability()` therefore always returns `supported=False`
+    so `deliver_one` keeps deliveries queued.
     """
-
-    def __init__(
-        self,
-        prepared: ClaudeChannelPreparedState,
-        sender: ChannelSender | None = None,
-    ) -> None:
-        self._prepared = prepared
-        self._sender = sender
 
     def capability(self, recipient: RecipientSnapshot) -> TransportCapability:
         if recipient.provider != Provider.CLAUDE.value:
             return TransportCapability(False, "provider_is_not_claude")
-        if not self._prepared.channels_flag_supported:
-            return TransportCapability(False, "claude_channels_flag_unsupported_in_installed_cli")
-        if self._prepared.session_id != recipient.native_session_id:
-            return TransportCapability(False, "claude_channel_session_identity_mismatch")
-        if not self._prepared.channel_enabled_on_session:
-            return TransportCapability(False, "claude_channel_not_enabled_on_session")
-        if not self._prepared.allowlist_verified:
-            return TransportCapability(False, "claude_channel_allowlist_unverified")
-        if not self._prepared.trust_verified:
-            return TransportCapability(False, "claude_channel_trust_unverified")
-        if self._sender is None or not callable(getattr(self._sender, "send_channel_event", None)):
-            return TransportCapability(False, "claude_channel_sender_unavailable")
-        return TransportCapability(True, "claude_prepared_channel_ready")
+        return TransportCapability(False, "claude_channels_unsupported")
 
     def deliver(
         self,
@@ -156,41 +119,9 @@ class ClaudeChannelTransport:
         *,
         start_idle_turn: bool,
     ) -> DeliveryReceipt:
+        del body, start_idle_turn
         cap = self.capability(recipient)
-        if not cap.supported:
-            return DeliveryReceipt(TransportOutcome.FAILED, cap.code)
-        if not start_idle_turn and not self._prepared.turn_free_guaranteed:
-            return DeliveryReceipt(TransportOutcome.FAILED, "claude_channel_cannot_guarantee_no_turn")
-        assert self._sender is not None
-        payload = {
-            "method": "notifications/claude/channel",
-            "params": {
-                "sessionId": recipient.native_session_id,
-                "server": self._prepared.channel_server or "llmd",
-                "content": body,
-                "startIdleTurn": start_idle_turn,
-            },
-        }
-        response = self._sender.send_channel_event(payload)
-        if response is None:
-            return DeliveryReceipt(TransportOutcome.UNCERTAIN, "claude_channel_returned_no_receipt")
-        if not isinstance(response, dict):
-            return DeliveryReceipt(TransportOutcome.UNCERTAIN, "claude_channel_malformed_receipt")
-        if response.get("error"):
-            return DeliveryReceipt(TransportOutcome.FAILED, "claude_channel_rejected_event")
-        ack_id = response.get("acknowledgementId")
-        if (
-            response.get("accepted") is True
-            and response.get("sessionId") == recipient.native_session_id
-            and isinstance(ack_id, str)
-            and ack_id.strip()
-        ):
-            return DeliveryReceipt(
-                TransportOutcome.DELIVERED,
-                "claude_channel_exact_session_accepted",
-                acknowledgement_id=ack_id.strip(),
-            )
-        return DeliveryReceipt(TransportOutcome.UNCERTAIN, "claude_channel_acceptance_unverified")
+        return DeliveryReceipt(TransportOutcome.FAILED, cap.code)
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,7 +156,7 @@ class ClaudeGoalAdapter:
             goal_api_supported=False,
             reason="claude_native_goal_unsupported",
             detail=(
-                "claude 2.1.337 has no native /goal facility; "
+                "claude 2.1.337 has no verified native /goal automation API; "
                 "slot.workflow_type remains metadata only."
             ),
         )
@@ -243,6 +174,7 @@ class ClaudeGoalAdapter:
             "mode": "plain_objective_fallback",
             "native_goal_activated": False,
             "starts_new_turn": False,
+            "operator_mediated": True,
             "widens_permissions": False,
             "target_session_id": native_session_id,
             "objective": objective.strip(),

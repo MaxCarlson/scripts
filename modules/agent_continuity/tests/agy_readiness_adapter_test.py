@@ -20,16 +20,18 @@ from agent_continuity.messaging import (
     TransportOutcome,
     resolve_message_recipients,
 )
+from agent_continuity.providers.agy_readiness import (
+    AcpVerificationEvidence,
+    AgyAcpReadinessAdapter,
+    AgyGoalAdapter,
+    build_agy_acp_command,
+    parse_agy_acp_capabilities,
+)
 from agent_continuity.runtime_discovery import (
     EvidenceAvailability,
     MatchStatus,
     ProcessIdentity,
     ProcessLiveness,
-)
-from agent_continuity.providers.agy_readiness import (
-    AgyAcpReadinessAdapter,
-    AgyGoalAdapter,
-    build_agy_acp_command,
 )
 
 
@@ -41,6 +43,21 @@ class _FakeAcpTransport:
     def call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         self.calls.append((method, params))
         return self._responses[method]
+
+
+class _FakeStateVerifier:
+    def __init__(self, evidence: AcpVerificationEvidence) -> None:
+        self._evidence = evidence
+
+    def verify_session(
+        self,
+        *,
+        action: str,
+        session_id: str,
+        rpc_result: dict[str, Any],
+    ) -> AcpVerificationEvidence:
+        del action, session_id, rpc_result
+        return self._evidence
 
 
 def test_agy_acp_command_preserves_sandbox_and_store_isolation() -> None:
@@ -59,64 +76,149 @@ def test_agy_acp_command_preserves_sandbox_and_store_isolation() -> None:
     assert argv.count("--add-dir") == 2
 
 
-def test_agy_acp_adapter_verifies_capabilities_ownership_and_fail_closed() -> None:
-    transport = _FakeAcpTransport({
-        "initialize": {
-            "protocolVersion": 1,
-            "agentInfo": {"name": "agy", "version": "1.5.25"},
-            "agentCapabilities": {
-                "loadSession": True,
-                "sessionCapabilities": {
-                    "resume": False,
-                    "additionalDirectories": True,
-                },
+def test_agy_acp_parses_operator_captured_object_capabilities() -> None:
+    captured_initialize = {
+        "protocolVersion": 1,
+        "agentInfo": {"name": "agy", "version": "1.5.25"},
+        "agentCapabilities": {
+            "loadSession": True,
+            "sessionCapabilities": {
+                "resume": {},
+                "additionalDirectories": {},
             },
         },
-        "session/load": {
-            "sessionId": "agy-sess-1",
-            "cwd": "C:/repo/main",
-            "additionalDirectories": ["C:/repo/extra"],
-        },
-    })
-    adapter = AgyAcpReadinessAdapter(transport, expected_version_prefix="1.5.")
+    }
+    caps = parse_agy_acp_capabilities(captured_initialize)
+    assert caps.protocol_version == 1
+    assert caps.agent_version == "1.5.25"
+    assert caps.load_session is True
+    assert caps.resume_session is True
+    assert caps.additional_directories is True
+    assert caps.idle_push_supported is False
+    assert caps.goal_rpc_supported is False
 
-    loaded = adapter.open_session(
-        action="load",
+    with pytest.raises(ValueError):
+        parse_agy_acp_capabilities({
+            "protocolVersion": 1,
+            "agentCapabilities": {"loadSession": "yes"},
+        })
+    with pytest.raises(ValueError):
+        parse_agy_acp_capabilities({
+            "protocolVersion": 1,
+            "agentCapabilities": {"sessionCapabilities": {"resume": "yes"}},
+        })
+
+
+def test_agy_acp_adapter_requires_independently_verified_effective_state() -> None:
+    captured_init = {
+        "protocolVersion": 1,
+        "agentInfo": {"name": "agy", "version": "1.5.25"},
+        "agentCapabilities": {
+            "loadSession": True,
+            "sessionCapabilities": {
+                "resume": {},
+                "additionalDirectories": {},
+            },
+        },
+    }
+    bare_transport = _FakeAcpTransport({
+        "initialize": captured_init,
+        "session/resume": {"sessionId": "agy-sess-1"},
+    })
+
+    # Without independent verification of cwd/additionalDirectories/store/sandbox/ownership,
+    # readiness MUST fail closed.
+    unverified = AgyAcpReadinessAdapter(bare_transport, expected_version_prefix="1.5.").open_session(
+        action="resume",
         cwd="C:/repo/main",
         session_id="agy-sess-1",
         additional_dirs=("C:/repo/extra",),
         app_data_dir="C:/tmp/agy-app",
         gemini_dir="C:/tmp/agy-gemini",
+        sandbox=True,
     )
-    assert loaded.ok is True
-    assert loaded.session_id == "agy-sess-1"
-    assert loaded.effective_cwd == "C:/repo/main"
-    assert loaded.effective_additional_dirs == ("C:/repo/extra",)
-    assert loaded.capabilities is not None
-    assert loaded.capabilities.idle_push_supported is False
-    assert loaded.capabilities.goal_rpc_supported is False
+    assert unverified.ok is False
+    assert unverified.requested_cwd == "C:/repo/main"
+    assert unverified.effective_cwd is None
+    assert unverified.verified_sandbox is None
+    assert unverified.verified_ownership is False
+    assert set(unverified.unverified_or_mismatched) == {
+        "cwd_unverified",
+        "additional_directories_unverified",
+        "app_data_dir_unverified",
+        "gemini_dir_unverified",
+        "sandbox_unverified",
+        "ownership_unverified",
+    }
 
-    # Unsupported resume capability fails closed
-    resumed = adapter.open_session(action="resume", cwd="C:/repo/main", session_id="agy-sess-1")
-    assert resumed.ok is False
-    assert resumed.reason == "acp_resume_session_unsupported"
-
-    # Mismatched sessionId on load fails closed
-    mismatch_transport = _FakeAcpTransport({
-        "initialize": {
-            "protocolVersion": 1,
-            "agentInfo": {"version": "1.5.25"},
-            "agentCapabilities": {"loadSession": True},
-        },
-        "session/load": {"sessionId": "other-session"},
-    })
-    mismatch = AgyAcpReadinessAdapter(mismatch_transport).open_session(
-        action="load",
+    # Mismatched effective state also fails closed.
+    mismatch_verifier = _FakeStateVerifier(AcpVerificationEvidence(
+        effective_cwd="C:/repo/other",
+        effective_additional_dirs=("C:/repo/wrong",),
+        verified_app_data_dir="C:/tmp/agy-app",
+        verified_gemini_dir="C:/tmp/agy-gemini",
+        verified_sandbox=False,
+        verified_ownership=True,
+    ))
+    mismatched = AgyAcpReadinessAdapter(
+        bare_transport,
+        expected_version_prefix="1.5.",
+        state_verifier=mismatch_verifier,
+    ).open_session(
+        action="resume",
         cwd="C:/repo/main",
         session_id="agy-sess-1",
+        additional_dirs=("C:/repo/extra",),
+        app_data_dir="C:/tmp/agy-app",
+        gemini_dir="C:/tmp/agy-gemini",
+        sandbox=True,
     )
-    assert mismatch.ok is False
-    assert mismatch.reason == "acp_session_identity_mismatch"
+    assert mismatched.ok is False
+    assert set(mismatched.unverified_or_mismatched) == {
+        "cwd_mismatch",
+        "additional_directories_mismatch",
+        "sandbox_mismatch",
+    }
+
+    # Independently verified effective state passes.
+    good_verifier = _FakeStateVerifier(AcpVerificationEvidence(
+        effective_cwd="C:/repo/main",
+        effective_additional_dirs=("C:/repo/extra",),
+        verified_app_data_dir="C:/tmp/agy-app",
+        verified_gemini_dir="C:/tmp/agy-gemini",
+        verified_sandbox=True,
+        verified_ownership=True,
+    ))
+    verified = AgyAcpReadinessAdapter(
+        bare_transport,
+        expected_version_prefix="1.5.",
+        state_verifier=good_verifier,
+    ).open_session(
+        action="resume",
+        cwd="C:/repo/main",
+        session_id="agy-sess-1",
+        additional_dirs=("C:/repo/extra",),
+        app_data_dir="C:/tmp/agy-app",
+        gemini_dir="C:/tmp/agy-gemini",
+        sandbox=True,
+    )
+    assert verified.ok is True
+    assert verified.reason == "acp_session_verified"
+    assert verified.effective_cwd == "C:/repo/main"
+    assert verified.effective_additional_dirs == ("C:/repo/extra",)
+    assert verified.verified_sandbox is True
+    assert verified.verified_ownership is True
+
+    # Mismatched sessionId on load fails closed
+    mismatch_id_transport = _FakeAcpTransport({
+        "initialize": captured_init,
+        "session/load": {"sessionId": "other-session"},
+    })
+    mismatch_id = AgyAcpReadinessAdapter(
+        mismatch_id_transport, state_verifier=good_verifier
+    ).open_session(action="load", cwd="C:/repo/main", session_id="agy-sess-1")
+    assert mismatch_id.ok is False
+    assert mismatch_id.reason == "acp_session_identity_mismatch"
 
 
 def test_agy_goal_adapter_keeps_slot_type_distinct_and_falls_back_safely() -> None:
@@ -146,18 +248,22 @@ def test_agy_goal_adapter_keeps_slot_type_distinct_and_falls_back_safely() -> No
     assert fallback.supported is False
     assert fallback.mode == "plain_objective_fallback"
     assert fallback.starts_new_turn is False
+    assert fallback.operator_mediated is True
     assert fallback.widens_permissions is False
 
-    dup = adapter.plan_goal_action(
-        action="replace",
-        native_session_id="agy-conv-1",
-        objective="Run verification",
-        previous_objective_digest="sha256:same",
-        new_objective_digest="sha256:same",
-        interactive_surface_available=True,
-    )
-    assert dup.supported is False
-    assert dup.reason == "duplicate_objective_suppressed"
+    # Both duplicate activate and duplicate replace are suppressed.
+    for dup_action in ("activate", "replace"):
+        dup = adapter.plan_goal_action(
+            action=dup_action,  # type: ignore[arg-type]
+            native_session_id="agy-conv-1",
+            objective="Run verification",
+            previous_objective_digest="sha256:same",
+            new_objective_digest="sha256:same",
+            interactive_surface_available=True,
+        )
+        assert dup.supported is False
+        assert dup.reason == "duplicate_objective_suppressed"
+        assert dup.starts_new_turn is False
 
     prepared = adapter.plan_goal_action(
         action="activate",
@@ -167,7 +273,8 @@ def test_agy_goal_adapter_keeps_slot_type_distinct_and_falls_back_safely() -> No
     )
     assert prepared.supported is True
     assert prepared.objective == "/goal Finish tests"
-    assert prepared.starts_new_turn is False
+    assert prepared.starts_new_turn is True
+    assert prepared.operator_mediated is True
     assert prepared.widens_permissions is False
 
     cancelled = adapter.plan_goal_action(
@@ -178,6 +285,7 @@ def test_agy_goal_adapter_keeps_slot_type_distinct_and_falls_back_safely() -> No
     assert cancelled.supported is True
     assert cancelled.action == "cancel"
     assert cancelled.objective is None
+    assert cancelled.operator_mediated is True
 
     with pytest.raises(ValueError):
         adapter.plan_goal_action(action="activate", native_session_id="agy-conv-1", objective="  ")
