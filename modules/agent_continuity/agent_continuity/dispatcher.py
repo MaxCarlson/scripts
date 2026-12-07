@@ -21,6 +21,7 @@ from .errors import ContinuityError, ErrorCode
 from .identifiers import generate_id, normalize_path_canonical, normalize_repo_identity, now_utc_iso
 from .launch_context import is_full_commit_object_id
 from .models import EventEnvelope, EventType
+from .native_bootstrap import NativeAllocationStatus, NativeBootstrapRequest, allocate_native_session
 from .service import ADAPTER_VERSION, SCHEMA_EVENT_VERSION, ContinuityService
 
 _VALID_STATES = {"active", "inactive", "completed"}
@@ -2022,8 +2023,6 @@ class DispatcherService:
 
     def reserve_claude_session_id(self, *, launch_id: str, slot_id: str, cwd: str) -> str:
         """Durably allocate exactly one UUID for a pending Claude launch."""
-        from .native_bootstrap import NativeAllocationStatus, NativeBootstrapRequest, allocate_native_session
-
         effective_cwd = str(Path(cwd).resolve())
         with _mutation_lock(self.home_dir):
             self._sync()
