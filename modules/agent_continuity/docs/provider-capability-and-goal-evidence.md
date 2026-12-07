@@ -12,7 +12,7 @@ This document records bounded read-only CLI capability and version evidence obse
 
 ## 2. Goal & Slot-Type Semantics (`D4-03.3`, `D4-04`)
 
-- **Distinct concepts:** `slot.workflow_type` (`standard`, `handoff`, `goal`, `hybrid`, or `None`/untyped), active native goal state, task authorization, and independent completion evidence are strictly separate.
+- **Distinct concepts:** `slot.workflow_type` (`standard`, `handoff`, `goal`, or `None`/untyped), active native goal state, task authorization, and independent completion evidence are strictly separate.
 - **No implicit native goal activation:** Setting `workflow_type="goal"` persists slot metadata and selects `workflow.goal` additive workflow instructions for new Codex/AGY CLI sessions only; it never emits `--goal` or starts a native goal or extra turn.
 - **Preservation across lifecycle operations:** `workflow_type` is preserved across `transfer_slot`, `switch`, `restore` (`rebuild_index`), and native-session replacement (`-N`), and can be explicitly cleared with `llmd workflow-type --clear`.
 - **No replay on exact resume:** `prepare_additive_workflow_init(..., is_new_session=False)` returns `status="skipped_resume"` (`reason="resume_never_replays_init"`, `applied=False`, `prompt_submitted=False`).
