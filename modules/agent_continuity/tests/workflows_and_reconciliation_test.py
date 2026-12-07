@@ -985,3 +985,102 @@ def test_end_to_end_workflow_delivery_transfer_handoff_and_reconcile_cli(tmp_pat
     out = StringIO()
     assert dispatch(parser.parse_args(["-H", str(home), "reconcile", "--slot-id", slot["slot_id"], "-j"]), parser, input_stream=StringIO(), output_stream=out) == 0
     assert json.loads(out.getvalue())["selected_session_preserved"] is True
+
+
+def test_slot_workflow_types_preserved_without_implicit_goal_activation_or_resume_replay(tmp_path: Path) -> None:
+    """D4-03.3 / D4-03.5 / D4-04: preserve slot types across transfer/rebuild, reject Claude init, and never replay on resume."""
+    home = tmp_path / "home"
+    d = DispatcherService(home_dir=home)
+    d.create_gui(alias="GUI-A", apply=True)
+    d.create_gui(alias="GUI-B", apply=True)
+
+    expected_types = {"w-std": "standard", "w-ho": "handoff", "w-goal": "goal", "w-none": None}
+    for name, wtype in expected_types.items():
+        d.create_slot(gui="GUI-A", name=name, apply=True)
+        if wtype is not None:
+            d.set_workflow_type(gui="GUI-A", agent=name, workflow_type=wtype, apply=True)
+        d.transfer_slot(gui="GUI-A", name=name, destination_gui="GUI-B", apply=True)
+
+    d.continuity.rebuild_index(apply=True)
+    reopened = DispatcherService(home_dir=home)
+    for name, wtype in expected_types.items():
+        assert reopened.get_slot(gui="GUI-B", name=name)["workflow_type"] == wtype
+
+    reopened.set_workflow_type(gui="GUI-B", agent="w-goal", workflow_type=None, apply=True)
+    assert reopened.get_slot(gui="GUI-B", name="w-goal")["workflow_type"] is None
+
+    goal_resource = ResourceStatus(
+        resource_id="workflow.goal", revision="v1", digest="sha256:goal",
+        provider="codex", runtime="windows", status="available",
+        installed=True, callable=True, runtime_verified=False,
+        content="Goal instructions.",
+    )
+    goal_prep = prepare_additive_workflow_init(
+        provider="codex", runtime="windows", is_new_session=True,
+        resources=[goal_resource], selection="goal",
+    )
+    assert goal_prep["applied"] is True
+    assert "--goal" not in (goal_prep["delivery_prompt"] or "")
+
+    resume_prep = prepare_additive_workflow_init(
+        provider="codex", runtime="windows", is_new_session=False,
+        resources=[goal_resource], selection="goal",
+        custom_instruction_paths=[str(tmp_path / "custom.md")],
+    )
+    assert resume_prep["applied"] is False
+    assert resume_prep["status"] == "skipped_resume"
+    assert resume_prep["reason"] == "resume_never_replays_init"
+    assert resume_prep["prompt_submitted"] is False
+
+    claude_prep = prepare_additive_workflow_init(
+        provider="claude", runtime="windows", is_new_session=True,
+        resources=[goal_resource], selection="goal",
+    )
+    assert claude_prep["applied"] is False
+    assert claude_prep["status"] == "unsupported"
+    assert claude_prep["provider_snapshot_status"] == "unsupported"
+
+
+def test_llmd_64_91_restart_rebuild_preserves_workflow_provenance_without_permission_widening(tmp_path: Path) -> None:
+    """LLMD-64-91: restart/rebuild preserves workflow provenance and stale-reference fails closed without partial delivery."""
+    home = tmp_path / "home"
+    d = DispatcherService(home_dir=home)
+    d.create_gui(alias="GUI", apply=True)
+    slot = d.create_slot(gui="GUI", name="Worker", apply=True)["details"]
+    d.set_workflow_type(gui="GUI", agent="Worker", workflow_type="handoff", apply=True)
+    launch = d.begin_launch(
+        gui="GUI", name="Worker", provider="codex",
+        cwd=str(tmp_path), apply=True,
+    )["details"]
+    d.confirm_workflow_init_delivered(
+        slot_id=slot["slot_id"], launch_id=launch["launch_id"],
+        provider="codex", environment_id=launch["environment_id"],
+        session_id="codex-session-1",
+        provenance=[{"resource_id": "workflow.handoff", "digest": "sha256:abc", "revision": "v1"}],
+        resource_snapshot={"resources": [{"id": "workflow.handoff", "sha256": "sha256:abc"}]},
+    )
+
+    d.continuity.rebuild_index(apply=True)
+    reopened = DispatcherService(home_dir=home)
+    assert reopened.get_slot(gui="GUI", name="Worker")["workflow_type"] == "handoff"
+    observed = [
+        json.loads(row["payload_json"])
+        for row in reopened._rows("SELECT payload_json FROM activity_events WHERE event_type = 'dispatcher.process_observed'")
+    ]
+    assert any(item.get("outcome") == "workflow_init_delivered" and item.get("native_session_id") == "codex-session-1" for item in observed)
+
+    stale_prep = prepare_additive_workflow_init(
+        provider="codex", runtime="windows", is_new_session=True,
+        resources=[
+            ResourceStatus(
+                resource_id="workflow.handoff", revision="v1", digest="sha256:new",
+                provider="codex", runtime="windows", status="changed",
+                installed=True, callable=True, runtime_verified=False,
+            )
+        ],
+        selection="handoff",
+        expected_digests={"workflow.handoff": "sha256:abc"},
+    )
+    assert stale_prep["applied"] is False
+    assert stale_prep["prompt_submitted"] is False
+    assert stale_prep["limitations"]
