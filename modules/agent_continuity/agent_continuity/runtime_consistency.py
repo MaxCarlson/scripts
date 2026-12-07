@@ -11,7 +11,9 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 from .identifiers import now_utc_iso
 
@@ -22,8 +24,34 @@ CRITICAL_RUNTIME_MODULES: tuple[str, ...] = (
     "agent_continuity.dispatcher_cli",
     "agent_continuity.runtime_discovery",
     "agent_continuity.workspace_ownership",
+    "agent_continuity.workspace_adapters",
+    "agent_continuity.workspace_lifecycle",
     "agent_continuity.interactive",
     "agent_continuity.runtime_consistency",
+    "agent_continuity.workflows",
+    "agent_continuity.environment",
+    "agent_continuity.deployment_compatibility",
+    "agent_continuity.service",
+)
+
+_DIST_METADATA_FILES: tuple[str, ...] = (
+    "METADATA",
+    "RECORD",
+    "WHEEL",
+    "direct_url.json",
+    "entry_points.txt",
+    "INSTALLER",
+    "top_level.txt",
+)
+
+_RUNTIME_GENERATION_KEYS: tuple[str, ...] = (
+    "package_version",
+    "dist_version",
+    "install_mode",
+    "package_origin",
+    "dist_info_fingerprint",
+    "source_fingerprint",
+    "executable",
 )
 
 _WORKER_PYTHON_ENV = "LLMD_WORKER_PYTHON"
@@ -93,14 +121,73 @@ class FreshRuntimeProbeResult:
     diagnostic: str | None = None
 
 
-def _read_distribution_state() -> tuple[str | None, dict[str, Any] | None, str | None]:
+def _file_url_to_path(url: str) -> Path | None:
+    parsed = urlparse(url)
+    if parsed.scheme.lower() != "file":
+        return None
+    raw_path = url2pathname(parsed.path)
+    if parsed.netloc and parsed.netloc.lower() != "localhost":
+        raw_path = f"//{parsed.netloc}{raw_path}"
+    if not raw_path:
+        return None
+    return Path(raw_path).resolve(strict=False)
+
+
+def _compute_dist_info_fingerprint(dist: Any) -> str | None:
+    dist_path = getattr(dist, "_path", None)
+    if dist_path is None:
+        return None
+    p = Path(dist_path)
+    try:
+        if p.is_dir():
+            digest = hashlib.sha256()
+            digest.update(f"dir:{p.name}\n".encode("utf-8"))
+            found_any = False
+            for name in _DIST_METADATA_FILES:
+                candidate = p / name
+                if candidate.is_file():
+                    found_any = True
+                    content = candidate.read_bytes()
+                    digest.update(f"{name}\0{len(content)}\0".encode("utf-8"))
+                    digest.update(content)
+                    digest.update(b"\n")
+            if found_any:
+                return digest.hexdigest()
+        elif p.is_file():
+            content = p.read_bytes()
+            digest = hashlib.sha256()
+            digest.update(f"file:{p.name}\0{len(content)}\0".encode("utf-8"))
+            digest.update(content)
+            return digest.hexdigest()
+        st = p.stat()
+        return f"{p.name}:{st.st_mtime_ns}"
+    except OSError:
+        return None
+
+
+def _inspect_distribution_state(
+    package_origin: Path | None = None,
+) -> tuple[str | None, dict[str, Any] | None, str | None, list[str]]:
     importlib.invalidate_caches()
+    provenance_issues: list[str] = []
+    try:
+        matches = [
+            d
+            for d in importlib_metadata.distributions()
+            if (d.metadata.get("Name") or "").strip().lower().replace("_", "-") == "agent-continuity"
+        ]
+    except Exception:
+        matches = []
+
+    if len(matches) > 1:
+        provenance_issues.append("multiple_distributions")
+
     try:
         dist = importlib_metadata.distribution("agent-continuity")
     except importlib_metadata.PackageNotFoundError:
-        return None, None, None
+        return None, None, None, provenance_issues
     except Exception:
-        return None, None, None
+        return None, None, None, provenance_issues
 
     dist_version = getattr(dist, "version", None)
     direct_url: dict[str, Any] | None = None
@@ -113,21 +200,56 @@ def _read_distribution_state() -> tuple[str | None, dict[str, Any] | None, str |
     except Exception:
         direct_url = None
 
-    dist_info_fp: str | None = None
-    try:
-        dist_path = getattr(dist, "_path", None)
-        if dist_path is not None:
-            p = Path(dist_path)
-            st = p.stat()
-            dist_info_fp = f"{p.name}:{st.st_mtime_ns}"
-    except Exception:
-        dist_info_fp = None
+    dist_info_fp = _compute_dist_info_fingerprint(dist)
 
+    if package_origin is not None:
+        resolved_origin = package_origin.resolve(strict=False)
+        is_editable = bool(
+            isinstance(direct_url, dict)
+            and isinstance(direct_url.get("dir_info"), dict)
+            and direct_url["dir_info"].get("editable")
+        )
+        if is_editable:
+            url = direct_url.get("url") if isinstance(direct_url, dict) else None
+            editable_root = _file_url_to_path(url) if isinstance(url, str) else None
+            if editable_root is None:
+                provenance_issues.append("ambiguous_editable_origin")
+            elif not resolved_origin.is_relative_to(editable_root):
+                provenance_issues.append("editable_origin_mismatch")
+        elif dist_version is not None:
+            origin_matched = False
+            located_exists = False
+            try:
+                located = dist.locate_file("agent_continuity/__init__.py")
+            except Exception:
+                located = None
+            if located is not None:
+                located_path = Path(str(located)).resolve(strict=False)
+                if located_path.exists():
+                    located_exists = True
+                    origin_matched = located_path == resolved_origin
+            if located_exists:
+                if not origin_matched:
+                    provenance_issues.append("installed_origin_mismatch")
+            else:
+                dist_path = getattr(dist, "_path", None)
+                if dist_path is not None:
+                    site_root = Path(dist_path).resolve(strict=False).parent
+                    if not resolved_origin.is_relative_to(site_root):
+                        provenance_issues.append("installed_origin_mismatch")
+                else:
+                    provenance_issues.append("installed_origin_mismatch")
+
+    return dist_version, direct_url, dist_info_fp, provenance_issues
+
+
+def _read_distribution_state() -> tuple[str | None, dict[str, Any] | None, str | None]:
+    dist_version, direct_url, dist_info_fp, _ = _inspect_distribution_state()
     return dist_version, direct_url, dist_info_fp
 
 
 def compute_package_source_fingerprint(package_dir: Path) -> str | None:
-    """Compute a deterministic fingerprint of Python source files under *package_dir*."""
+    """Compute a deterministic content-identity SHA-256 fingerprint of Python source files under *package_dir*."""
     if not package_dir.is_dir():
         return None
     digest = hashlib.sha256()
@@ -140,20 +262,26 @@ def compute_package_source_fingerprint(package_dir: Path) -> str | None:
         if not entries:
             return None
         for rel_path, file_path in entries:
-            st = file_path.stat()
-            digest.update(f"{rel_path}\0{st.st_size}\0{st.st_mtime_ns}\n".encode("utf-8"))
+            content = file_path.read_bytes()
+            digest.update(f"{rel_path}\0{len(content)}\0".encode("utf-8"))
+            digest.update(content)
+            digest.update(b"\n")
     except OSError:
         return None
     return digest.hexdigest()
 
 
 def resolve_target_python(fallback_executable: Path | None = None) -> Path:
-    """Resolve the target Python executable for fresh-runtime probes and handoffs."""
+    """Resolve the target Python executable for fresh-runtime probes and handoffs.
+
+    ``LLMD_WORKER_PYTHON`` is read from the process environment (inherited at
+    process startup, not refreshed externally). When set to a non-empty value,
+    it never silently falls back to *fallback_executable* or ``sys.executable``;
+    an invalid or missing path is returned as-is so callers fail closed.
+    """
     override = os.environ.get(_WORKER_PYTHON_ENV, "").strip()
     if override:
-        candidate = Path(override).expanduser()
-        if candidate.exists():
-            return candidate.resolve()
+        return Path(override).expanduser().resolve(strict=False)
     if fallback_executable is not None:
         return fallback_executable
     return Path(sys.executable).resolve()
@@ -203,8 +331,11 @@ def detect_runtime_drift(snapshot: RuntimeSnapshot) -> RuntimeDriftReport:
         reasons.append("worker_python_env_changed")
 
     target_python = resolve_target_python(snapshot.executable)
-    if not target_python.exists():
-        reasons.append("target_python_missing")
+    if not target_python.exists() or not target_python.is_file():
+        if current_worker_env is not None:
+            reasons.append("invalid_worker_python_override")
+        else:
+            reasons.append("target_python_missing")
 
     return RuntimeDriftReport(
         drifted=bool(reasons),
@@ -229,7 +360,11 @@ def build_runtime_probe_payload() -> dict[str, Any]:
 
     import agent_continuity
 
-    dist_version, direct_url, dist_info_fp = _read_distribution_state()
+    package_origin = Path(agent_continuity.__file__).resolve()
+    source_fingerprint = compute_package_source_fingerprint(package_origin.parent)
+    dist_version, direct_url, dist_info_fp, provenance_issues = _inspect_distribution_state(
+        package_origin=package_origin
+    )
     install_mode = "wheel_or_standard"
     if isinstance(direct_url, dict) and isinstance(direct_url.get("dir_info"), dict):
         if direct_url["dir_info"].get("editable"):
@@ -238,28 +373,76 @@ def build_runtime_probe_payload() -> dict[str, Any]:
         install_mode = "uninstalled_or_source"
 
     pkg_version = str(agent_continuity.__version__)
+    version_mismatch = bool(dist_version is not None and dist_version != pkg_version)
+    if version_mismatch and "version_mismatch" not in provenance_issues:
+        provenance_issues.append("version_mismatch")
+
+    worker_python_env = os.environ.get(_WORKER_PYTHON_ENV, "").strip() or None
+    worker_python_valid: bool | None = None
+    if worker_python_env is not None:
+        worker_candidate = Path(worker_python_env).expanduser()
+        worker_python_valid = worker_candidate.exists() and worker_candidate.is_file()
+        if not worker_python_valid:
+            provenance_issues.append("invalid_worker_python_override")
+
+    installed_runtime_qualified = bool(
+        len(missing) == 0 and len(provenance_issues) == 0 and dist_version is not None
+    )
+    if len(missing) == 0 and len(provenance_issues) == 0:
+        runtime_qualification = "installed" if dist_version is not None else "source_only"
+    else:
+        runtime_qualification = "inconsistent"
+
     return {
-        "ok": len(missing) == 0,
+        "ok": len(missing) == 0 and len(provenance_issues) == 0,
         "package_version": pkg_version,
         "dist_version": dist_version,
-        "version_mismatch": bool(dist_version is not None and dist_version != pkg_version),
+        "version_mismatch": version_mismatch,
         "install_mode": install_mode,
-        "package_origin": str(Path(agent_continuity.__file__).resolve()),
+        "installed_runtime_qualified": installed_runtime_qualified,
+        "runtime_qualification": runtime_qualification,
+        "provenance_issues": provenance_issues,
+        "package_origin": str(package_origin),
         "direct_url": direct_url,
         "dist_info_fingerprint": dist_info_fp,
+        "source_fingerprint": source_fingerprint,
         "executable": str(Path(sys.executable).resolve()),
+        "worker_python_env": worker_python_env,
+        "worker_python_valid": worker_python_valid,
         "loaded_modules": loaded,
         "failed_modules": missing,
     }
 
 
-def probe_fresh_runtime(target_python: Path, *, timeout: float = 15.0) -> FreshRuntimeProbeResult:
-    """Spawn a fresh Python subprocess to verify critical LLMD imports before handoff."""
-    if not target_python.exists():
+def extract_runtime_generation(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract the immutable runtime-generation fields bound across probe and handoff."""
+    return {key: payload.get(key) for key in _RUNTIME_GENERATION_KEYS}
+
+
+def verify_runtime_generation(
+    expected: Mapping[str, Any],
+    actual: Mapping[str, Any],
+) -> tuple[bool, tuple[str, ...]]:
+    """Compare *actual* probe payload against the *expected* runtime generation."""
+    mismatches: list[str] = []
+    for key in _RUNTIME_GENERATION_KEYS:
+        if actual.get(key) != expected.get(key):
+            mismatches.append(key)
+    return not mismatches, tuple(mismatches)
+
+
+def probe_fresh_runtime(
+    target_python: Path,
+    *,
+    timeout: float = 15.0,
+    require_installed: bool = False,
+) -> FreshRuntimeProbeResult:
+    """Spawn a fresh Python subprocess to verify critical LLMD imports and provenance before handoff."""
+    if not target_python.exists() or not target_python.is_file():
         return FreshRuntimeProbeResult(
             ok=False,
             target_python=target_python,
-            diagnostic=f"Target Python executable does not exist: {target_python}",
+            diagnostic=f"Target Python executable does not exist or is not a file: {target_python}",
         )
     cmd = [str(target_python), "-m", "agent_continuity.dispatcher_cli", "--runtime-probe"]
     try:
@@ -284,17 +467,28 @@ def probe_fresh_runtime(target_python: Path, *, timeout: float = 15.0) -> FreshR
     except json.JSONDecodeError:
         payload = None
 
-    if proc.returncode != 0 or not isinstance(payload, dict) or not payload.get("ok"):
+    issues = list(payload.get("provenance_issues") or ()) if isinstance(payload, dict) else []
+    if isinstance(payload, dict) and payload.get("version_mismatch") and "version_mismatch" not in issues:
+        issues.append("version_mismatch")
+    if require_installed and isinstance(payload, dict):
+        if payload.get("dist_version") is None or payload.get("install_mode") == "uninstalled_or_source":
+            issues.append("installed_runtime_required")
+
+    if proc.returncode != 0 or not isinstance(payload, dict) or not payload.get("ok") or issues:
         failed = payload.get("failed_modules") if isinstance(payload, dict) else None
-        detail = ""
+        parts: list[str] = []
         if failed:
-            detail = "; ".join(f"{item.get('module')}: {item.get('error')}" for item in failed)
-        elif stderr:
-            detail = stderr.splitlines()[-1]
-        elif stdout:
-            detail = stdout.splitlines()[-1]
-        else:
-            detail = f"exit code {proc.returncode}"
+            parts.append("; ".join(f"{item.get('module')}: {item.get('error')}" for item in failed))
+        if issues:
+            parts.append("provenance issues: " + ", ".join(str(item) for item in issues))
+        if not parts:
+            if stderr:
+                parts.append(stderr.splitlines()[-1])
+            elif stdout:
+                parts.append(stdout.splitlines()[-1])
+            else:
+                parts.append(f"exit code {proc.returncode}")
+        detail = "; ".join(parts)
         return FreshRuntimeProbeResult(
             ok=False,
             target_python=target_python,

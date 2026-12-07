@@ -421,6 +421,7 @@ def test_cross_process_long_running_wrapper_survives_reinstall_and_switches_in_f
 def test_all_directed_provider_switches_fresh_and_reused_via_fresh_runtime_handoff(
     tmp_path, monkeypatch, source_provider, dest_provider, reuse_session
 ):
+    """In-process stale-snapshot/monkeypatched handoff wrapper driving real child post-exit-handoff execution."""
     seed_ids = {
         "codex": "01a23283-9ab0-7c83-ad39-c70b0540da9f",
         "agy": "b5e37cd8-1731-4e38-a65f-7ac044ca1ce4",
@@ -599,10 +600,13 @@ def test_post_exit_handoff_refuses_when_slot_changed_concurrently(tmp_path):
         cwd=str(work_dir),
         apply=True,
     )
+    expected_generation = rc.extract_runtime_generation(rc.build_runtime_probe_payload())
     payload = {
         "choice": "4",
         "slot_id": slot["slot_id"],
         "exited_session_identity": ["codex", slot["current"]["environment_id"], "01a23283-9ab0-7c83-ad39-c70b0540da9f"],
+        "expected_runtime_generation": expected_generation,
+        "require_installed_runtime": False,
         "provider": "codex",
         "opposite_provider": "agy",
         "use_color": False,
@@ -701,3 +705,247 @@ def test_early_pending_reservation_rejection_across_start_and_switch(tmp_path, m
         )
     assert launch_id in str(exc_info.value)
     assert len(dispatcher.list_pending_launches(gui="LLM-Dispatcher")) == 1
+
+
+def _write_fake_dist_info(
+    site_dir: Path,
+    *,
+    version: str,
+    editable_root: Path | None = None,
+    installed_origin_root: Path | None = None,
+) -> Path:
+    dist_info = site_dir / f"agent_continuity-{version}.dist-info"
+    dist_info.mkdir(parents=True, exist_ok=True)
+    (dist_info / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: agent-continuity\nVersion: {version}\n",
+        encoding="utf-8",
+    )
+    if editable_root is not None:
+        (dist_info / "direct_url.json").write_text(
+            json.dumps({"url": editable_root.resolve().as_uri(), "dir_info": {"editable": True}}),
+            encoding="utf-8",
+        )
+    if installed_origin_root is not None:
+        (dist_info / "RECORD").write_text(
+            f"{(installed_origin_root / 'agent_continuity' / '__init__.py').as_posix()},,\n",
+            encoding="utf-8",
+        )
+    return dist_info
+
+
+def test_source_fingerprint_detects_same_size_preserved_mtime_edit(tmp_path):
+    import shutil
+
+    module_root = Path(__file__).resolve().parents[1]
+    pkg_copy = tmp_path / "pkg_copy" / "agent_continuity"
+    shutil.copytree(module_root / "agent_continuity", pkg_copy)
+
+    fp_initial = rc.compute_package_source_fingerprint(pkg_copy)
+    assert fp_initial is not None
+
+    init_file = pkg_copy / "__init__.py"
+    orig_bytes = init_file.read_bytes()
+    orig_stat = init_file.stat()
+
+    # Touch mtime without changing bytes -> fingerprint must stay identical.
+    os.utime(init_file, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns + 5_000_000_000))
+    assert rc.compute_package_source_fingerprint(pkg_copy) == fp_initial
+
+    # Same-length edit with restored original mtime -> content identity must detect change.
+    edited = orig_bytes.replace(b'__version__ = "', b'__version__ = "')
+    if edited == orig_bytes:
+        idx = orig_bytes.find(b"2")
+        assert idx != -1
+        edited = orig_bytes[:idx] + b"9" + orig_bytes[idx + 1 :]
+    assert len(edited) == len(orig_bytes)
+    init_file.write_bytes(edited)
+    os.utime(init_file, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+
+    fp_after = rc.compute_package_source_fingerprint(pkg_copy)
+    assert fp_after is not None
+    assert fp_after != fp_initial
+
+
+def test_probe_rejects_mismatched_metadata_wrong_origin_multiple_dists_and_source_vs_installed(tmp_path, monkeypatch):
+    import shutil
+
+    monkeypatch.chdir(tmp_path)
+    module_root = Path(__file__).resolve().parents[1]
+    pkg_parent = tmp_path / "pkg_src"
+    shutil.copytree(module_root / "agent_continuity", pkg_parent / "agent_continuity")
+
+    # 1. Legitimate source-only execution (no dist-info): ok=True, runtime_qualification="source_only",
+    #    accepted when require_installed=False, rejected when require_installed=True.
+    monkeypatch.setenv("PYTHONPATH", str(pkg_parent))
+    source_only_probe = rc.probe_fresh_runtime(Path(sys.executable), require_installed=False)
+    assert source_only_probe.ok is True, source_only_probe.diagnostic
+    assert source_only_probe.payload is not None
+    assert source_only_probe.payload["install_mode"] == "uninstalled_or_source"
+    assert source_only_probe.payload["runtime_qualification"] == "source_only"
+    assert source_only_probe.payload["installed_runtime_qualified"] is False
+
+    require_installed_probe = rc.probe_fresh_runtime(Path(sys.executable), require_installed=True)
+    assert require_installed_probe.ok is False
+    assert "installed_runtime_required" in (require_installed_probe.diagnostic or "")
+
+    # 2. Mismatched dist metadata (2.7.0 dist-info vs 2.8.2 package) -> rejected!
+    site_mismatch = tmp_path / "site_mismatch"
+    _write_fake_dist_info(site_mismatch, version="2.7.0", editable_root=pkg_parent)
+    monkeypatch.setenv("PYTHONPATH", f"{pkg_parent}{os.pathsep}{site_mismatch}")
+    mismatch_probe = rc.probe_fresh_runtime(Path(sys.executable))
+    assert mismatch_probe.ok is False
+    assert mismatch_probe.payload is not None
+    assert mismatch_probe.payload["version_mismatch"] is True
+    assert "version_mismatch" in mismatch_probe.payload["provenance_issues"]
+    assert mismatch_probe.payload["runtime_qualification"] == "inconsistent"
+
+    # 3. Wrong editable origin (dist-info points to a different directory) -> rejected!
+    site_wrong_origin = tmp_path / "site_wrong_origin"
+    wrong_root = tmp_path / "other_checkout"
+    wrong_root.mkdir()
+    _write_fake_dist_info(site_wrong_origin, version=__version__, editable_root=wrong_root)
+    monkeypatch.setenv("PYTHONPATH", f"{pkg_parent}{os.pathsep}{site_wrong_origin}")
+    origin_probe = rc.probe_fresh_runtime(Path(sys.executable))
+    assert origin_probe.ok is False
+    assert origin_probe.payload is not None
+    assert "editable_origin_mismatch" in origin_probe.payload["provenance_issues"]
+
+    # 4. Wrong non-editable installed origin (RECORD points elsewhere) -> rejected!
+    site_wrong_installed = tmp_path / "site_wrong_installed"
+    other_site_pkg = tmp_path / "other_site_pkg"
+    (other_site_pkg / "agent_continuity").mkdir(parents=True)
+    (other_site_pkg / "agent_continuity" / "__init__.py").write_text(f'__version__ = "{__version__}"\n', encoding="utf-8")
+    _write_fake_dist_info(site_wrong_installed, version=__version__, installed_origin_root=other_site_pkg)
+    monkeypatch.setenv("PYTHONPATH", f"{pkg_parent}{os.pathsep}{site_wrong_installed}")
+    installed_origin_probe = rc.probe_fresh_runtime(Path(sys.executable))
+    assert installed_origin_probe.ok is False
+    assert installed_origin_probe.payload is not None
+    assert "installed_origin_mismatch" in installed_origin_probe.payload["provenance_issues"]
+
+    # 5. Multiple distributions on sys.path -> rejected!
+    site_dup_a = tmp_path / "site_dup_a"
+    site_dup_b = tmp_path / "site_dup_b"
+    _write_fake_dist_info(site_dup_a, version=__version__, editable_root=pkg_parent)
+    _write_fake_dist_info(site_dup_b, version="2.7.0", editable_root=pkg_parent)
+    monkeypatch.setenv("PYTHONPATH", f"{pkg_parent}{os.pathsep}{site_dup_a}{os.pathsep}{site_dup_b}")
+    dup_probe = rc.probe_fresh_runtime(Path(sys.executable))
+    assert dup_probe.ok is False
+    assert dup_probe.payload is not None
+    assert "multiple_distributions" in dup_probe.payload["provenance_issues"]
+
+
+def test_invalid_llmd_worker_python_fails_closed_without_silent_fallback(tmp_path, monkeypatch):
+    work_dir = tmp_path / "workspace"
+    dispatcher, slot = _seed_slot(tmp_path, cwd=work_dir)
+    snapshot = rc.capture_runtime_snapshot()
+
+    missing_python = tmp_path / "nonexistent_python.exe"
+    monkeypatch.setenv("LLMD_WORKER_PYTHON", str(missing_python))
+
+    resolved = rc.resolve_target_python(Path(sys.executable))
+    assert resolved == missing_python.resolve(strict=False)
+    drift = rc.detect_runtime_drift(snapshot)
+    assert drift.drifted is True
+    assert "invalid_worker_python_override" in drift.reasons
+
+    stdin_buf = StringIO("4\n1\n")
+    stdout_buf = StringIO()
+    token = _RUNTIME_SNAPSHOT.set(snapshot)
+    try:
+        rc_code = _run_post_exit_menu(
+            dispatcher,
+            slot=slot,
+            exited_session_identity=("codex", slot["current"]["environment_id"], slot["current"]["native_session_id"]),
+            provider="codex",
+            opposite_provider="agy",
+            use_color=False,
+            show_summary=False,
+            input_stream=stdin_buf,
+            output_stream=stdout_buf,
+            native_args=(),
+            cwd_override=None,
+            launcher_terminal_context=None,
+        )
+    finally:
+        _RUNTIME_SNAPSHOT.reset(token)
+
+    output = stdout_buf.getvalue()
+    assert rc_code == 0
+    assert "Refused post-exit transition" in output
+    assert "No slot state or pending launch was reserved" in output
+    assert dispatcher.list_pending_launches(gui="LLM-Dispatcher") == []
+
+    # Directory path override must also fail closed without falling back.
+    dir_override = tmp_path / "some_dir"
+    dir_override.mkdir()
+    monkeypatch.setenv("LLMD_WORKER_PYTHON", str(dir_override))
+    assert rc.resolve_target_python(Path(sys.executable)) == dir_override.resolve(strict=False)
+    probe = rc.probe_fresh_runtime(rc.resolve_target_python(Path(sys.executable)))
+    assert probe.ok is False
+
+
+def test_cross_process_probe_to_handoff_generation_change_refuses_before_slot_mutation(tmp_path, monkeypatch):
+    import shutil
+
+    module_root = Path(__file__).resolve().parents[1]
+    pkg_parent = tmp_path / "pkg_src"
+    shutil.copytree(module_root / "agent_continuity", pkg_parent / "agent_continuity")
+
+    work_dir = tmp_path / "workspace"
+    dispatcher, slot = _seed_slot(tmp_path, cwd=work_dir)
+    monkeypatch.chdir(work_dir)
+    monkeypatch.setenv("PYTHONPATH", str(pkg_parent))
+
+    # Capture stale snapshot, then run _maybe_handoff_stale_runtime so probe runs against pkg_src,
+    # and mutate pkg_src/__init__.py between probe_fresh_runtime and run_post_exit_handoff.
+    real_snapshot = rc.capture_runtime_snapshot()
+    stale_snapshot = rc.RuntimeSnapshot(
+        package_version=real_snapshot.package_version,
+        dist_version=real_snapshot.dist_version,
+        package_dir=pkg_parent / "agent_continuity",
+        package_origin=pkg_parent / "agent_continuity" / "__init__.py",
+        direct_url=real_snapshot.direct_url,
+        dist_info_fingerprint=real_snapshot.dist_info_fingerprint,
+        source_fingerprint="stale-fingerprint-before-update",
+        executable=real_snapshot.executable,
+        worker_python_env=real_snapshot.worker_python_env,
+        captured_at=real_snapshot.captured_at,
+    )
+
+    real_run_handoff = rc.run_post_exit_handoff
+
+    def _mutate_between_probe_and_handoff(target_python, *, home_dir, payload, stdin_text):
+        init_file = pkg_parent / "agent_continuity" / "__init__.py"
+        init_file.write_text(init_file.read_text(encoding="utf-8") + "\n# toctou race\n", encoding="utf-8")
+        return real_run_handoff(target_python, home_dir=home_dir, payload=payload, stdin_text=stdin_text)
+
+    monkeypatch.setattr(rc, "run_post_exit_handoff", _mutate_between_probe_and_handoff)
+
+    stdout_buf = StringIO()
+    token = _RUNTIME_SNAPSHOT.set(stale_snapshot)
+    try:
+        rc_code = _run_post_exit_menu(
+            dispatcher,
+            slot=slot,
+            exited_session_identity=("codex", slot["current"]["environment_id"], slot["current"]["native_session_id"]),
+            provider="codex",
+            opposite_provider="agy",
+            use_color=False,
+            show_summary=False,
+            input_stream=StringIO("4\n3\nn\n1\n"),
+            output_stream=stdout_buf,
+            native_args=(),
+            cwd_override=None,
+            launcher_terminal_context=None,
+        )
+    finally:
+        _RUNTIME_SNAPSHOT.reset(token)
+
+    output = stdout_buf.getvalue()
+    assert rc_code == 2, output
+    assert "Runtime generation changed between probe and handoff execution" in output
+    assert "source_fingerprint" in output
+    assert dispatcher.list_pending_launches(gui="LLM-Dispatcher") == []
+    refreshed = dispatcher.get_slot_by_id(slot["slot_id"])
+    assert refreshed["state"] == "active"
+    assert refreshed["current"]["provider"] == "codex"

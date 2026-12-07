@@ -3721,8 +3721,11 @@ def _maybe_handoff_stale_runtime(
         file=output_stream,
         flush=True,
     )
-    probe = _runtime_consistency.probe_fresh_runtime(drift.target_python)
-    if not probe.ok:
+    probe = _runtime_consistency.probe_fresh_runtime(
+        drift.target_python,
+        require_installed=(snapshot.dist_version is not None),
+    )
+    if not probe.ok or not isinstance(probe.payload, dict):
         print(
             f"Refused post-exit transition: {probe.diagnostic}\n"
             "No slot state or pending launch was reserved; the slot remains active.\n"
@@ -3737,6 +3740,8 @@ def _maybe_handoff_stale_runtime(
         "slot_id": slot["slot_id"],
         "exited_session_identity": list(exited_session_identity),
         "expected_slot_state": slot.get("state"),
+        "expected_runtime_generation": _runtime_consistency.extract_runtime_generation(probe.payload),
+        "require_installed_runtime": snapshot.dist_version is not None,
         "provider": provider,
         "opposite_provider": opposite_provider,
         "use_color": bool(use_color),
@@ -3793,6 +3798,35 @@ def _handle_post_exit_handoff(
     choice = str(payload.get("choice", ""))
     if choice not in {"4", "5", "6"}:
         raise ContinuityError(ErrorCode.INVALID_INPUT, f"Unsupported post-exit handoff choice {choice!r}.")
+    expected_generation = payload.get("expected_runtime_generation")
+    if not isinstance(expected_generation, dict) or not expected_generation:
+        raise ContinuityError(
+            ErrorCode.INVALID_INPUT,
+            "Post-exit handoff payload is missing expected_runtime_generation.",
+        )
+    actual_probe = _runtime_consistency.build_runtime_probe_payload()
+    require_installed = bool(payload.get("require_installed_runtime"))
+    if (
+        not actual_probe.get("ok")
+        or actual_probe.get("version_mismatch")
+        or actual_probe.get("provenance_issues")
+        or (require_installed and not actual_probe.get("installed_runtime_qualified"))
+    ):
+        issues = ", ".join(str(x) for x in (actual_probe.get("provenance_issues") or ())) or "probe_not_ok"
+        print(
+            f"Refused post-exit handoff: fresh runtime provenance is inconsistent ({issues}); "
+            "no slot state or pending launch was modified.",
+            file=output_stream,
+        )
+        return 2
+    generation_ok, mismatches = _runtime_consistency.verify_runtime_generation(expected_generation, actual_probe)
+    if not generation_ok:
+        print(
+            "Runtime generation changed between probe and handoff execution "
+            f"({', '.join(mismatches)}); no slot state or pending launch was modified.",
+            file=output_stream,
+        )
+        return 2
     slot_id = str(payload.get("slot_id", ""))
     expected_identity = tuple(payload.get("exited_session_identity") or ())
     expected_state = payload.get("expected_slot_state")
