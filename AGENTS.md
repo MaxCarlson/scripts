@@ -19,6 +19,7 @@ This file applies to work in `scripts/`. Codex loads it automatically. Use `REPO
 | Shared validation or installer change | `validation-targets.json`, `Invoke-Tests.ps1`, and the relevant `docs/agent/` guide |
 | Substantial or resumed multi-stage work | `project_root/docs/HANDOFF.md`, `project_root/docs/plans/HANDOFF.md`, and the active plan's `STATUS.md` and `checklist.md`; open detailed plan/stage files as needed |
 | Hybrid browser/local work | `docs/agent/HYBRID_REMOTE_LOCAL_DEVELOPMENT_WORKFLOW.md` |
+| Plan checklists, progress or proposals | `C:\Users\mcarls\src\plans\AGENTS.md`; write only through its `tools/plan.py` |
 
 `MODULE_STANDARDS.md` is a compatibility index to the split standards. Read it when updating standards or following an older module reference. For module-owned planning, use the module's `docs/plans/`; use `scripts/docs/plans/` for shared or repository-wide work.
 
