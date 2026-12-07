@@ -24,6 +24,7 @@ from uuid import uuid4
 
 from . import __version__
 from . import native_bootstrap as _native_bootstrap
+from . import runtime_consistency as _runtime_consistency
 from . import runtime_discovery as _runtime_discovery
 from . import workspace_ownership as _workspace_ownership
 from .dispatcher import DispatcherService
@@ -67,6 +68,9 @@ _PROFILE_CONTEXT: ContextVar[dict[str, Any] | None] = ContextVar("llmd_profile_c
 _PROFILE_ARGV: ContextVar[tuple[str, ...]] = ContextVar("llmd_profile_argv", default=())
 _LAUNCH_PROMPT: ContextVar[str | None] = ContextVar("llmd_launch_prompt", default=None)
 _ONE_TIME_PROMPT: ContextVar[str | None] = ContextVar("llmd_one_time_prompt", default=None)
+_RUNTIME_SNAPSHOT: ContextVar[_runtime_consistency.RuntimeSnapshot | None] = ContextVar(
+    "llmd_runtime_snapshot", default=None
+)
 _MAX_LAUNCH_PROMPT_BYTES = 1_048_576
 
 
@@ -88,7 +92,9 @@ def _run_provider_process(argv: Sequence[str], **kwargs: Any) -> subprocess.Comp
 
 def _exact_launched_provider_pid(observation: Any, *, launched_wrapper_pid: int) -> int | None:
     """Return the provider PID only when exact live session evidence descends from this launch."""
-    from .runtime_discovery import MatchStatus, ProcessLiveness, SessionIdentityState
+    MatchStatus = _runtime_discovery.MatchStatus
+    ProcessLiveness = _runtime_discovery.ProcessLiveness
+    SessionIdentityState = _runtime_discovery.SessionIdentityState
 
     if observation is None or getattr(observation, "identity_conflict", True) or getattr(
         observation, "evidence_conflict", True
@@ -251,6 +257,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-c", "--color", choices=("auto", "always", "never"), default="auto",
                         help="Color human-readable output (default: auto).")
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--runtime-probe", action="store_true", help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
     from .messaging_cli import register_messaging_subcommands
     from .workspace_cli import register_workspace_subcommands
@@ -607,9 +614,14 @@ def build_parser() -> argparse.ArgumentParser:
     pane.add_argument("--attempt", type=int, help=argparse.SUPPRESS)
     pane.add_argument("--reservation-launch-id", help=argparse.SUPPRESS)
     pane.add_argument("--pane-id", help=argparse.SUPPRESS)
+    handoff = sub.add_parser("post-exit-handoff", help=argparse.SUPPRESS)
+    _add_common_options(handoff)
+    handoff.add_argument("--payload-json", required=True, help=argparse.SUPPRESS)
     # argparse renders help=SUPPRESS literally for subparser choices. Keep the
-    # parser routable for terminal_launcher while hiding its internal command.
-    sub._choices_actions[:] = [action for action in sub._choices_actions if action.dest != "pane-run"]
+    # parser routable for terminal_launcher and runtime handoff while hiding internal commands.
+    sub._choices_actions[:] = [
+        action for action in sub._choices_actions if action.dest not in {"pane-run", "post-exit-handoff"}
+    ]
 
     return parser
 
@@ -3628,6 +3640,210 @@ def _run_pane_locked(
     }
 
 
+def _execute_post_exit_choice(
+    dispatcher: DispatcherService,
+    *,
+    choice: str,
+    slot: dict[str, Any],
+    opposite_provider: str,
+    input_stream: TextIO,
+    output_stream: TextIO,
+    native_args: Sequence[str],
+    cwd_override: str | None,
+    launcher_terminal_context: str | None,
+) -> int | None:
+    if choice == "4":
+        target_provider, switch_input = _choose_exit_switch_provider(
+            input_stream, output_stream, default_provider=opposite_provider
+        )
+        try:
+            return _switch_after_exit(
+                dispatcher,
+                slot,
+                target_provider,
+                input_stream=switch_input,
+                output_stream=output_stream,
+                native_args=native_args,
+                cwd_override=cwd_override,
+                launcher_terminal_context=launcher_terminal_context,
+            )
+        except ContinuityError as exc:
+            print(f"Provider switch could not proceed: {exc}", file=output_stream)
+            return None
+    if choice == "5":
+        return _switch_to_existing_agent(
+            dispatcher,
+            slot,
+            input_stream=input_stream,
+            output_stream=output_stream,
+            native_args=native_args,
+            cwd_override=cwd_override,
+            launcher_terminal_context=launcher_terminal_context,
+        )
+    if choice == "6":
+        return _create_agent_after_exit(
+            dispatcher,
+            slot,
+            input_stream=input_stream,
+            output_stream=output_stream,
+            native_args=native_args,
+            cwd_override=cwd_override,
+            launcher_terminal_context=launcher_terminal_context,
+        )
+    return None
+
+
+def _maybe_handoff_stale_runtime(
+    dispatcher: DispatcherService,
+    *,
+    choice: str,
+    slot: dict[str, Any],
+    exited_session_identity: tuple[str, str, str],
+    provider: str,
+    opposite_provider: str,
+    use_color: bool,
+    show_summary: bool,
+    input_stream: TextIO,
+    output_stream: TextIO,
+    native_args: Sequence[str],
+    cwd_override: str | None,
+    launcher_terminal_context: str | None,
+) -> tuple[str, int | None]:
+    snapshot = _RUNTIME_SNAPSHOT.get()
+    if snapshot is None:
+        return "proceed", None
+    drift = _runtime_consistency.detect_runtime_drift(snapshot)
+    if not drift.drifted:
+        return "proceed", None
+    reasons_text = ", ".join(drift.reasons)
+    print(
+        f"Runtime update detected ({reasons_text}); verifying fresh runtime before transition...",
+        file=output_stream,
+        flush=True,
+    )
+    probe = _runtime_consistency.probe_fresh_runtime(drift.target_python)
+    if not probe.ok:
+        print(
+            f"Refused post-exit transition: {probe.diagnostic}\n"
+            "No slot state or pending launch was reserved; the slot remains active.\n"
+            "Run `llmd doctor` to inspect the environment, repair the installation if needed, "
+            "and re-run `llmd switch` or `llmd continue` in a fresh shell.",
+            file=output_stream,
+            flush=True,
+        )
+        return "blocked", None
+    payload = {
+        "choice": choice,
+        "slot_id": slot["slot_id"],
+        "exited_session_identity": list(exited_session_identity),
+        "expected_slot_state": slot.get("state"),
+        "provider": provider,
+        "opposite_provider": opposite_provider,
+        "use_color": bool(use_color),
+        "show_summary": bool(show_summary),
+        "native_args": list(native_args),
+        "cwd_override": cwd_override,
+        "launcher_terminal_context": launcher_terminal_context,
+        "color_mode": _current_color_mode(),
+    }
+    interactive_stdio = (
+        input_stream is sys.stdin
+        and output_stream is sys.stdout
+        and input_stream.isatty()
+        and output_stream.isatty()
+    )
+    stdin_text = None if interactive_stdio else input_stream.read()
+    try:
+        proc = _runtime_consistency.run_post_exit_handoff(
+            drift.target_python,
+            home_dir=dispatcher.home_dir,
+            payload=payload,
+            stdin_text=stdin_text,
+        )
+    except Exception as exc:
+        print(
+            f"Refused post-exit transition: fresh-runtime handoff failed ({type(exc).__name__}: {exc}).\n"
+            "No slot state or pending launch was reserved; the slot remains active.",
+            file=output_stream,
+            flush=True,
+        )
+        return "blocked", None
+    if not interactive_stdio:
+        if proc.stdout:
+            output_stream.write(proc.stdout)
+        if proc.stderr:
+            output_stream.write(proc.stderr)
+        output_stream.flush()
+    return "handoff", proc.returncode
+
+
+def _handle_post_exit_handoff(
+    dispatcher: DispatcherService,
+    args: argparse.Namespace,
+    *,
+    input_stream: TextIO,
+    output_stream: TextIO,
+) -> int:
+    try:
+        payload = json.loads(args.payload_json)
+    except json.JSONDecodeError as exc:
+        raise ContinuityError(ErrorCode.INVALID_INPUT, f"Invalid post-exit handoff payload: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ContinuityError(ErrorCode.INVALID_INPUT, "Post-exit handoff payload must be a JSON object.")
+    choice = str(payload.get("choice", ""))
+    if choice not in {"4", "5", "6"}:
+        raise ContinuityError(ErrorCode.INVALID_INPUT, f"Unsupported post-exit handoff choice {choice!r}.")
+    slot_id = str(payload.get("slot_id", ""))
+    expected_identity = tuple(payload.get("exited_session_identity") or ())
+    expected_state = payload.get("expected_slot_state")
+    slot = dispatcher.get_slot_by_id(slot_id)
+    if _session_identity(slot) != expected_identity or (
+        expected_state is not None and slot.get("state") != expected_state
+    ):
+        print(
+            "Slot state changed before fresh-runtime handoff; no slot state or pending launch was modified.",
+            file=output_stream,
+        )
+        return 2
+    color_token = _COLOR_MODE.set(str(payload.get("color_mode") or _current_color_mode()))
+    try:
+        result = _execute_post_exit_choice(
+            dispatcher,
+            choice=choice,
+            slot=slot,
+            opposite_provider=str(payload.get("opposite_provider") or ""),
+            input_stream=input_stream,
+            output_stream=output_stream,
+            native_args=tuple(payload.get("native_args") or ()),
+            cwd_override=payload.get("cwd_override"),
+            launcher_terminal_context=payload.get("launcher_terminal_context"),
+        )
+        if result is None:
+            return _run_post_exit_menu(
+                dispatcher,
+                slot=slot,
+                exited_session_identity=(
+                    str(expected_identity[0]),
+                    str(expected_identity[1]),
+                    str(expected_identity[2]),
+                ),
+                provider=str(payload.get("provider") or ""),
+                opposite_provider=str(payload.get("opposite_provider") or ""),
+                use_color=bool(payload.get("use_color", False)),
+                show_summary=bool(payload.get("show_summary", False)),
+                input_stream=input_stream,
+                output_stream=output_stream,
+                native_args=tuple(payload.get("native_args") or ()),
+                cwd_override=payload.get("cwd_override"),
+                launcher_terminal_context=payload.get("launcher_terminal_context"),
+            )
+        if payload.get("show_summary"):
+            _render_scoped_summary(dispatcher, slot, output_stream)
+        return result
+    finally:
+        _COLOR_MODE.reset(color_token)
+
+
 def _run_post_exit_menu(
     dispatcher: DispatcherService,
     *,
@@ -3671,36 +3887,39 @@ def _run_post_exit_menu(
                 file=output_stream,
             )
             continue
-        if choice == "4":
-            target_provider, switch_input = _choose_exit_switch_provider(
-                input_stream, output_stream, default_provider=opposite_provider
+        if choice in {"4", "5", "6"}:
+            status, handoff_rc = _maybe_handoff_stale_runtime(
+                dispatcher,
+                choice=choice,
+                slot=slot,
+                exited_session_identity=exited_session_identity,
+                provider=provider,
+                opposite_provider=opposite_provider,
+                use_color=use_color,
+                show_summary=show_summary,
+                input_stream=input_stream,
+                output_stream=output_stream,
+                native_args=native_args,
+                cwd_override=cwd_override,
+                launcher_terminal_context=launcher_terminal_context,
             )
-            try:
-                result = _switch_after_exit(dispatcher, slot, target_provider,
-                                            input_stream=switch_input, output_stream=output_stream,
-                                            native_args=native_args, cwd_override=cwd_override,
-                                            launcher_terminal_context=launcher_terminal_context)
-            except ContinuityError as exc:
-                print(f"Provider switch could not proceed: {exc}", file=output_stream)
+            if status == "blocked":
                 continue
+            if status == "handoff":
+                return int(handoff_rc or 0)
+            result = _execute_post_exit_choice(
+                dispatcher,
+                choice=choice,
+                slot=slot,
+                opposite_provider=opposite_provider,
+                input_stream=input_stream,
+                output_stream=output_stream,
+                native_args=native_args,
+                cwd_override=cwd_override,
+                launcher_terminal_context=launcher_terminal_context,
+            )
             if result is None:
                 continue
-            if show_summary:
-                _render_scoped_summary(dispatcher, slot, output_stream)
-            return result
-        if choice == "5":
-            result = _switch_to_existing_agent(dispatcher, slot, input_stream=input_stream,
-                                               output_stream=output_stream, native_args=native_args,
-                                               cwd_override=cwd_override,
-                                               launcher_terminal_context=launcher_terminal_context)
-            if show_summary:
-                _render_scoped_summary(dispatcher, slot, output_stream)
-            return result
-        if choice == "6":
-            result = _create_agent_after_exit(dispatcher, slot, input_stream=input_stream,
-                                              output_stream=output_stream, native_args=native_args,
-                                              cwd_override=cwd_override,
-                                              launcher_terminal_context=launcher_terminal_context)
             if show_summary:
                 _render_scoped_summary(dispatcher, slot, output_stream)
             return result
@@ -5015,6 +5234,7 @@ def _doctor_report(dispatcher: DispatcherService, gui: str | None = None, agent:
                      "mutation_lock": lock},
         "scope": {"gui": gui, "agent": agent}, "agents": [], "pending_launches": [],
         "inconsistencies": [],
+        "runtime": _runtime_consistency.build_runtime_probe_payload(),
         "limitations": ["Lock observations cover this local runtime only; they do not prove external provider inactivity.",
                         "A lock timeout does not establish a stale lock or identify the blocked operation."],
     }
@@ -5627,6 +5847,10 @@ def dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser, *, input
     profile_token = _PROFILE_CONTEXT.set(None)
     profile_argv_token = _PROFILE_ARGV.set(())
     prompt_token = _LAUNCH_PROMPT.set(None)
+    existing_snapshot = _RUNTIME_SNAPSHOT.get()
+    snapshot_token = _RUNTIME_SNAPSHOT.set(
+        existing_snapshot if existing_snapshot is not None else _runtime_consistency.capture_runtime_snapshot()
+    )
     started = time.monotonic()
     startup_enabled = bool(args.command in {"start", "continue", "switch", "review", "return", "last"}
                            and getattr(args, "apply", False) and not getattr(args, "json_output", False))
@@ -5636,6 +5860,7 @@ def dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser, *, input
         with temporary_vt_processing(output_stream, _current_color_mode()):
             return _dispatch_impl(args, parser, input_stream=input_stream, output_stream=output_stream)
     finally:
+        _RUNTIME_SNAPSHOT.reset(snapshot_token)
         _STARTUP_STARTED.reset(started_token)
         _STARTUP_PROGRESS.reset(progress_token)
         _PROFILE_ARGV.reset(profile_argv_token)
@@ -5850,6 +6075,8 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
         if args.command == "continue" and args.agent_name and not args.gui:
             raise ContinuityError(ErrorCode.INVALID_INPUT, "A GUI is required when an agent is specified.")
     dispatcher = DispatcherService(home_dir=args.home)
+    if args.command == "post-exit-handoff":
+        return _handle_post_exit_handoff(dispatcher, args, input_stream=input_stream, output_stream=output_stream)
     if args.command in {"send", "messages"}:
         from .messaging_cli import handle_messaging_command
 
@@ -6121,6 +6348,8 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
             )
         if reuse:
             current_slot = dispatcher.get_slot(gui=args.gui, name=args.agent_name)
+            if args.apply:
+                _reject_existing_pending_launch(dispatcher, current_slot)
             expected_current = _session_identity(current_slot)
             if current_slot["state"] == "completed":
                 raise ContinuityError(ErrorCode.INVALID_INPUT,
@@ -6184,6 +6413,8 @@ def _dispatch_impl(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
                                  portable_context_resolved=True)
         else:
             current_slot = dispatcher.get_slot(gui=args.gui, name=args.agent_name)
+            if args.apply:
+                _reject_existing_pending_launch(dispatcher, current_slot)
             current = current_slot["current"]
             expected_current = ((current["provider"], current["environment_id"], current["native_session_id"])
                                 if current else None)
@@ -6522,6 +6753,32 @@ def _ask_confirmation(input_stream: TextIO, output_stream: TextIO, prompt: str, 
     return response in {"y", "yes"}
 
 
+def _reject_existing_pending_launch(dispatcher: DispatcherService, slot: dict[str, Any] | None) -> None:
+    """Fail fast before discovery or confirmation when *slot* already has a pending launch."""
+    if not slot:
+        return
+    pending = dispatcher._row(
+        "SELECT launch_id, provider, environment_id FROM dispatcher_pending_launches "
+        "WHERE slot_id = ? AND status = 'pending' ORDER BY requested_at DESC, launch_id DESC LIMIT 1",
+        (slot["slot_id"],),
+    )
+    if pending is None:
+        return
+    raise ContinuityError(
+        ErrorCode.INVALID_INPUT,
+        (
+            f"A {pending['provider']} launch ({pending['launch_id']}) is already pending for agent "
+            f"{slot['name']!r} (unresolved pending launch); inspect `llmd pending` or `llmd recover` first."
+        ),
+        {
+            "slot_id": slot["slot_id"],
+            "launch_id": pending["launch_id"],
+            "provider": pending["provider"],
+            "environment_id": pending["environment_id"],
+        },
+    )
+
+
 def _start(
     dispatcher: DispatcherService,
     args: argparse.Namespace,
@@ -6546,6 +6803,8 @@ def _start(
     current = slot["current"] if slot else None
     expected_current = ((current["provider"], current["environment_id"], current["native_session_id"])
                         if current else None)
+    if args.apply:
+        _reject_existing_pending_launch(dispatcher, slot)
 
     if current and not args.new:
         if (getattr(args, "instruction_files", ()) or getattr(args, "replace_instructions", False)
@@ -6709,6 +6968,10 @@ def _start(
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if getattr(args, "runtime_probe", False):
+        probe = _runtime_consistency.build_runtime_probe_payload()
+        print(json.dumps(probe, ensure_ascii=False), file=sys.stdout)
+        return 0 if probe.get("ok") else 1
     try:
         return dispatch(args, parser, input_stream=sys.stdin, output_stream=sys.stdout)
     except ContinuityError as exc:
