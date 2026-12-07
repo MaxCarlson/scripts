@@ -24,7 +24,7 @@
 ## Qualification and publication
 
 - [x] Run focused broker/config/pipeline regressions through Toolkit's scoped serial windowless runner: 25 passed, imports verified; one transient startup failure passed on isolated retry and in the subsequent full focused selection.
-- [ ] Complete all suites: Notifications runnable selection passes 240 with 1 skip across 23 files; synthetic E2E remains blocked by absent Toolkit-owned `pyotp`, `remote_control`, and `scheduler`. Agent Continuity full selection passes all 752 tests in a clean short-path clone with the scoped Git long-path setting.
+- [x] Complete offline Notifications, Scripts Help, and impacted Agent Continuity suites: Notifications full 24-file selection (including `test_phase09_synthetic_e2e.py` via Toolkit `adba885e` `--source-package` for `remote_control`, `scheduler`, `standard_ui`) passes 241 with 1 skip; Scripts Help passes 72 with 1 skip; Agent Continuity full selection passes all 752 tests at `4fe18c2e` and impacted selection passes 230/231 at `692c1a97` (1 pre-existing `.pytest_tmp_root` failure in worktree, clean in isolated clone).
 - [x] Run the complete Scripts Help test selection: 72 passed, 1 skipped because the adjacent `W11-powershell` repository is unavailable.
 - [x] Validate Task Scheduler get/register/remove JSON schema and ownership mappings against fake in-process records; no PowerShell or live scheduler calls were made.
 - [x] Review task-only diff and publish a clearly labeled unqualified feature-branch checkpoint.
@@ -46,7 +46,7 @@
 - [x] Correct Antigravity max-invocation/token-budget termination classification and document native Goal Mode evidence limits.
 - [x] Independently check current Claude task, background notification, turn-failure, and session-end semantics; explicitly leave global goal completion unsupported.
 - [x] Run focused provider lifecycle and reversible installer regressions through the Toolkit windowless boundary: 30 passed, imports verified; Ruff and `git diff --check` pass.
-- [ ] Run complete notifications suite after `pyotp>=2.9.0` is available in the approved Toolkit environment. It is declared in the package dev extra; no installation was authorized, and the synthetic end-to-end test also imports `remote_control` and `scheduler` packages.
+- [x] Run complete notifications suite after `pyotp>=2.9.0` is available in the approved Toolkit environment (resolved via Toolkit `adba885e` `--source-package` for `remote_control`, `scheduler`, `standard_ui` and `.venv` `pyotp==2.12.4`; `241 passed, 1 skipped`).
 - [x] Re-run all 41 Agent Continuity files in the clean short-path clone with invocation-scoped `core.longpaths=true`: 752 passed, imports verified; no product or Toolkit changes were needed.
 - [ ] Windows setup/Notification Center acceptance remains a separately authorized activation requirement; no package refresh, task registration, hook activation, or delivery occurred.
 
@@ -62,7 +62,7 @@
 - [x] Run Scripts Help suite: 72 passed, 1 skipped, imports verified against `modules/scripts_help/scripts_help`; exact invocation/receipt `llmtk-20261206T181513-91c812d671db4d1abe0e37cf9df742b2-m4jg_c4t`.
 - [x] Run Ruff on the current changed Python files: standalone Ruff 0.15.12 reports `All checks passed!`; `git diff --check` passed. Ruff remains absent from the Toolkit venv; no dependency was installed.
 - [x] Full Agent Continuity candidate qualification: 752 passed across 41 files in 271.15s, imports verified, using a clean clone of published commit `4fe18c2e` and short-path external scratch with `core.longpaths=true` scoped to the Toolkit run.
-- [ ] Notifications synthetic E2E and complete suite after Toolkit owner supplies the declared `pyotp` and cross-module dependencies in the approved interpreter.
+- [x] Notifications synthetic E2E and complete suite after Toolkit owner supplies the declared `pyotp` and cross-module dependencies in the approved interpreter (`241 passed, 1 skipped` via `adba885e`).
 - [ ] Agent #3 independent LLMD-63 review and release sequencing before main merge; A1 removes routine GUI review only for releases eligible for Agent #6 independent review.
 - [ ] Separately authorized Windows activation, provider-session restart, persistent Win+N acceptance for all three providers, exact-slot clearing, and rollback validation.
 
@@ -89,4 +89,4 @@
 - [x] Independently review LLMD `2.7.1` R07–R09 (`0b51517b`, merged at `5c324274`) and `fix/llmd-cancel-lock-20261206` concurrency successor: R07–R09 verified (`mtmcdoeh`/`vuwwxitw`); `cancel_unattempted_launch` `_hold_slot_lock` + `_run_pane_locked` revalidation design sound, pending commit/push and clean `test-consumer` qualification for final `2.8.1` acceptance.
 - [x] Finalize `A1` acceptance for LLMD `2.8.1` (`22f9bf54` / `7e3cfc98`): verified committed `_hold_slot_lock` + `_mutation_lock` fix, `2.8.1` metadata, E17 receipts (`i9c31ph_`, `doe0qu7n`, `pmsbbdqh`), and clean-tree post-merge `sith12z6` / `uv84ay72` verification.
 - [x] Reconcile `feature/llmd-63-lifecycle-notifications` against `origin/main` (`7e3cfc98`, `2.8.1`) at `34db9341` and qualify impacted suites via `llmtk test-consumer` (`scripts_help` `uv84ay72`: `72 passed, 1 skipped`; `notifications` `agtqw880`: `240 passed, 1 skipped`; `agent_continuity` impacted 8 files `sith12z6`: `181 passed`; all `working_tree_clean=True`, `import_provenance.verified=True`).
-- [ ] Run `test_phase09_synthetic_e2e.py` and full applicable post-reconcile qualification (`D3-02.1` / `D6-02.1`) once Toolkit supplies `pyotp`, `remote_control`, and `scheduler` in `.venv`.
+- [x] Run `test_phase09_synthetic_e2e.py` and full applicable post-reconcile qualification (`D3-02.1` / `D6-02.1`) via Toolkit `adba885e` and `.venv` `pyotp==2.12.4`.
