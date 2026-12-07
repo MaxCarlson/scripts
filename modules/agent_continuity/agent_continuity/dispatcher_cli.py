@@ -3721,9 +3721,12 @@ def _maybe_handoff_stale_runtime(
         file=output_stream,
         flush=True,
     )
+    require_installed_runtime = bool(
+        snapshot.dist_version is not None or drift.current_dist_version is not None
+    )
     probe = _runtime_consistency.probe_fresh_runtime(
         drift.target_python,
-        require_installed=(snapshot.dist_version is not None),
+        require_installed=require_installed_runtime,
     )
     if not probe.ok or not isinstance(probe.payload, dict):
         print(
@@ -3741,7 +3744,7 @@ def _maybe_handoff_stale_runtime(
         "exited_session_identity": list(exited_session_identity),
         "expected_slot_state": slot.get("state"),
         "expected_runtime_generation": _runtime_consistency.extract_runtime_generation(probe.payload),
-        "require_installed_runtime": snapshot.dist_version is not None,
+        "require_installed_runtime": require_installed_runtime,
         "provider": provider,
         "opposite_provider": opposite_provider,
         "use_color": bool(use_color),

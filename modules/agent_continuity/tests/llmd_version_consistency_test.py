@@ -948,4 +948,203 @@ def test_cross_process_probe_to_handoff_generation_change_refuses_before_slot_mu
     assert dispatcher.list_pending_launches(gui="LLM-Dispatcher") == []
     refreshed = dispatcher.get_slot_by_id(slot["slot_id"])
     assert refreshed["state"] == "active"
+
+
+def test_startup_inconsistent_installation_refuses_post_exit_transition_without_drift_while_preserving_source_only(
+    tmp_path, monkeypatch
+):
+    import shutil
+
+    from agent_continuity.dispatcher_cli import _maybe_handoff_stale_runtime
+
+    work_dir = tmp_path / "workspace"
+    dispatcher, slot = _seed_slot(tmp_path, cwd=work_dir)
+    monkeypatch.chdir(work_dir)
+
+    # 1. Legitimate source-only execution (no dist-info): must proceed in-process without handoff.
+    source_snapshot = rc.capture_runtime_snapshot()
+    if source_snapshot.dist_version is None:
+        source_drift = rc.detect_runtime_drift(source_snapshot)
+        assert source_drift.drifted is False
+        assert source_drift.reasons == ()
+
+        def _unexpected_probe(*_args, **_kwargs):
+            raise AssertionError("Healthy source-only runtime should not trigger fresh-runtime probe")
+
+        monkeypatch.setattr(rc, "probe_fresh_runtime", _unexpected_probe)
+        token = _RUNTIME_SNAPSHOT.set(source_snapshot)
+        try:
+            status, handoff_rc = _maybe_handoff_stale_runtime(
+                dispatcher,
+                choice="4",
+                slot=slot,
+                exited_session_identity=("codex", slot["current"]["environment_id"], slot["current"]["native_session_id"]),
+                provider="codex",
+                opposite_provider="agy",
+                use_color=False,
+                show_summary=False,
+                input_stream=StringIO("2\nn\n"),
+                output_stream=StringIO(),
+                native_args=(),
+                cwd_override=None,
+                launcher_terminal_context=None,
+            )
+        finally:
+            _RUNTIME_SNAPSHOT.reset(token)
+        assert (status, handoff_rc) == ("proceed", None)
+        monkeypatch.undo()
+        monkeypatch.chdir(work_dir)
+
+    # 2. Installation already inconsistent at wrapper startup (e.g., 2.7.0 dist-info vs 2.8.2 source)
+    #    with zero on-disk changes during the session: must NOT return "proceed", must fail closed.
+    module_root = Path(__file__).resolve().parents[1]
+    pkg_parent = tmp_path / "pkg_src"
+    shutil.copytree(module_root / "agent_continuity", pkg_parent / "agent_continuity")
+    site_mismatch = tmp_path / "site_mismatch"
+    _write_fake_dist_info(site_mismatch, version="2.7.0", editable_root=pkg_parent)
+
+    monkeypatch.syspath_prepend(str(site_mismatch))
+    monkeypatch.setenv("PYTHONPATH", f"{module_root}{os.pathsep}{site_mismatch}")
+    inconsistent_snapshot = rc.capture_runtime_snapshot()
+    assert inconsistent_snapshot.dist_version == "2.7.0"
+    assert inconsistent_snapshot.package_version == __version__
+
+    drift = rc.detect_runtime_drift(inconsistent_snapshot)
+    assert drift.drifted is True
+    assert "version_mismatch" in drift.reasons
+
+    stdout_buf = StringIO()
+    token = _RUNTIME_SNAPSHOT.set(inconsistent_snapshot)
+    try:
+        rc_code = _run_post_exit_menu(
+            dispatcher,
+            slot=slot,
+            exited_session_identity=("codex", slot["current"]["environment_id"], slot["current"]["native_session_id"]),
+            provider="codex",
+            opposite_provider="agy",
+            use_color=False,
+            show_summary=False,
+            input_stream=StringIO("4\n1\n"),
+            output_stream=stdout_buf,
+            native_args=(),
+            cwd_override=None,
+            launcher_terminal_context=None,
+        )
+    finally:
+        _RUNTIME_SNAPSHOT.reset(token)
+
+    output = stdout_buf.getvalue()
+    assert rc_code == 0
+    assert "Refused post-exit transition" in output
+    assert "No slot state or pending launch was reserved" in output
+    assert dispatcher.list_pending_launches(gui="LLM-Dispatcher") == []
+    assert dispatcher.get_slot_by_id(slot["slot_id"])["state"] == "active"
+
+
+def test_missing_or_unreadable_fingerprints_fail_closed_across_probe_and_generation_verification(
+    tmp_path, monkeypatch
+):
+    # 1. Empty .dist-info directory must return None (no mtime fallback).
+    empty_dist_info = tmp_path / "agent_continuity-2.8.2.dist-info"
+    empty_dist_info.mkdir()
+
+    class _FakeDist:
+        _path = empty_dist_info
+
+    assert rc._compute_dist_info_fingerprint(_FakeDist()) is None
+
+    # 2. verify_runtime_generation must reject missing/empty source or installed dist fingerprints
+    #    even when expected and actual match as None/"".
+    base_source_only = {
+        "package_version": __version__,
+        "dist_version": None,
+        "install_mode": "uninstalled_or_source",
+        "package_origin": str(Path(rc.__file__).resolve()),
+        "dist_info_fingerprint": None,
+        "source_fingerprint": "abc123",
+        "executable": str(Path(sys.executable).resolve()),
+    }
+    assert rc.verify_runtime_generation(base_source_only, dict(base_source_only)) == (True, ())
+
+    missing_source_gen = {**base_source_only, "source_fingerprint": None}
+    ok_src, mismatches_src = rc.verify_runtime_generation(missing_source_gen, dict(missing_source_gen))
+    assert ok_src is False
+    assert "source_fingerprint_unavailable" in mismatches_src
+
+    missing_dist_fp_gen = {
+        **base_source_only,
+        "dist_version": __version__,
+        "install_mode": "editable",
+        "dist_info_fingerprint": None,
+    }
+    ok_dist, mismatches_dist = rc.verify_runtime_generation(missing_dist_fp_gen, dict(missing_dist_fp_gen))
+    assert ok_dist is False
+    assert "dist_info_fingerprint_unavailable" in mismatches_dist
+
+    # 3. build_runtime_probe_payload must mark unavailable fingerprints as inconsistent (ok=False).
+    monkeypatch.setattr(rc, "compute_package_source_fingerprint", lambda _pkg_dir: None)
+    probe_no_src = rc.build_runtime_probe_payload()
+    assert probe_no_src["ok"] is False
+    assert "source_fingerprint_unavailable" in probe_no_src["provenance_issues"]
+    assert probe_no_src["runtime_qualification"] == "inconsistent"
+    monkeypatch.undo()
+
+    monkeypatch.setattr(
+        rc,
+        "_inspect_distribution_state",
+        lambda package_origin=None: (__version__, {"url": "file:///x", "dir_info": {"editable": True}}, None, []),
+    )
+    probe_no_dist_fp = rc.build_runtime_probe_payload()
+    assert probe_no_dist_fp["ok"] is False
+    assert probe_no_dist_fp["installed_runtime_qualified"] is False
+    assert "dist_info_fingerprint_unavailable" in probe_no_dist_fp["provenance_issues"]
+    monkeypatch.undo()
+
+    # 4. probe_fresh_runtime must fail closed if a child payload omits required fingerprints even with ok=True.
+    fake_payload = json.dumps({**base_source_only, "ok": True, "source_fingerprint": None, "provenance_issues": []})
+    monkeypatch.setattr(
+        rc.subprocess,
+        "run",
+        lambda *_args, **_kwargs: subprocess.CompletedProcess(args=[], returncode=0, stdout=fake_payload, stderr=""),
+    )
+    probe_res = rc.probe_fresh_runtime(Path(sys.executable))
+    assert probe_res.ok is False
+    assert "source_fingerprint_unavailable" in (probe_res.diagnostic or "")
+    monkeypatch.undo()
+
+    # 5. post-exit-handoff must reject expected_runtime_generation with unavailable source_fingerprint.
+    work_dir = tmp_path / "workspace"
+    dispatcher, slot = _seed_slot(tmp_path, cwd=work_dir)
+    handoff_payload = {
+        "choice": "4",
+        "slot_id": slot["slot_id"],
+        "exited_session_identity": [
+            slot["current"]["provider"],
+            slot["current"]["environment_id"],
+            slot["current"]["native_session_id"],
+        ],
+        "expected_slot_state": slot["state"],
+        "expected_runtime_generation": missing_source_gen,
+        "require_installed_runtime": False,
+        "provider": "codex",
+        "opposite_provider": "agy",
+        "use_color": False,
+        "show_summary": False,
+        "native_args": [],
+        "cwd_override": None,
+        "launcher_terminal_context": None,
+    }
+    parser = build_parser()
+    out = StringIO()
+    rc_code = dispatch(
+        parser.parse_args(["-H", str(dispatcher.home_dir), "post-exit-handoff", "--payload-json", json.dumps(handoff_payload)]),
+        parser,
+        input_stream=StringIO(),
+        output_stream=out,
+    )
+    assert rc_code == 2
+    assert "source_fingerprint_unavailable" in out.getvalue()
+    assert dispatcher.list_pending_launches(gui="LLM-Dispatcher") == []
+    refreshed = dispatcher.get_slot_by_id(slot["slot_id"])
+    assert refreshed["state"] == "active"
     assert refreshed["current"]["provider"] == "codex"

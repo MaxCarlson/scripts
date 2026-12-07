@@ -153,14 +153,14 @@ def _compute_dist_info_fingerprint(dist: Any) -> str | None:
                     digest.update(b"\n")
             if found_any:
                 return digest.hexdigest()
-        elif p.is_file():
+            return None
+        if p.is_file():
             content = p.read_bytes()
             digest = hashlib.sha256()
             digest.update(f"file:{p.name}\0{len(content)}\0".encode("utf-8"))
             digest.update(content)
             return digest.hexdigest()
-        st = p.stat()
-        return f"{p.name}:{st.st_mtime_ns}"
+        return None
     except OSError:
         return None
 
@@ -309,22 +309,37 @@ def capture_runtime_snapshot() -> RuntimeSnapshot:
 
 
 def detect_runtime_drift(snapshot: RuntimeSnapshot) -> RuntimeDriftReport:
-    """Compare *snapshot* against current on-disk package, metadata, and worker pointer."""
+    """Compare *snapshot* against current on-disk package, metadata, provenance, and worker pointer."""
     reasons: list[str] = []
     if not snapshot.package_origin.exists():
         reasons.append("package_origin_missing")
 
     current_source_fp = compute_package_source_fingerprint(snapshot.package_dir)
-    if current_source_fp != snapshot.source_fingerprint:
+    if not current_source_fp or not snapshot.source_fingerprint:
+        reasons.append("source_fingerprint_unavailable")
+    elif current_source_fp != snapshot.source_fingerprint:
         reasons.append("source_fingerprint_changed")
 
-    current_dist_version, current_direct_url, current_dist_info_fp = _read_distribution_state()
+    current_dist_version, current_direct_url, current_dist_info_fp, provenance_issues = (
+        _inspect_distribution_state(package_origin=snapshot.package_origin)
+    )
     if current_dist_version != snapshot.dist_version:
         reasons.append("dist_version_changed")
     if current_direct_url != snapshot.direct_url:
         reasons.append("direct_url_changed")
-    if current_dist_info_fp != snapshot.dist_info_fingerprint:
+    if current_dist_version is not None or snapshot.dist_version is not None:
+        if not current_dist_info_fp or not snapshot.dist_info_fingerprint:
+            reasons.append("dist_info_fingerprint_unavailable")
+        elif current_dist_info_fp != snapshot.dist_info_fingerprint:
+            reasons.append("dist_info_changed")
+    elif current_dist_info_fp != snapshot.dist_info_fingerprint:
         reasons.append("dist_info_changed")
+
+    if current_dist_version is not None and current_dist_version != snapshot.package_version:
+        reasons.append("version_mismatch")
+    for issue in provenance_issues:
+        if issue not in reasons:
+            reasons.append(issue)
 
     current_worker_env = os.environ.get(_WORKER_PYTHON_ENV, "").strip() or None
     if current_worker_env != snapshot.worker_python_env:
@@ -376,6 +391,10 @@ def build_runtime_probe_payload() -> dict[str, Any]:
     version_mismatch = bool(dist_version is not None and dist_version != pkg_version)
     if version_mismatch and "version_mismatch" not in provenance_issues:
         provenance_issues.append("version_mismatch")
+    if not source_fingerprint and "source_fingerprint_unavailable" not in provenance_issues:
+        provenance_issues.append("source_fingerprint_unavailable")
+    if dist_version is not None and not dist_info_fp and "dist_info_fingerprint_unavailable" not in provenance_issues:
+        provenance_issues.append("dist_info_fingerprint_unavailable")
 
     worker_python_env = os.environ.get(_WORKER_PYTHON_ENV, "").strip() or None
     worker_python_valid: bool | None = None
@@ -423,11 +442,52 @@ def verify_runtime_generation(
     expected: Mapping[str, Any],
     actual: Mapping[str, Any],
 ) -> tuple[bool, tuple[str, ...]]:
-    """Compare *actual* probe payload against the *expected* runtime generation."""
+    """Compare *actual* probe payload against *expected*, failing closed on missing evidence."""
     mismatches: list[str] = []
-    for key in _RUNTIME_GENERATION_KEYS:
-        if actual.get(key) != expected.get(key):
+    required_str_keys = (
+        "package_version",
+        "install_mode",
+        "package_origin",
+        "source_fingerprint",
+        "executable",
+    )
+    for key in required_str_keys:
+        exp_val = expected.get(key)
+        act_val = actual.get(key)
+        if (
+            not isinstance(exp_val, str)
+            or not exp_val.strip()
+            or not isinstance(act_val, str)
+            or not act_val.strip()
+        ):
+            mismatches.append(f"{key}_unavailable")
+        elif act_val != exp_val:
             mismatches.append(key)
+
+    installed_expected = (
+        expected.get("install_mode") != "uninstalled_or_source"
+        or expected.get("dist_version") is not None
+    )
+    installed_actual = (
+        actual.get("install_mode") != "uninstalled_or_source"
+        or actual.get("dist_version") is not None
+    )
+    if installed_expected or installed_actual:
+        for key in ("dist_version", "dist_info_fingerprint"):
+            exp_val = expected.get(key)
+            act_val = actual.get(key)
+            if (
+                not isinstance(exp_val, str)
+                or not exp_val.strip()
+                or not isinstance(act_val, str)
+                or not act_val.strip()
+            ):
+                mismatches.append(f"{key}_unavailable")
+            elif act_val != exp_val:
+                mismatches.append(key)
+    elif actual.get("dist_info_fingerprint") != expected.get("dist_info_fingerprint"):
+        mismatches.append("dist_info_fingerprint")
+
     return not mismatches, tuple(mismatches)
 
 
@@ -470,9 +530,26 @@ def probe_fresh_runtime(
     issues = list(payload.get("provenance_issues") or ()) if isinstance(payload, dict) else []
     if isinstance(payload, dict) and payload.get("version_mismatch") and "version_mismatch" not in issues:
         issues.append("version_mismatch")
-    if require_installed and isinstance(payload, dict):
-        if payload.get("dist_version") is None or payload.get("install_mode") == "uninstalled_or_source":
+    if isinstance(payload, dict):
+        src_fp = payload.get("source_fingerprint")
+        if (not isinstance(src_fp, str) or not src_fp.strip()) and "source_fingerprint_unavailable" not in issues:
+            issues.append("source_fingerprint_unavailable")
+        is_installed_payload = (
+            require_installed
+            or payload.get("dist_version") is not None
+            or payload.get("install_mode") != "uninstalled_or_source"
+        )
+        if require_installed and (
+            payload.get("dist_version") is None or payload.get("install_mode") == "uninstalled_or_source"
+        ):
             issues.append("installed_runtime_required")
+        elif is_installed_payload:
+            dist_fp = payload.get("dist_info_fingerprint")
+            if (
+                (not isinstance(dist_fp, str) or not dist_fp.strip())
+                and "dist_info_fingerprint_unavailable" not in issues
+            ):
+                issues.append("dist_info_fingerprint_unavailable")
 
     if proc.returncode != 0 or not isinstance(payload, dict) or not payload.get("ok") or issues:
         failed = payload.get("failed_modules") if isinstance(payload, dict) else None
