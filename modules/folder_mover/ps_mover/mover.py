@@ -501,6 +501,7 @@ class Dashboard:
         self.frame: tuple[str, str] | None = None  # (title, colour) when the panel is drawn inside a box
         self.lock = threading.RLock()  # re-entrant: a Ctrl+C message may arrive while drawing
         self.drawn = 0
+        self._last = None  # the lines of the last frame, to skip identical redraws
         self.render = lambda: []
         if self.enabled:
             enable_ansi_console()
@@ -512,13 +513,13 @@ class Dashboard:
         if self.drawn:
             sys.stdout.write(f"\x1b[{self.drawn}A\x1b[J")
             self.drawn = 0
+            self._last = None
 
     def _paint(self, code, text):
         return f"{code}{text}{RESET}" if code and self.color else text
 
-    def _draw(self):
-        if not self.enabled:
-            return
+    def _build(self):
+        """The panel as a list of finished lines (colours included)."""
         width = self._width()
         rows = self.render()  # render() also sets self.frame
         out = []
@@ -544,30 +545,50 @@ class Dashboard:
             for row in rows:
                 if row != RULE:
                     out.append("".join(self._paint(c, t) for c, t in as_segments(row)))
-        sys.stdout.write("\n".join(out) + "\n")
+        return out
+
+    def _emit(self, out, message=None):
+        """Put the panel on screen in ONE write, drawn over the old one instead of erasing it first: nothing
+        blank is ever shown between frames. A message (a log line) is printed at the panel's old top row and
+        the panel is drawn below it. Each line ends with erase-to-end-of-line so shorter text leaves no
+        leftovers; whatever is left of an older, taller panel is cleared at the end. Synchronized output
+        (\x1b[?2026) makes terminals that support it show the whole frame at once."""
+        buf = ["\x1b[?2026h\x1b[?25l"]
+        if self.drawn:
+            buf.append(f"\x1b[{self.drawn}A")
+        if message is not None:
+            buf.append(message + "\x1b[K\n")
+        buf.append("".join(line + "\x1b[K\n" for line in out))
+        buf.append("\x1b[J\x1b[?25h\x1b[?2026l")
+        sys.stdout.write("".join(buf))
         sys.stdout.flush()
         self.drawn = len(out)
+        self._last = out
+
+    def _draw(self):
+        if self.enabled:
+            self._emit(self._build())
 
     def log(self, msg, code=""):
         with self.lock:
-            self._erase()
-            text = trunc(msg, self._width()) if self.enabled else msg
-            print(self._paint(code, text), flush=True)
-            self._draw()
+            if not self.enabled:
+                print(self._paint(code, msg), flush=True)
+                return
+            self._emit(self._build(), self._paint(code, trunc(msg, self._width())))
 
     def refresh(self):
         if not self.enabled:
             return
         with self.lock:
-            self._erase()
-            self._draw()
+            out = self._build()
+            if out != self._last:  # nothing changed since the last frame: leave the screen alone
+                self._emit(out)
 
     def stop(self):
         """Draw the panel one last time and leave it on screen; later lines print below it."""
         with self.lock:
             if self.enabled:
-                self._erase()
-                self._draw()
+                self._emit(self._build())
                 self.drawn = 0  # nothing will erase this final box
                 self.enabled = False
 

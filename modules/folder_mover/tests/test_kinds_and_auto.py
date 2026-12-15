@@ -210,3 +210,35 @@ def test_work_folder_is_the_current_one_when_it_has_state(tmp_path, monkeypatch)
     (here / "mover.sqlite").write_bytes(b"")  # marks it as a work folder
     assert m.main(["analyze", "-k", "manga", "-s", str(src), "-d", str(dst), "-c"]) == 0
     assert (here / "analysis.csv").exists() and not (tmp_path / "home").exists()
+
+
+def test_panel_redraw_is_one_write_and_skips_identical_frames(monkeypatch):
+    import io
+
+    class Out(io.StringIO):
+        writes = 0
+
+        def isatty(self):
+            return True
+
+        def write(self, s):
+            Out.writes += 1
+            return super().write(s)
+    out = Out()
+    monkeypatch.setattr(m.sys, "stdout", out)
+    monkeypatch.setattr(m, "enable_ansi_console", lambda: None)
+    d = m.Dashboard(True, False)
+    state = {"n": 1}
+    d.render = lambda: [f"line {state['n']}", "second"]
+    d.refresh()
+    first = Out.writes
+    assert first == 1                                   # the whole frame, in one write
+    d.refresh()
+    assert Out.writes == first                          # nothing changed: nothing written
+    state["n"] = 2
+    d.refresh()
+    text = out.getvalue()
+    assert Out.writes == first + 1 and "\x1b[2A" in text  # moves up over the old panel and draws over it
+    assert "\x1b[2J" not in text and text.count("\x1b[J") == 2  # never erases the panel before drawing
+    d.log("hello")
+    assert Out.writes == first + 2 and "hello" in out.getvalue()
