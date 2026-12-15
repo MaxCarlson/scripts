@@ -198,6 +198,13 @@ REGISTRY: dict = {
                         "version": "1.4.0",
                     },
                     {
+                        "name": "folder_mover (module)",
+                        "path": "modules/folder_mover",
+                        "desc": "Resumable, SHA-256 verified folder mover between drives; profiles for video, manga and more",
+                        "help_cmd": ["psmover", "--help"],
+                        "version": "0.1.0",
+                    },
+                    {
                         "name": "url_file_tools (module)",
                         "path": "modules/url_file_tools",
                         "desc": "Dry-run URL file cleanup, merging, domain splitting, and downloader archive matching",

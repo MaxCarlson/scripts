@@ -1,0 +1,10 @@
+{
+  "_help": "Copy this file to <name>.json in this folder (or run: psmover kinds -a <name> ...). Files starting with _ are ignored. Then use it with: psmover run -k <name> -s SOURCE -d DEST",
+  "about": "one line saying what this profile is for",
+  "depth": 1,
+  "_depth_help": "folder levels searched below each top-level folder: 1 = files directly inside, 2 = one level deeper, 0 = no limit",
+  "patterns": null,
+  "_patterns_help": "null = move every file, or a list of file name globs such as [\"*.cbz\", \"*.pdf\"] (case-insensitive)",
+  "conflict": "keep",
+  "_conflict_help": "when the same path exists on both sides with different contents: duration = longer video wins (ffprobe), larger = bigger file wins, newer = newer file wins, keep = keep both and list it in skipped_files.csv. Identical files always just remove the source copy."
+}

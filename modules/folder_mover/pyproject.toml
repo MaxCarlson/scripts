@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "folder_mover"
+version = "0.1.0"
+description = "Resumable, SHA-256 verified mover of folders between drives, with profiles for video, manga and more."
+authors = [
+    {name = "Scripts Repo"}
+]
+license = {text = "MIT"}
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+psmover = "ps_mover.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ps_mover*"]
+
+[tool.setuptools.package-data]
+ps_mover = ["profiles/*.json"]
