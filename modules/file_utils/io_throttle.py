@@ -126,6 +126,7 @@ class ByteRateLimiter:
         self._sleep = sleep
         self._rate = self._normalize_rate(bytes_per_sec)
         self._next_free = self._clock()
+        self._gen = 0
 
     @staticmethod
     def _normalize_rate(bytes_per_sec: float | None) -> float | None:
@@ -148,6 +149,7 @@ class ByteRateLimiter:
         with self._lock:
             self._rate = self._normalize_rate(bytes_per_sec)
             self._next_free = self._clock()
+            self._gen += 1
 
     def acquire(
         self,
@@ -160,28 +162,39 @@ class ByteRateLimiter:
             if abort_check:
                 abort_check()
             return
-        with self._lock:
-            rate = self._rate
-            if rate is None:
-                wait_until = None
-            else:
-                now_t = self._clock()
-                earliest = now_t - self._burst
-                if self._next_free < earliest:
-                    self._next_free = earliest
-                wait_until = self._next_free
-                self._next_free = wait_until + (nbytes / rate)
-        if wait_until is None:
-            if abort_check:
-                abort_check()
-            return
         while True:
-            if abort_check:
-                abort_check()
-            remaining = wait_until - self._clock()
-            if remaining <= 0:
+            with self._lock:
+                rate = self._rate
+                gen = self._gen
+                if rate is None:
+                    wait_until = None
+                else:
+                    now_t = self._clock()
+                    earliest = now_t - self._burst
+                    if self._next_free < earliest:
+                        self._next_free = earliest
+                    wait_until = self._next_free
+                    self._next_free = wait_until + (nbytes / rate)
+            if wait_until is None:
+                if abort_check:
+                    abort_check()
                 return
-            self._sleep(min(remaining, self._sleep_step))
+            re_reserve = False
+            while True:
+                if abort_check:
+                    abort_check()
+                with self._lock:
+                    if self._gen != gen:
+                        if self._rate is None:
+                            return
+                        re_reserve = True
+                        break
+                remaining = wait_until - self._clock()
+                if remaining <= 0:
+                    return
+                self._sleep(min(remaining, self._sleep_step))
+            if not re_reserve:
+                return
 
 
 def _effective_rate(*limiters: ByteRateLimiter | None) -> float | None:
@@ -217,7 +230,7 @@ def throttled_copy_stream(
     read_limiter: ByteRateLimiter | None = None,
     write_limiter: ByteRateLimiter | None = None,
     on_chunk: Callable[[int, int], None] | None = None,
-    fsync_every: int | None = None,
+    fsync_every: int | Callable[[], int | None] | None = None,
     abort_check: Callable[[], None] | None = None,
 ) -> int:
     """Copy bytes from ``src_file`` to ``dst_file`` with optional read/write rate limits.
@@ -241,7 +254,8 @@ def throttled_copy_stream(
         dst_file.write(buf)
         copied += n
         since_sync += n
-        if fsync_every and since_sync >= fsync_every:
+        sync_threshold = fsync_every() if callable(fsync_every) else fsync_every
+        if sync_threshold and since_sync >= sync_threshold:
             dst_file.flush()
             os.fsync(dst_file.fileno())
             since_sync = 0

@@ -68,7 +68,8 @@ Keys `w`, `+`, `-` change the count by hand and turn auto-tuning off.
 
 `psmover run` accepts `-O`/`--write-limit` (destination write cap) and `-I`/`--read-limit` (disk read cap for copying
 and SHA-256 verification), shared across all workers so neither drive stalls out. Accept bare MB/s numbers (e.g. `50`),
-suffixed rates (`50M`, `50MB/s`, `500K`, `1.5G`), or `0` for unlimited.
+suffixed rates (`50M`, `50MB/s`, `500K`, `1.5G`), or `0` for unlimited. Hotkeys `[o]` (write cap) and `[i]` (read cap)
+let you set or clear both limits live while running.
 
 ## Tests
 

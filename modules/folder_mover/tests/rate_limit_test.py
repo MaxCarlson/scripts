@@ -164,3 +164,60 @@ def test_dashboard_shows_limits_only_when_set(tmp_path):
     limit_rows = [r for r in rows_limited if isinstance(r, str) and r.startswith("limits ")]
     assert len(limit_rows) == 1
     assert "50.0 MB/s" in limit_rows[0] and "80.0 MB/s" in limit_rows[0]
+
+
+def test_live_hotkeys_update_write_and_read_limits(tmp_path):
+    src, dst = _make_tree(tmp_path, {"a/f.bin": b"x"})
+    (tmp_path / "w").mkdir()
+    ns = argparse.Namespace(
+        source=str(src),
+        dest=str(dst),
+        dry_run=False,
+        no_ui=True,
+        no_color=True,
+        min_age_minutes=0,
+        min_diff_seconds=1.5,
+        min_diff_pct=2.0,
+        work_dir=str(tmp_path / "w"),
+        quarantine=None,
+        ffprobe="x",
+        depth=1,
+        patterns=None,
+        rescan=False,
+        cmd="run",
+        refresh=0.2,
+        pause_folders=0,
+        pause_files=0,
+        workers=1,
+        kind="manga",
+    )
+    mv = m.Mover(ns)
+    assert mv.write_limit is None and mv.read_limit is None
+
+    for ch in "o50M\r":
+        mv.handle_key(ch)
+    mv.drain_keys()
+    assert mv.write_limit == 50 * m.MB
+    assert mv.write_limiter.rate == 50 * m.MB
+
+    for ch in "i250K\r":
+        mv.handle_key(ch)
+    mv.drain_keys()
+    assert mv.read_limit == 250 * 1024
+    assert mv.read_limiter.rate == 250 * 1024
+
+    # Invalid input leaves existing cap intact
+    for ch in "o99Z\r":
+        mv.handle_key(ch)
+    mv.drain_keys()
+    assert mv.write_limit == 50 * m.MB
+
+    # 0 resets cap to unlimited
+    for ch in "o0\ri0\r":
+        mv.handle_key(ch)
+    mv.drain_keys()
+    assert mv.write_limit is None and mv.write_limiter.rate is None
+    assert mv.read_limit is None and mv.read_limiter.rate is None
+
+    key_text = "".join(t for _, t in mv.key_bar())
+    assert "[o] write cap" in key_text and "[i] read cap" in key_text

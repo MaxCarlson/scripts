@@ -152,3 +152,22 @@ def test_throttled_copy_stream_and_hash(tmp_path):
     with src.open("rb") as fi:
         all_bytes = b"".join(throttled_read_chunks(fi, chunk_size=2048))
     assert all_bytes == payload
+
+
+def test_byte_rate_limiter_live_set_rate_wakes_sleeping_acquire():
+    fc = _FakeClock(start=0.0)
+    lim = ByteRateLimiter(10.0, burst_seconds=0.0, sleep_step=0.05, clock=fc.clock, sleep=fc.sleep)
+    lim.acquire(100)  # _next_free = 10.0s
+
+    orig_sleep = fc.sleep
+    sleeps_seen = [0]
+
+    def sleep_and_unlimit(dt):
+        orig_sleep(dt)
+        sleeps_seen[0] += 1
+        if sleeps_seen[0] == 2:
+            lim.set_rate(None)  # disable limit mid-wait
+
+    lim._sleep = sleep_and_unlimit
+    lim.acquire(10)  # would wait 10s, but exits right after set_rate(None)
+    assert fc.now < 1.0

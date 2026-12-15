@@ -613,6 +613,7 @@ class Dashboard:
 
 
 MAX_WORKERS = 8
+_UNSET = object()
 # the steps of moving a file, as the panel names them; phase_of() maps a progress label to one of these
 PHASES = {"copy": "copy", "readcopy": "read copy", "readsrc": "read source", "compare": "compare"}
 PHASE_RECENT = 60.0   # seconds of history behind the "now" speed of each step
@@ -687,8 +688,8 @@ class Mover:
         r_lim = getattr(args, "read_limit", None)
         self.write_limit = float(w_lim) if w_lim and w_lim > 0 else None
         self.read_limit = float(r_lim) if r_lim and r_lim > 0 else None
-        self.write_limiter = ByteRateLimiter(self.write_limit) if self.write_limit else None
-        self.read_limiter = ByteRateLimiter(self.read_limit) if self.read_limit else None
+        self.write_limiter = ByteRateLimiter(self.write_limit)
+        self.read_limiter = ByteRateLimiter(self.read_limit)
         self.src = Path(args.source)
         self.dst = Path(args.dest)
         self.dry = args.dry_run
@@ -790,6 +791,8 @@ class Mover:
         self.quit_now = False         # Q
         self.pending_lines = None     # l: new number of recent-file lines, applied outside the key lock
         self.pending_workers = None   # w: new number of workers, applied outside the key lock
+        self.pending_write_limit = _UNSET  # o: new write cap in bytes/s, applied outside the key lock
+        self.pending_read_limit = _UNSET   # i: new read cap in bytes/s, applied outside the key lock
         self.plan_folder_bytes = {}   # planned bytes per folder, from the analysis (stored in meta 'plan')
         self.handled_base = 0         # bytes handled by earlier runs of this plan (from the database)
         self.session_handled = 0      # bytes handled this session (moved, replaced, quarantined, removed, skipped)
@@ -894,10 +897,28 @@ class Mover:
         with self.keys_lock:
             n, self.pending_lines = self.pending_lines, None
             w, self.pending_workers = self.pending_workers, None
+            wl, self.pending_write_limit = self.pending_write_limit, _UNSET
+            rl, self.pending_read_limit = self.pending_read_limit, _UNSET
         if n is not None:
             self.set_window_lines(n)
         if w is not None:
             self.set_workers(w, manual=True)
+        if wl is not _UNSET:
+            self.set_write_limit(wl)
+        if rl is not _UNSET:
+            self.set_read_limit(rl)
+
+    def set_write_limit(self, rate):
+        """Update the destination write cap (bytes/s, or None for unlimited) live."""
+        self.write_limit = float(rate) if rate and rate > 0 else None
+        self.write_limiter.set_rate(self.write_limit)
+        self.log(f"write limit: {fmt_rate(self.write_limit) if self.write_limit else 'unlimited'}")
+
+    def set_read_limit(self, rate):
+        """Update the disk read cap (bytes/s, or None for unlimited) live."""
+        self.read_limit = float(rate) if rate and rate > 0 else None
+        self.read_limiter.set_rate(self.read_limit)
+        self.log(f"read limit: {fmt_rate(self.read_limit) if self.read_limit else 'unlimited'}")
 
     def set_window_lines(self, n):
         """Set how many recent-file lines each worker's section keeps (the newest are kept).
@@ -928,12 +949,27 @@ class Mover:
     def handle_key(self, k):
         msg = None
         with self.keys_lock:
-            if self.entry:  # typing a new number: digits, Backspace, Enter saves, Esc cancels
+            if self.entry:  # typing a new limit: digits/rate, Backspace, Enter saves, Esc cancels
                 name, digits = self.entry
-                what = {"b": "folders", "B": "files", "l": "lines", "w": "workers"}[name]
+                what = {"b": "folders", "B": "files", "l": "lines", "w": "workers",
+                        "o": "write limit", "i": "read limit"}[name]
                 if k in ("\r", "\n"):
                     self.entry = None
-                    if digits:
+                    if name in ("o", "i"):
+                        if digits:
+                            try:
+                                rate = parse_byte_rate(digits)
+                            except ValueError as exc:
+                                msg = f"{what} invalid ({digits}): {exc}"
+                            else:
+                                if name == "o":
+                                    self.pending_write_limit = rate
+                                else:
+                                    self.pending_read_limit = rate
+                                msg = f"{what}: changing to {fmt_rate(rate) if rate else 'unlimited'}"
+                        else:
+                            msg = f"{what} unchanged"
+                    elif digits:
                         n = int(digits)
                         if name == "l":
                             self.pending_lines = n
@@ -956,10 +992,15 @@ class Mover:
                     msg = "limit change cancelled"
                 elif k in ("\x08", "\x7f"):
                     self.entry = (name, digits[:-1])
+                elif name in ("o", "i"):
+                    if (k.isalnum() or k in "./") and len(digits) < 16:
+                        self.entry = (name, digits + k)
                 elif k.isdigit() and len(digits) < 6:
                     self.entry = (name, digits + k)
             elif k in ("b", "B", "l") or (k == "w" and not self.analyze_only):
                 self.entry = (k, "")
+            elif k in ("o", "O", "i", "I") and not self.analyze_only:
+                self.entry = (k.lower(), "")
             elif k in ("+", "=", "-", "_") and not self.analyze_only:  # one worker more or fewer
                 base = self.pending_workers or self.target_workers
                 self.pending_workers = max(1, min(MAX_WORKERS, base + (1 if k in "+=" else -1)))
@@ -990,19 +1031,25 @@ class Mover:
         if entry:
             name, digits = entry
             what = {"b": "pause every N folders", "B": "pause every N files",
-                    "l": "file lines per worker section", "w": "number of workers"}[name]
-            extra = {"l": "   0 = fill the console", "w": f"   1 to {MAX_WORKERS}"}.get(name, "   0 = never")
+                    "l": "file lines per worker section", "w": "number of workers",
+                    "o": "write cap (e.g. 50, 50M, 500K)",
+                    "i": "read cap (e.g. 50, 50M, 500K)"}[name]
+            extra = {"l": "   0 = fill the console", "w": f"   1 to {MAX_WORKERS}",
+                     "o": "   0 = unlimited", "i": "   0 = unlimited"}.get(name, "   0 = never")
             tail = "   Enter saves   Esc cancels   Backspace deletes" + extra
             return [(BOLD + YELLOW, f"new {what}: "), (BOLD, (digits or "") + "_"), (DIM, tail)]
         status = "QUIT NOW requested   " if now else "quit after this file requested   " if after else ""
+        wl = fmt_rate(self.write_limit) if self.write_limit else "unlimited"
+        rl = fmt_rate(self.read_limit) if self.read_limit else "unlimited"
         return [(BOLD, "Keys: "), (CYAN, "[b]"), ("", " pause every N folders  "), (CYAN, "[B]"),
                 ("", " every N files  "), (CYAN, "[p]"), ("", " pause  "), (CYAN, "[Enter]"), ("", " resume  "),
-                (CYAN, "[l]"), ("", " lines  "), (CYAN, "[+]"), ("", "/"), (CYAN, "[-]"), ("", " workers  "), (CYAN, "[w]"), ("", " set  "),
+                (CYAN, "[l]"), ("", " lines  "), (CYAN, "[+]"), ("", "/"), (CYAN, "[-]"), ("", " workers  "),
+                (CYAN, "[w]"), ("", " set  "), (CYAN, "[o]"), ("", " write cap  "), (CYAN, "[i]"), ("", " read cap  "),
                 (YELLOW, "[q]"), ("", " quit after this file  "), (RED, "[Q]"), ("", " quit now   "),
                 (YELLOW, status),
                 (DIM, f"limits: folders {fp or 'never'}, files {fl or 'never'}, "
                       f"lines {'fill console' if self.lines_auto else self.file_lines}, "
-                      f"workers {self.target_workers}")]
+                      f"workers {self.target_workers}, write {wl}, read {rl}")]
 
     def mode_label(self):
         if self.analyze_only:
@@ -1889,8 +1936,8 @@ class Mover:
 
         with self.stats_lock:
             self.inflight_bytes = offset
-        sync_every = (FSYNC_EVERY if not self.write_limit
-                      else max(1024 * 1024, min(FSYNC_EVERY, int(self.write_limit * 2))))
+        sync_every = lambda: (FSYNC_EVERY if not self.write_limit
+                              else max(1024 * 1024, min(FSYNC_EVERY, int(self.write_limit * 2))))
 
         def on_chunk(_n, copied_total):
             done = offset + copied_total
