@@ -199,3 +199,14 @@ def test_phase_speed_tracking(tmp_path):
     assert mv.phase_speed("copy")[1] == 120_000_000 and mv.phase_speed("readsrc")[1] == 600_000_000
     rows = ["".join(t for _, t in r) for r in mv.phase_rows()]
     assert "copy" in rows[0] and "read source" in rows[0] and "71%" in rows[1]
+
+
+def test_work_folder_is_the_current_one_when_it_has_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(m, "WORK_HOME", tmp_path / "home")
+    src, dst = build(tmp_path)
+    here = tmp_path / "here"
+    here.mkdir()
+    monkeypatch.chdir(here)
+    (here / "mover.sqlite").write_bytes(b"")  # marks it as a work folder
+    assert m.main(["analyze", "-k", "manga", "-s", str(src), "-d", str(dst), "-c"]) == 0
+    assert (here / "analysis.csv").exists() and not (tmp_path / "home").exists()

@@ -2716,7 +2716,7 @@ def build_parser():
         kind_option(g)
         g.add_argument("-w", "--work-dir", metavar="DIR", default=None,
                        help="folder for mover.sqlite, mover.log, analysis.csv, skipped_files.csv, "
-                            "mover.lock (default: ~/.ps_mover/<kind>)")
+                            "mover.lock (default: the current folder if it already has a mover.sqlite, else ~/.ps_mover/<kind>)")
 
         g = p.add_argument_group("conflicts and tuning")
         g.add_argument("-a", "--min-age-minutes", type=float, default=15, metavar="MIN",
@@ -2775,7 +2775,7 @@ def build_parser():
         formatter_class=argparse.RawDescriptionHelpFormatter)
     kind_option(p_st)
     p_st.add_argument("-w", "--work-dir", metavar="DIR", default=None,
-                      help="folder holding mover.sqlite (default: ~/.ps_mover/<kind>)")
+                      help="folder holding mover.sqlite (default: the current folder if it already has a mover.sqlite, else ~/.ps_mover/<kind>)")
 
     p_rs = sub.add_parser(
         "reset", help="clear saved progress and analysis, for a fresh start",
@@ -2788,7 +2788,7 @@ def build_parser():
     g = p_rs.add_argument_group("where")
     kind_option(g)
     g.add_argument("-w", "--work-dir", metavar="DIR", default=None,
-                   help="folder holding the saved state (default: ~/.ps_mover/<kind>)")
+                   help="folder holding the saved state (default: the current folder if it already has a mover.sqlite, else ~/.ps_mover/<kind>)")
     g = p_rs.add_argument_group("what to clear")
     g.add_argument("-l", "--logs", action="store_true", help="also delete mover.log and dry-run.log")
     g.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
@@ -2803,7 +2803,7 @@ def build_parser():
     g = p_vf.add_argument_group("where")
     kind_option(g)
     g.add_argument("-w", "--work-dir", metavar="DIR", default=None,
-                   help="folder holding the saved state (default: ~/.ps_mover/<kind>)")
+                   help="folder holding the saved state (default: the current folder if it already has a mover.sqlite, else ~/.ps_mover/<kind>)")
     g = p_vf.add_argument_group("output")
     g.add_argument("-c", "--no-color", action="store_true", help="plain text output, no colours")
 
@@ -2818,7 +2818,7 @@ def build_parser():
     g = p_rp.add_argument_group("where")
     kind_option(g)
     g.add_argument("-w", "--work-dir", metavar="DIR", default=None,
-                   help="folder holding the saved analysis (default: ~/.ps_mover/<kind>)")
+                   help="folder holding the saved analysis (default: the current folder if it already has a mover.sqlite, else ~/.ps_mover/<kind>)")
     g = p_rp.add_argument_group("what to report")
     g.add_argument("-e", "--ext", action="append", metavar="TYPES",
                    help="only these file types would move, e.g. mp4,mkv or part* (repeatable); "
@@ -2868,6 +2868,8 @@ def main(argv=None, default_work=None):
         work = Path(args.work_dir)
     elif default_work:
         work = Path(default_work)
+    elif (Path.cwd() / "mover.sqlite").exists():
+        work = Path.cwd()  # run from a folder that already holds a mover's state: carry on with it
     else:
         work = WORK_HOME / (args.kind or "video")
     args.work_dir = str(work)
