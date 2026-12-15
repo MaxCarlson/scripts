@@ -60,7 +60,7 @@ Each kind has its own work folder, `~/.ps_mover/<kind>` (database, log, csv file
 ## Workers
 
 `-W N` runs N folders at once. `-A` (`--auto-workers`, `-M/--auto-max N`) tries worker counts and settles on the
-fastest (about 4 minutes of clean copying per count; re-tests every 45 minutes). While it runs, the panel shows an
+fastest (about 4 minutes per count, measuring the whole job: the copy, both SHA-256 reads and the switch to the next file; re-tests every 45 minutes). While it runs, the panel shows an
 "Auto tune" box: status, best count and speed so far, the count under test and its speed so far, and what comes next.
 Keys `w`, `+`, `-` change the count by hand and turn auto-tuning off.
 

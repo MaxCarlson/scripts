@@ -156,3 +156,46 @@ def test_version_and_entry_point():
     with pytest.raises(SystemExit) as e:
         cli.main(["-V"])
     assert e.value.code == 0
+
+
+def test_auto_table_and_worker_status(tmp_path):
+    import argparse
+    src, dst = build(tmp_path)
+    ns = argparse.Namespace(source=str(src), dest=str(dst), dry_run=False, no_ui=True, no_color=True,
+                            min_age_minutes=0, min_diff_seconds=1.5, min_diff_pct=2.0, work_dir=str(tmp_path / "w"),
+                            quarantine=None, ffprobe="x", depth=1, patterns=None, rescan=False, cmd="run",
+                            refresh=0.2, pause_folders=0, pause_files=0, workers=3, auto_workers=True, auto_max=4,
+                            kind="video")
+    mv = m.Mover(ns)
+    mv.auto.update(state="measure", n=3, res={1: 44e6, 2: 92e6}, t=100.0, b=9.6e9, settle=0.0, why="",
+                   hist={1: {"t": 930, "b": 41e9, "f": 9}, 2: {"t": 1800, "b": 170e9, "f": 30},
+                         3: {"t": 100, "b": 9.6e9, "f": 2}})
+    text = ["".join(t for _, t in r) for r in mv.auto_box()]
+    assert len({len(t) for t in text}) == 1                      # every row exactly as wide as the border
+    assert sum(t.lstrip("\u2502 ").startswith(d) for t in text for d in "123") == 3  # one line per tested count
+    assert "best" in text[5 + 1] or any("best" in t for t in text)
+    w = mv.workers[0]
+    for label, word in (("a: x [source]", "HASHING SOURCE"), ("a: x [copy]", "HASHING COPY"), ("a.mp4", "COPYING"),
+                        ("a: reading source to compare", "COMPARING"), ("a: reading video durations", "CHECKING LENGTH")):
+        w.current = (label, 1, 2)
+        assert mv.worker_status(w)[0] == word, label
+    w.current = None
+    assert mv.worker_status(w)[0] in ("PREPARING", "WAITING", "FINISHED")
+
+
+def test_phase_speed_tracking(tmp_path):
+    import argparse
+    src, dst = build(tmp_path)
+    ns = argparse.Namespace(source=str(src), dest=str(dst), dry_run=False, no_ui=True, no_color=True,
+                            min_age_minutes=0, min_diff_seconds=1.5, min_diff_pct=2.0, work_dir=str(tmp_path / "w"),
+                            quarantine=None, ffprobe="x", depth=1, patterns=None, rescan=False, cmd="run",
+                            refresh=0.2, pause_folders=0, pause_files=0, workers=1, kind="manga")
+    mv = m.Mover(ns)
+    mv.phase_tot["copy"] = [600_000_000, 5.0]
+    mv.phase_tot["readsrc"] = [1_200_000_000, 2.0]
+    now = m.time.monotonic()
+    mv.phase_recent["copy"].append((now, 100_000_000, 1.0))
+    assert m.phase_of("a.mp4") == "copy" and m.phase_of("a [copy]") == "readcopy" and m.phase_of("a x durations") is None
+    assert mv.phase_speed("copy")[1] == 120_000_000 and mv.phase_speed("readsrc")[1] == 600_000_000
+    rows = ["".join(t for _, t in r) for r in mv.phase_rows()]
+    assert "copy" in rows[0] and "read source" in rows[0] and "71%" in rows[1]

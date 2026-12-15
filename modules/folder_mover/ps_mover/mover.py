@@ -573,6 +573,9 @@ class Dashboard:
 
 
 MAX_WORKERS = 8
+# the steps of moving a file, as the panel names them; phase_of() maps a progress label to one of these
+PHASES = {"copy": "copy", "readcopy": "read copy", "readsrc": "read source", "compare": "compare"}
+PHASE_RECENT = 60.0   # seconds of history behind the "now" speed of each step
 AUTO_WINDOW = 240.0   # seconds of clean measuring per worker count (-A)
 AUTO_SETTLE = 30.0    # seconds ignored after the count changes, while copies ramp up
 AUTO_GAIN = 1.10      # one more worker must be this much faster to be kept
@@ -633,6 +636,9 @@ class Mover:
         self.pause_mu = threading.Lock()
         self.pause_epoch = 0
         self.target_workers = max(1, min(MAX_WORKERS, getattr(args, "workers", 1) or 1))
+        # speed of each step of the job: bytes and seconds, for the session and for the last PHASE_RECENT seconds
+        self.phase_tot = {k: [0, 0.0] for k in PHASES}
+        self.phase_recent = {k: deque() for k in PHASES}
         self.auto = None  # worker auto-tuning state (-A), see tune()
         if getattr(args, "auto_workers", False):
             self.auto = {"max": max(1, min(MAX_WORKERS, getattr(args, "auto_max", 4) or 4)), "state": "start"}
@@ -1299,6 +1305,18 @@ class Mover:
             raise KeyboardInterrupt  # same path as Ctrl+C: the partial copy stays and resumes next run
         now = time.monotonic()
         with self.stats_lock:
+            w = self.me()
+            last = getattr(w, "ph_last", None)
+            if last and last[2] == label and 0 < now - last[0] < 5.0 and done >= last[1]:
+                key = phase_of(label)
+                if key:  # bytes and time of this step, per worker
+                    self.phase_tot[key][0] += done - last[1]
+                    self.phase_tot[key][1] += now - last[0]
+                    dq = self.phase_recent[key]
+                    dq.append((now, done - last[1], now - last[0]))
+                    while dq and now - dq[0][0] > PHASE_RECENT:
+                        dq.popleft()
+            w.ph_last = (now, done, label)
             if label != self.now_label:  # a different file or step: start measuring again
                 self.now_label = label
                 self.now_samples.clear()
@@ -1319,10 +1337,51 @@ class Mover:
             return 0.0  # no progress for a while: stalled
         return (b1 - b0) / (t1 - t0) if t1 > t0 else None
 
+    def phase_speed(self, key):
+        """(speed over the last minute, session average) in bytes/s for one step, per worker; None if no data."""
+        with self.stats_lock:
+            now = time.monotonic()
+            dq = self.phase_recent[key]
+            rb = sum(b for t, b, d in dq if now - t <= PHASE_RECENT)
+            rs = sum(d for t, b, d in dq if now - t <= PHASE_RECENT)
+            tb, ts = self.phase_tot[key]
+        return (rb / rs if rs >= 1 else None), (tb / ts if ts >= 1 else None)
+
+    def phase_rows(self):
+        """Panel rows comparing the speed of copying with the speed of the SHA-256 reads."""
+        cols = {"copy": GREEN, "readcopy": MAGENTA, "readsrc": CYAN, "compare": YELLOW}
+        with self.stats_lock:
+            secs = {k: v[1] for k, v in self.phase_tot.items()}
+        total = sum(secs.values())
+        show = [k for k in PHASES if secs[k] >= 1 and (k != "compare" or secs[k] >= 1)] or ["copy", "readcopy", "readsrc"]
+        speeds, share = [(DIM, f"{'Steps':<9}")], [(DIM, f"{'':<9}")]
+        for k in show:
+            now_, avg = self.phase_speed(k)
+            speeds += [(BOLD + cols[k], f"{PHASES[k]} "), (BOLD, f"{fmt_rate(now_) if now_ else '-'}"),
+                       (DIM, f" ({fmt_rate(avg) if avg else '-'} avg)   ")]
+            share += [(cols[k], f"{PHASES[k]} {100 * secs[k] / total:.0f}%   " if total else f"{PHASES[k]} -   ")]
+        speeds.append((DIM, "per worker, last minute"))
+        share.append((DIM, "share of worker time"))
+        return [speeds, share]
+
     def total_now_rate(self):
         """Right-now speed of all workers together; None until one of them has a measurement."""
         rates = [r for r in (self.now_rate(w) for w in list(self.workers)) if r is not None]
         return sum(rates) if rates else None
+
+    def work_progress(self):
+        """Bytes of finished files plus partial credit for the files in progress, counting every step of the job:
+        copying, reading the copy back and reading the source (a third each). Used by the auto-tuner so the
+        hashing and everything else that has to be done counts, not only the copy. Call with stats_lock held."""
+        credit = 0.0
+        for w in list(self.workers):
+            cur = w.current
+            if not cur or w.inflight_bytes <= 0:
+                continue  # between files, or still comparing/probing a file that exists on the destination
+            label, done, size = cur
+            step = 1 if label.endswith(" [copy]") else 2 if label.endswith(" [source]") else 0
+            credit += (step * size + min(done, size)) / 3.0
+        return self.session_bytes + credit
 
     def inflight_total(self):
         """Bytes copied so far of the files being copied now, all workers. Call with stats_lock held."""
@@ -1344,24 +1403,33 @@ class Mover:
             self.total_rate = total_bytes / total_elapsed if total_elapsed > 0 else None
 
     def tune(self):
-        """-A: try worker counts, measure the combined speed of clean stretches, settle on the best.
-        A stretch counts only while every wanted worker is running a copy, nothing is paused and
-        folders are still queued. One more worker is kept only if it is clearly faster (AUTO_GAIN);
+        """-A: try worker counts, measure the combined end-to-end speed, settle on the best.
+        Everything counts (copy, hashing the copy and the source, comparing, switching files); a stretch is left out
+        only while the wanted number of workers is not running, something is paused or no folders are queued. One more worker is kept only if it is clearly faster (AUTO_GAIN);
         fewer workers are preferred when they are about as fast. The choice is re-tested later."""
         a = self.auto
         if not a or not self.pool_ready or self.dry or self.analyze_only:
             return
         now = time.monotonic()
         with self.stats_lock:
-            total = self.session_bytes + self.inflight_total()
+            total = self.work_progress()
+            files = self.session_files
         last = a.get("last")
         a["last"] = (now, total)
+        lastf, a["lastf"] = a.get("lastf", files), files
+        if last is not None and now - last[0] < 2.0 and not self.paused:
+            # time, bytes and files at each worker count, whether or not the stretch counts for the decision
+            h = a.setdefault("hist", {}).setdefault(self.target_workers, {"t": 0.0, "b": 0, "f": 0})
+            h["t"] += now - last[0]
+            h["b"] += max(0, total - last[1])
+            h["f"] += max(0, files - lastf)
         live = self.live_workers()
-        copying = all(w.current and describe_now(w.current[0])[0] == "copying" for w in live)
-        ok = (copying and len(live) == self.target_workers and not self.paused and not self.entry
+        # Every step of the job counts (copy, hashing both files, comparing, moving on to the next file), so the
+        # only stretches left out are the ones where the number of workers is not what is being tested.
+        ok = (len(live) == self.target_workers and not self.paused and not self.entry
               and not self.folder_q.empty() and last is not None and now - last[0] < 2.0)
         a["why"] = ("" if ok else "paused" if self.paused else
-                    "waiting for every worker to be copying" if not copying or len(live) != self.target_workers else
+                    "waiting for all workers to start" if len(live) != self.target_workers else
                     "no more folders queued" if self.folder_q.empty() else "")
         st = a["state"]
         if st == "start":
@@ -1395,11 +1463,15 @@ class Mover:
             self.set_workers(pick)
 
     def auto_box(self):
-        """Panel rows of the auto-tune stat box, or []."""
+        """Panel rows of the auto-tune stat box (status, best/current/next, a table per worker count), or []."""
         a = self.auto
         if not a:
             return []
-        W = 64  # inner width
+        try:
+            cols = shutil.get_terminal_size((120, 30)).columns
+        except OSError:
+            cols = 120
+        W = max(64, min(112, cols - 8))  # inner width
         now = time.monotonic()
         res = a.get("res", {})
         best = best_count(res)
@@ -1412,6 +1484,7 @@ class Mover:
             status = [(BOLD + YELLOW, "WAITING"), (YELLOW, f" {a['why']}")]
         else:
             status = [(BOLD + GREEN, "RUNNING")]
+
         def wk(c):
             return f"{c} worker{'s' if c != 1 else ' '}"
         if best is None:
@@ -1423,26 +1496,54 @@ class Mover:
                          (DIM, f"   {fmt_hms(a['t'])} of {fmt_hms(AUTO_WINDOW)}")]
             cand = next_count({**res, n: live_rate} if live_rate else res, n, a["max"]) if res or live_rate else None
             left = max(0.0, AUTO_WINDOW - a["t"]) + max(0.0, a["settle"] - now)
-            nxt_cells = ([(BOLD, f"{wk(cand)}"), (DIM, f"   in {fmt_hms(left)} if this one finishes as it is")]
-                         if cand and cand != n else [(BOLD, f"settle on the best"), (DIM, f"   in {fmt_hms(left)}")])
+            nxt_cells = ([(BOLD, f"{wk(cand)}"), (DIM, f"   in {fmt_hms(left)}, if this speed holds")]
+                         if cand and cand != n else [(BOLD, "settle on the best"), (DIM, f"   in {fmt_hms(left)}")])
         elif state == "settled":
+            r = self.total_now_rate()
             cur_cells = [(BOLD, f"{wk(self.target_workers)}   "),
-                         (BOLD + BLUE, (fmt_rate(r) + " right now") if (r := self.total_now_rate()) else "measuring")]
+                         (BOLD + BLUE, (fmt_rate(r) + " right now") if r else "measuring")]
             nxt_cells = [(BOLD, "test again"), (DIM, f"   in {fmt_hms(max(0.0, a['retest'] - now))}")]
         else:
-            cur_cells = [(BOLD, f"{wk(self.target_workers)}")]
+            cur_cells = [(BOLD, wk(self.target_workers))]
             nxt_cells = [(DIM, "waiting to start")]
-        def row(label, cells):
-            used = len(label) + sum(len(t) for _, t in cells) + 1
-            return [(CYAN, "\u2502 "), (DIM, label)] + cells + [("", " " * max(0, W - used)), (CYAN, "\u2502")]
+
+        def row(cells, label=""):
+            room, clipped = W - 1 - len(label), []  # a row never runs past the border
+            for colour, text in cells:
+                if room <= 0:
+                    break
+                clipped.append((colour, text[:room]))
+                room -= len(text)
+            used = len(label) + sum(len(t) for _, t in clipped) + 1
+            return [(CYAN, "\u2502 "), (DIM, label)] + clipped + [("", " " * max(0, W - used)), (CYAN, "\u2502")]
         title = [(CYAN, "\u250c\u2500 "), (BOLD + CYAN, "Auto tune"), (CYAN, " \u2500 ")] + status
-        used = 15 + sum(len(t) for _, t in status)
-        title += [(CYAN, " " + "\u2500" * max(0, W - used) + "\u2510")]
-        return [title,
-                row("Best so far  ", best_cells),
-                row("Testing now  " if state != "settled" else "Using now    ", cur_cells),
-                row("Next         ", nxt_cells),
-                [(CYAN, "\u2514" + "\u2500" * W + "\u2518")]]
+        title += [(CYAN, " " + "\u2500" * max(0, W - 15 - sum(len(t) for _, t in status)) + "\u2510")]
+        rows = [title, row(best_cells, "Best so far  "), row(cur_cells, "Testing now  "
+                                                          if state != "settled" else "Using now    "),
+                row(nxt_cells, "Next         ")]
+        # one line per worker count that has been used: time, data, speeds
+        hist = a.get("hist", {})
+        if hist:
+            head = f"{'workers':<9}{'time used':>10}{'files':>8}{'moved':>11}{'avg speed':>13}{'test speed':>13}{'per worker':>13}{'vs best':>9}"
+            rows.append(row([(DIM, head)]))
+            top = res[best] if best is not None else None
+            for k in sorted(hist):
+                h = hist[k]
+                avg = h["b"] / h["t"] if h["t"] >= 1 else None
+                test = res.get(k) or (live_rate if k == n and state == "measure" else None)
+                rel = f"{(test / top - 1) * 100:+.0f}%" if test and top else ""
+                mark = (" best" if k == best else " testing" if (k == n and state == "measure") else
+                        " using" if k == self.target_workers else "")
+                colour = GREEN if k == best else BLUE if k == self.target_workers else ""
+                cells = [(BOLD + colour, f"{k:<9}"), ("", f"{fmt_hms(h['t']):>10}{h['f']:>8,}{fmt_size(h['b']):>11}"),
+                         ("", f"{fmt_rate(avg) if avg else '-':>13}"),
+                         (BOLD + colour, f"{fmt_rate(test) if test else '-':>13}"),
+                         ("", f"{fmt_rate(test / k) if test else '-':>13}"),
+                         (colour, f"{rel:>9}"), (colour, mark)]
+                rows.append(row(cells))
+            rows.append(row([(DIM, "avg = finished data / time at that count; test = full-cycle speed in the test window, decides the winner")]))
+        rows.append([(CYAN, "\u2514" + "\u2500" * W + "\u2518")])
+        return rows
 
     def auto_text(self):
         """Short panel text for the auto-tuner, or ''."""
@@ -1479,6 +1580,26 @@ class Mover:
             ("", "deferred "), (DIM, deferred),
         ]
 
+    def worker_status(self, w):
+        """What a worker is doing right now, as (WORD, colour) for the badge in its header."""
+        if self.paused:
+            return "PAUSED", BOLD + YELLOW
+        cur = w.current
+        if cur:
+            label = cur[0]
+            if label.endswith(" [copy]"):
+                return "HASHING COPY", BOLD + MAGENTA
+            if label.endswith(" [source]"):
+                return "HASHING SOURCE", BOLD + CYAN
+            if label.endswith("to compare"):
+                return "COMPARING", BOLD + YELLOW
+            if label.endswith("durations"):
+                return "CHECKING LENGTH", BOLD + YELLOW
+            return "COPYING", BOLD + GREEN
+        if w.idle:
+            return ("FINISHED" if self.folder_q.empty() else "WAITING"), DIM
+        return "PREPARING", DIM
+
     def worker_rows(self, w, multi):
         """Panel rows of one worker: its folder, its last file lines and the file it is copying.
         With one worker this is the plain Folder section; with several each gets a block of its own."""
@@ -1487,9 +1608,12 @@ class Mover:
         if w.win_folder:
             word, name, i, n = w.win_folder
             title = f"Worker {w.n + 1}   {word} {i}/{n}   " if multi else f"{word} {i}/{n}   "
-            rows += [RULE, [(BOLD + CYAN, title), (BOLD, name)]]
+            word_, col_ = self.worker_status(w)
+            rows += [RULE, [(BOLD + CYAN, title), (BOLD, name), ("", "   "), (col_, f"[{word_}]")]]
         elif multi:
-            rows += [RULE, [(BOLD + CYAN, f"Worker {w.n + 1}   "), (DIM, ("no more folders" if self.folder_q.empty() else "waiting") if w.idle else "starting")]]
+            word_, col_ = self.worker_status(w)
+            rows += [RULE, [(BOLD + CYAN, f"Worker {w.n + 1}   "), (col_, f"[{word_}]"),
+                            (DIM, "   no more folders" if w.idle and self.folder_q.empty() else "")]]
         lines = list(w.win_lines)
         for code, text in lines:
             if code == "sep":  # a folder marker: its lines follow it until the next marker
@@ -1573,6 +1697,7 @@ class Mover:
                 [(BOLD, f"{'Size':<9}"), (GREEN, fmt_size(t_bytes).ljust(18)), (GREEN, fmt_size(s_bytes))],
                 [(BOLD, f"{'Speed':<9}"), (BLUE, fmt_rate(t_rate).ljust(18)), (BLUE, fmt_rate(s_rate)),
                  (DIM, "   average, refreshed every 10 s   "), (BOLD + BLUE, f"now {fmt_rate(now_rate)}")],
+                *self.phase_rows(),
                 # ETA: remaining planned bytes at the session's average speed (right-now speed until it is known)
                 [(BOLD, f"{'ETA':<9}"),
                  (DIM, "project "), (BOLD, "n/a in a dry run" if self.dry else fmt_eta(project_left, s_rate or now_rate)),
@@ -2250,6 +2375,19 @@ def fmt_eta(left, rate):
     return fmt_hms(secs)
 
 
+def phase_of(label):
+    """Which step of the job a progress label belongs to, or None (e.g. reading video durations)."""
+    if label.endswith(" [copy]"):
+        return "readcopy"
+    if label.endswith(" [source]"):
+        return "readsrc"
+    if label.endswith("to compare"):
+        return "compare"
+    if label.endswith("durations"):
+        return None
+    return "copy"
+
+
 def describe_now(label):
     """What the panel's Now row says is happening, from the label of the file being worked on."""
     if label.endswith(" [copy]"):
@@ -2615,7 +2753,7 @@ def build_parser():
 
     g.add_argument("-A", "--auto-workers", action="store_true",
                    help="find the best number of workers: starts at -W, tries one more and one fewer, "
-                        "measures the combined speed of clean stretches (about 4 minutes each) and settles "
+                        "measures the combined end-to-end speed, copy and SHA-256 checks included (about 4 minutes each), and settles "
                         "on the fastest (fewest if about equal). Re-tests every 45 minutes. "
                         "Pressing w, + or - turns it off.")
     g.add_argument("-M", "--auto-max", type=int, default=4, metavar="N",
