@@ -258,6 +258,19 @@ def _create_venv():
         subprocess.check_call([sys.executable, "-m", "venv", str(VENV_DIR)])
     _ensure_pip_in_venv(_venv_python())
 
+def _recreate_venv():
+    """Replace the venv without losing the existing one if creation fails."""
+    import shutil as _shutil
+    backup = VENV_DIR.with_name(f"{VENV_DIR.name}.replaced.{os.getpid()}")
+    VENV_DIR.rename(backup)
+    try:
+        _create_venv()
+    except BaseException:
+        _shutil.rmtree(str(VENV_DIR), ignore_errors=True)
+        backup.rename(VENV_DIR)
+        raise
+    _shutil.rmtree(str(backup), ignore_errors=True)
+
 def _bootstrap_venv_if_needed(args: argparse.Namespace | None = None):
     if args is None:
         args = parse_args()
@@ -289,9 +302,7 @@ def _bootstrap_venv_if_needed(args: argparse.Namespace | None = None):
         sp_ver = _venv_site_packages_pyver()
         if sp_ver and sp_ver != current_ver:
             print(f"[BOOTSTRAP] Python version changed ({sp_ver} → {current_ver}). Recreating venv...")
-            import shutil as _shutil
-            _shutil.rmtree(str(VENV_DIR))
-            _create_venv()
+            _recreate_venv()
         else:
             # venv exists and version matches — ensure pip is present
             _ensure_pip_in_venv(vpy)

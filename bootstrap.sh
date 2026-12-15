@@ -85,42 +85,10 @@ _ensure_pscripts_submodule
 
 echo "[BOOTSTRAP] Ensuring Python virtual environment..."
 
-# Resolve the system python3, skipping this repo's own .venv/bin (often first on PATH).
-_find_system_python() {
-    local dir
-    local IFS=':'
-    for dir in $PATH; do
-        [ -n "$dir" ] || continue
-        case "$dir" in
-            "$VENV_DIR"/*|"$VENV_DIR") continue ;;
-        esac
-        if [ -x "$dir/python3" ]; then
-            echo "$dir/python3"
-            return 0
-        fi
-    done
-    return 1
-}
-
-SYS_PYTHON="$(_find_system_python || true)"
-if [ -z "$SYS_PYTHON" ]; then
-    echo "[ERROR] No system python3 found on PATH (outside $VENV_DIR)." >&2
-    exit 1
-fi
-
-_create_venv() {
-    # Try uv first (faster), fallback to python -m venv.
-    # Pin the interpreter explicitly: .python-version may name a uv-managed Python
-    # that cannot be downloaded on Termux.
-    if command -v uv >/dev/null 2>&1; then
-        echo "[BOOTSTRAP] Using uv to create venv with $SYS_PYTHON..."
-        # Set UV_LINK_MODE=copy for Termux/Android compatibility (suppress hardlink warnings)
-        UV_LINK_MODE=copy uv venv --seed --python "$SYS_PYTHON" "$VENV_DIR" || return 1
-    else
-        echo "[BOOTSTRAP] Using $SYS_PYTHON -m venv..."
-        "$SYS_PYTHON" -m venv "$VENV_DIR" || return 1
-    fi
-}
+# Shared venv helpers (also used by bootstrap_latest.sh).
+# shellcheck source=scripts_setup/venv_common.sh
+source "$ROOT_DIR/scripts_setup/venv_common.sh"
+_select_venv_python || exit 1
 
 # 1) Create .venv if it doesn't exist, or recreate if Python version changed
 if [ ! -x "$VENV_PYTHON" ]; then
@@ -135,22 +103,16 @@ else
     SYS_PYTHON_VER=$("$SYS_PYTHON" -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>/dev/null || echo "")
     if [ -n "$VENV_LIB_VER" ] && [ -n "$SYS_PYTHON_VER" ] && [ "$VENV_LIB_VER" != "$SYS_PYTHON_VER" ]; then
         echo "[BOOTSTRAP] Python version changed ($VENV_LIB_VER → $SYS_PYTHON_VER). Recreating venv..."
-        rm -rf "$VENV_DIR"
-        if ! _create_venv; then
-            echo "[ERROR] Failed to recreate virtual environment" >&2
+        if ! _recreate_venv; then
+            echo "[ERROR] Failed to recreate virtual environment; the previous .venv was restored." >&2
             exit 1
         fi
     fi
 fi
 
 # 1b) On Termux, expose pkg-installed Python packages (e.g. python-psutil) to the venv.
-# PyPI sdists such as psutil refuse to build when sys.platform == "android" (Python 3.13+).
-if [ -n "${TERMUX_VERSION:-}" ] || [[ "${PREFIX:-}" == *com.termux* ]]; then
-    VENV_CFG="$VENV_DIR/pyvenv.cfg"
-    if [ -f "$VENV_CFG" ] && ! command grep -q '^include-system-site-packages = true' "$VENV_CFG"; then
-        echo "[BOOTSTRAP] Termux: enabling system site-packages for pkg-provided Python packages..."
-        sed -i 's/^include-system-site-packages = .*/include-system-site-packages = true/' "$VENV_CFG"
-    fi
+if [ "$IS_TERMUX" = "1" ]; then
+    _termux_enable_system_site_packages
     _missing_pkgs=()
     for _pkg in python-psutil python-numpy python-pillow python-lxml python-cryptography matplotlib; do
         if ! dpkg -s "$_pkg" >/dev/null 2>&1; then
@@ -168,17 +130,10 @@ echo "[BOOTSTRAP] Ensuring pip is available in venv..."
 env -u PYTHONPATH PYTHONNOUSERSITE=1 "$VENV_PYTHON" -m ensurepip --upgrade 2>/dev/null || true
 env -u PYTHONPATH PYTHONNOUSERSITE=1 "$VENV_PYTHON" -m pip install --quiet --upgrade pip setuptools wheel
 
-# 2b) On Termux, pkg-provided packages (e.g. matplotlib, python-cryptography) do not ship their
-# pure-Python dependencies; install whatever `pip check` reports as missing.
-if [ -n "${TERMUX_VERSION:-}" ] || [[ "${PREFIX:-}" == *com.termux* ]]; then
-    _pip_missing=$(env -u PYTHONPATH PYTHONNOUSERSITE=1 "$VENV_PYTHON" -m pip check 2>/dev/null \
-        | sed -n 's/.* requires \([A-Za-z0-9._-]*\), which is not installed\./\1/p' | sort -u | tr '\n' ' ' || true)
-    if [ -n "${_pip_missing// /}" ]; then
-        echo "[BOOTSTRAP] Termux: installing missing dependencies of system packages: $_pip_missing"
-        # shellcheck disable=SC2086
-        env -u PYTHONPATH PYTHONNOUSERSITE=1 "$VENV_PYTHON" -m pip install --quiet $_pip_missing || \
-            echo "[BOOTSTRAP] Termux: some dependencies failed to install; continuing." >&2
-    fi
+# 2b) On Termux, pkg-provided packages do not ship their pure-Python dependencies; install the
+# missing ones, restricted to dependencies of the known pkg-provided distributions.
+if [ "$IS_TERMUX" = "1" ]; then
+    _termux_repair_missing_deps
 fi
 
 # 3) Install tomli if needed (for setup.py TOML parsing on Python < 3.11)

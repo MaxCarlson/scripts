@@ -5,39 +5,37 @@ ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 VENV_DIR="$ROOT_DIR/.venv"
 VENV_PYTHON="$VENV_DIR/bin/python"
 
+# Shared venv helpers (also used by bootstrap.sh) so both entry points build identical environments.
+# shellcheck source=scripts_setup/venv_common.sh
+source "$ROOT_DIR/scripts_setup/venv_common.sh"
+
+DRY_RUN=0
+for arg in "$@"; do
+    if [ "$arg" = "--dry-run" ]; then DRY_RUN=1; fi
+done
+
 if [ ! -x "$VENV_PYTHON" ]; then
-    for arg in "$@"; do
-        if [ "$arg" = "--dry-run" ]; then
-            echo "[DRY RUN] Would create .venv; package inventory unavailable until it exists."
-            exit 0
-        fi
-    done
+    if [ "$DRY_RUN" = "1" ]; then
+        echo "[DRY RUN] Would create .venv; package inventory unavailable until it exists."
+        exit 0
+    fi
     echo "[BOOTSTRAP LATEST] Creating missing .venv..."
-    SYS_PYTHON=""
-    IFS=':' read -r -a _path_dirs <<< "$PATH"
-    for _dir in "${_path_dirs[@]}"; do
-        case "$_dir" in "$VENV_DIR"|"$VENV_DIR"/*|"") continue ;; esac
-        if [ -x "$_dir/python3" ]; then SYS_PYTHON="$_dir/python3"; break; fi
-    done
-    if [ -z "$SYS_PYTHON" ]; then
-        echo "[ERROR] No system python3 found on PATH." >&2
+    _select_venv_python || exit 1
+    if ! _create_venv; then
+        echo "[ERROR] Failed to create virtual environment" >&2
         exit 1
     fi
-    # Pin the interpreter: .python-version may name a uv-managed Python unavailable on Termux.
-    if command -v uv >/dev/null 2>&1; then
-        UV_LINK_MODE=copy uv venv --seed --python "$SYS_PYTHON" "$VENV_DIR"
-    else
-        "$SYS_PYTHON" -m venv "$VENV_DIR"
+    if [ "$IS_TERMUX" = "1" ]; then
+        _termux_enable_system_site_packages
+        _termux_repair_missing_deps
     fi
 fi
 
 if ! env -u PYTHONPATH PYTHONNOUSERSITE=1 "$VENV_PYTHON" -m pip --version >/dev/null 2>&1; then
-    for arg in "$@"; do
-        if [ "$arg" = "--dry-run" ]; then
-            echo "[DRY RUN] pip is missing; would run ensurepip."
-            exit 0
-        fi
-    done
+    if [ "$DRY_RUN" = "1" ]; then
+        echo "[DRY RUN] pip is missing; would run ensurepip."
+        exit 0
+    fi
     env -u PYTHONPATH PYTHONNOUSERSITE=1 "$VENV_PYTHON" -m ensurepip --upgrade
 fi
 

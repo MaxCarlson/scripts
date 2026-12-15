@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -99,15 +100,48 @@ def is_checkout_artifact_install(direct_url: Mapping[str, object] | None) -> boo
     return bool(checkout_parts & {"llm-agent-toolkit", "shared-python-modules"})
 
 
-def pip_check_only_platform_tag_notices(output: str) -> bool:
-    """True when `pip check` failed only because pip does not recognize a wheel's platform tag.
+_PLATFORM_NOTICE = re.compile(r"^(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*) (?P<version>\S+) is not supported on this platform$")
+
+
+def _running_on_android() -> bool:
+    """True on Android, including Termux builds of Python older than 3.13 (``sys.platform == "linux"``)."""
+    return sys.platform == "android" or "com.termux" in os.environ.get("PREFIX", "")
+
+
+def _installed_wheel_tags(distribution_name: str) -> list[str]:
+    """Return the ``Tag:`` values recorded in an installed distribution's WHEEL file."""
+    try:
+        text = metadata.distribution(distribution_name).read_text("WHEEL") or ""
+    except metadata.PackageNotFoundError:
+        return []
+    return [line.split(":", 1)[1].strip() for line in text.splitlines() if line.startswith("Tag:")]
+
+
+def pip_check_only_android_wheel_notices(output: str, *, android: bool | None = None, wheel_tags=None) -> bool:
+    """True only when ``pip check`` failed solely over verified Android wheel-tag notices.
 
     Android wheels (for example reliq's ``android_24_arm64_v8a``) install and import
     fine under Termux, but pip reports ``<dist> <ver> is not supported on this
-    platform`` and exits 1. That is not a dependency conflict.
+    platform`` and exits 1. This is tolerated only when running on Android, every
+    output line is exactly that notice, and each named distribution's installed WHEEL
+    metadata carries only ``android_*`` platform tags. Any other output (real conflicts,
+    missing dependencies, notices for non-Android wheels) is not tolerated.
     """
+    on_android = _running_on_android() if android is None else android
+    if not on_android:
+        return False
+    tags_for = wheel_tags or _installed_wheel_tags
     lines = [line.strip() for line in output.splitlines() if line.strip()]
-    return bool(lines) and all(line.endswith("is not supported on this platform") for line in lines)
+    if not lines:
+        return False
+    for line in lines:
+        match = _PLATFORM_NOTICE.match(line)
+        if not match:
+            return False
+        tags = tags_for(match.group("name"))
+        if not tags or not all(tag.rsplit("-", 1)[-1].startswith("android_") for tag in tags):
+            return False
+    return True
 
 
 def needs_shared_distribution_replacement(direct_url: Mapping[str, object] | None) -> bool:
@@ -368,7 +402,7 @@ def ensure_shared_distributions(
         if verbose:
             print(check.stdout, end="")
             print(check.stderr, end="", file=sys.stderr)
-        if check.returncode and not pip_check_only_platform_tag_notices(check.stdout):
+        if check.returncode and not pip_check_only_android_wheel_notices(check.stdout):
             print("[ERROR] Shared distribution dependency validation failed (pip check)", file=sys.stderr)
             if check.stdout:
                 print(check.stdout, file=sys.stderr)
