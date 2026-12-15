@@ -40,6 +40,11 @@ jobs:
         with:
           python-version: "3.12.10"
 
+      - name: Block bootstrap qualification until mandatory shared packages are public
+        run: |
+          python -m pip install packaging
+          python -I scripts_setup/check_shared_package_publication.py
+
       - name: Verify published shared-package metadata and hashes
         run: |
           python -I - <<'PY'

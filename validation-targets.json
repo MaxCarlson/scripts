@@ -648,7 +648,7 @@
                         "--disable-pip-version-check",
                         "--index-url",
                         "https://pypi.org/simple",
-                        "mxc-script-logging>=0.1.1,<0.2"
+                        "mxc-script-logging>=0.1.3,<0.2"
                     ]
                 }
             ],
@@ -659,7 +659,7 @@
                     "arguments": [
                         "-I",
                         "-c",
-                        "import importlib.metadata as m, importlib, site; from pathlib import Path; d=m.distribution('mxc-script-logging'); mod=importlib.import_module('script_logging'); origin=Path(mod.__file__).resolve(); print(d.metadata['Name'], d.version, origin); assert d.version == '0.1.1' and any(origin.is_relative_to(Path(p).resolve()) for p in site.getsitepackages())"
+                        "import importlib.metadata as m, importlib, site; from pathlib import Path; d=m.distribution('mxc-script-logging'); mod=importlib.import_module('script_logging'); origin=Path(mod.__file__).resolve(); print(d.metadata['Name'], d.version, origin); assert d.version == '0.1.3' and any(origin.is_relative_to(Path(p).resolve()) for p in site.getsitepackages())"
                     ]
                 },
                 {
