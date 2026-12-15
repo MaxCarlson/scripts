@@ -158,6 +158,31 @@ def _pkg_name_from_source(module_dir: Path, verbose: bool) -> str:
                 log_warning(f"[{fallback}] pyproject.toml parse issue: {type(e).__name__}: {e}")
     return fallback
 
+def _current_platform_tag() -> str:
+    """Platform tag used by `unsupported-platforms`: "android" under Termux, else sys.platform."""
+    if sys.platform == "android" or "com.termux" in os.environ.get("PREFIX", ""):
+        return "android"
+    return sys.platform
+
+
+def _unsupported_platform_reason(module_dir: Path) -> str | None:
+    """Return a reason when pyproject [tool.scripts-setup] unsupported-platforms lists this platform."""
+    pyproject = module_dir / "pyproject.toml"
+    if not pyproject.is_file():
+        return None
+    try:
+        with open(pyproject, "rb") as f:
+            data = tomllib.load(f)
+    except Exception:
+        return None
+    cfg = data.get("tool", {}).get("scripts-setup", {})
+    platforms = [str(p).lower() for p in cfg.get("unsupported-platforms", [])]
+    tag = _current_platform_tag()
+    if tag in platforms:
+        return str(cfg.get("unsupported-reason", f"not supported on {tag}"))
+    return None
+
+
 def _project_version_from_source(module_dir: Path, verbose: bool) -> str | None:
     pyproject = module_dir / "pyproject.toml"
     try:
@@ -705,6 +730,11 @@ def install_python_modules(modules_dir: Path, logs_dir: Path, *, skip_reinstall:
 
             if not has_pyproject:
                 log_warning(f"{name}: pyproject.toml not found — continuing, but modern metadata is recommended.")
+
+            unsupported_reason = _unsupported_platform_reason(entry)
+            if unsupported_reason:
+                status_line(f"{name}: unsupported on this platform — skipped", "unchanged", unsupported_reason)
+                continue
 
             pkg_name_for_entry = _pkg_name_from_source(entry, verbose)
             previous_source = seen_pkg_sources.get(pkg_name_for_entry)

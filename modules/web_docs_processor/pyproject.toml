@@ -11,7 +11,7 @@ backend-path = [
 
 [project]
 name = "web-docs-processor"
-version = "0.4.0"
+version = "0.4.1"
 description = "Build retrieval-friendly Markdown, JSON, and PDF source packs from documentation websites."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -71,6 +71,11 @@ Issues = "https://github.com/MaxCarlson/scripts/issues"
 web-docs-processor = "web_docs_processor.docs_source_builder:main"
 wdp = "web_docs_processor.docs_source_builder:main"
 docs-source-builder = "web_docs_processor.docs_source_builder:main"
+
+[tool.scripts-setup]
+# Read by modules/setup.py: skip this module where it cannot be installed.
+unsupported-platforms = ["android"]
+unsupported-reason = "playwright has no Android build"
 
 [tool.setuptools]
 packages = [

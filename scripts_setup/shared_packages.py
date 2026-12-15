@@ -99,6 +99,17 @@ def is_checkout_artifact_install(direct_url: Mapping[str, object] | None) -> boo
     return bool(checkout_parts & {"llm-agent-toolkit", "shared-python-modules"})
 
 
+def pip_check_only_platform_tag_notices(output: str) -> bool:
+    """True when `pip check` failed only because pip does not recognize a wheel's platform tag.
+
+    Android wheels (for example reliq's ``android_24_arm64_v8a``) install and import
+    fine under Termux, but pip reports ``<dist> <ver> is not supported on this
+    platform`` and exits 1. That is not a dependency conflict.
+    """
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    return bool(lines) and all(line.endswith("is not supported on this platform") for line in lines)
+
+
 def needs_shared_distribution_replacement(direct_url: Mapping[str, object] | None) -> bool:
     """Whether provenance points to a source copy or an application-owned compatibility artifact."""
     return is_shared_source_install(direct_url) or is_checkout_artifact_install(direct_url)
@@ -351,10 +362,13 @@ def ensure_shared_distributions(
         check = subprocess.run(
             [interpreter, "-I", "-m", "pip", "check"],
             check=False,
-            capture_output=not verbose,
+            capture_output=True,
             text=True,
         )
-        if check.returncode:
+        if verbose:
+            print(check.stdout, end="")
+            print(check.stderr, end="", file=sys.stderr)
+        if check.returncode and not pip_check_only_platform_tag_notices(check.stdout):
             print("[ERROR] Shared distribution dependency validation failed (pip check)", file=sys.stderr)
             if check.stdout:
                 print(check.stdout, file=sys.stderr)
