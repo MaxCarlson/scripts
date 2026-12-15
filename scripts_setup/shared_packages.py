@@ -19,6 +19,7 @@ SHARED_DISTRIBUTION_REQUIREMENTS: dict[str, str] = {
     "mxc-web-ui-tools": "mxc-web-ui-tools>=0.3.0,<0.4",
     "mxc-termdash": "mxc-termdash>=0.10.0,<0.11",
     "mxc-platform-utils": "mxc-platform-utils>=0.9.0,<0.10",
+    "mxc-cmd-history": "mxc-cmd-history>=0.1.0,<0.2",
 }
 
 SHARED_MODULE_DIRECTORY_TO_DISTRIBUTION: dict[str, str] = {

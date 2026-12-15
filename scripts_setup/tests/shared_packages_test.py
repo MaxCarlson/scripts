@@ -60,6 +60,7 @@ def test_shared_package_registry_uses_qualified_compatible_ranges() -> None:
         "mxc-web-ui-tools": "mxc-web-ui-tools>=0.3.0,<0.4",
         "mxc-termdash": "mxc-termdash>=0.10.0,<0.11",
         "mxc-platform-utils": "mxc-platform-utils>=0.9.0,<0.10",
+        "mxc-cmd-history": "mxc-cmd-history>=0.1.0,<0.2",
     }
     assert SHARED_MODULE_DIRECTORY_TO_DISTRIBUTION == {
         "resource_metrics": "mxc-resource-metrics",
@@ -177,7 +178,7 @@ def test_installer_replaces_toolkit_source_and_validates_the_environment(monkeyp
 
     assert shared_packages.ensure_shared_distributions(python="isolated-python")
     assert ["isolated-python", "-I", "-m", "pip", "uninstall", "-y", "mxc-script-logging"] in calls
-    assert sum(call[4] == "install" and call[-1].startswith("mxc-") for call in calls) == 5
+    assert sum(call[4] == "install" and call[-1].startswith("mxc-") for call in calls) == len(SHARED_DISTRIBUTION_REQUIREMENTS)
     assert calls[-1] == ["isolated-python", "-I", "-m", "pip", "check"]
     assert "Replacing checkout-local installation of mxc-script-logging" in capsys.readouterr().out
 
@@ -214,7 +215,7 @@ def test_installer_removes_legacy_shared_distributions_before_installing_namespa
 
     assert shared_packages.ensure_shared_distributions(python="isolated-python")
     assert calls[0] == ["isolated-python", "-I", "-m", "pip", "uninstall", "-y", "resource-metrics"]
-    assert sum(call[4] == "install" and call[-1].startswith("mxc-") for call in calls) == 5
+    assert sum(call[4] == "install" and call[-1].startswith("mxc-") for call in calls) == len(SHARED_DISTRIBUTION_REQUIREMENTS)
     assert all(name not in installed for name in ("resource-metrics", "script-logging", "web-ui-tools", "termdash", "cross-platform"))
     assert [
         "isolated-python",

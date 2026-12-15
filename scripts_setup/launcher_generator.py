@@ -20,6 +20,7 @@ else:
     import tomli as tomllib  # type: ignore
 
 GENERATOR_VERSION = "0.3.0"
+SHARED_PACKAGES_SOURCE_REPO = "MaxCarlson/shared-python-modules"
 MANAGED_SIGNATURE_WINDOWS = f"@REM Scripts Toolkit Managed Wrapper v{GENERATOR_VERSION}"
 MANAGED_SIGNATURE_POSIX = f"# Scripts Toolkit Managed Wrapper v{GENERATOR_VERSION}"
 
@@ -51,6 +52,7 @@ class CommandEntry:
     entry_point: Optional[str] = None
     is_alias: bool = False
     alias_of: Optional[str] = None
+    source_repo: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -303,6 +305,7 @@ def scan_repository_programs(repo_root: Path) -> Dict[str, CommandEntry]:
                 version=version,
                 distribution=owner,
                 entry_point=entry_point.value,
+                source_repo=SHARED_PACKAGES_SOURCE_REPO,
             ))
 
     # 2. Modules under pscripts/modules/*/pyproject.toml if present
