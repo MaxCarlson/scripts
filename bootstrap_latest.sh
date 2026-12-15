@@ -13,10 +13,21 @@ if [ ! -x "$VENV_PYTHON" ]; then
         fi
     done
     echo "[BOOTSTRAP LATEST] Creating missing .venv..."
+    SYS_PYTHON=""
+    IFS=':' read -r -a _path_dirs <<< "$PATH"
+    for _dir in "${_path_dirs[@]}"; do
+        case "$_dir" in "$VENV_DIR"|"$VENV_DIR"/*|"") continue ;; esac
+        if [ -x "$_dir/python3" ]; then SYS_PYTHON="$_dir/python3"; break; fi
+    done
+    if [ -z "$SYS_PYTHON" ]; then
+        echo "[ERROR] No system python3 found on PATH." >&2
+        exit 1
+    fi
+    # Pin the interpreter: .python-version may name a uv-managed Python unavailable on Termux.
     if command -v uv >/dev/null 2>&1; then
-        UV_LINK_MODE=copy uv venv --seed "$VENV_DIR"
+        UV_LINK_MODE=copy uv venv --seed --python "$SYS_PYTHON" "$VENV_DIR"
     else
-        python3 -m venv "$VENV_DIR"
+        "$SYS_PYTHON" -m venv "$VENV_DIR"
     fi
 fi
 

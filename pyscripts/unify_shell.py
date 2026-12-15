@@ -1,5 +1,3 @@
-__version__ = "0.1.0"
-
 # File: scripts/pyscripts/unify_shell.py
 #!/usr/bin/env python3
 """
@@ -17,6 +15,8 @@ CLI:
 """
 
 from __future__ import annotations
+
+__version__ = "0.1.1"
 import argparse
 import dataclasses
 import platform

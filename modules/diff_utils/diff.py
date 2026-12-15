@@ -8,7 +8,10 @@ one-letter abbreviation.
 
 import argparse
 import json
-from dir_diff import DirectoryDiff
+try:
+    from .dir_diff import DirectoryDiff
+except ImportError:  # executed as a flat script
+    from dir_diff import DirectoryDiff
 from cross_platform.debug_utils import write_debug
 from cross_platform.system_utils import SystemUtils
 

@@ -2,7 +2,7 @@ import os
 import pytest
 import time
 
-from dir_diff import DirectoryDiff
+from diff_utils.dir_diff import DirectoryDiff
 
 @pytest.fixture
 def setup_directories(tmp_path):
@@ -142,7 +142,7 @@ def test_cli(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr("sys.argv", cli_args)
     
     # Import and run the CLI main function.
-    from diff import main as cli_main
+    from diff_utils.diff import main as cli_main
     cli_main()
     
     captured = capsys.readouterr().out

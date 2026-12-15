@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rgcodeblock_suite"
-version = "0.2.0" # Or your current version
+version = "0.2.1" # Or your current version
 description = "A library and tools for extracting and manipulating code blocks."
 readme = "README.md"
 requires-python = ">=3.8"
@@ -58,6 +58,10 @@ all = [
 # and have main() functions. Adjust module path if they are elsewhere.
 rgcodeblock = "rgcodeblock_cli:main"
 func_replacer = "func_replacer:main"
+
+[tool.setuptools]
+# Entry points reference these flat top-level modules, which packages.find does not pick up.
+py-modules = ["rgcodeblock_cli", "func_replacer"]
 
 [tool.setuptools.packages.find]
 where = ["."]
