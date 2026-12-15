@@ -1,8 +1,8 @@
-<!-- version: 0.1.0 -->
+<!-- version: 0.2.0 -->
 # psmover (module `folder_mover`)
 
 Resumable, SHA-256 verified mover of folders between drives, one top-level folder at a time. A source file is
-deleted only after its copy is verified. Python 3.10+, standard library only.
+deleted only after its copy is verified. Python 3.10+ (`file_utils` for I/O rate limiting).
 
 ## Install
 
@@ -63,6 +63,12 @@ Each kind has its own work folder, `~/.ps_mover/<kind>` (database, log, csv file
 fastest (about 4 minutes per count, measuring the whole job: the copy, both SHA-256 reads and the switch to the next file; re-tests every 45 minutes). While it runs, the panel shows an
 "Auto tune" box: status, best count and speed so far, the count under test and its speed so far, and what comes next.
 Keys `w`, `+`, `-` change the count by hand and turn auto-tuning off.
+
+## Speed limits
+
+`psmover run` accepts `-O`/`--write-limit` (destination write cap) and `-I`/`--read-limit` (disk read cap for copying
+and SHA-256 verification), shared across all workers so neither drive stalls out. Accept bare MB/s numbers (e.g. `50`),
+suffixed rates (`50M`, `50MB/s`, `500K`, `1.5G`), or `0` for unlimited.
 
 ## Tests
 

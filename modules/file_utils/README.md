@@ -1,4 +1,4 @@
-<!-- version: 1.5.0 -->
+<!-- version: 1.7.0 -->
 # file_utils Module
 
 The `file_utils` module provides a comprehensive set of Python utilities for managing files and directories. It offers functionalities for identifying and handling duplicate files, organizing files based on various criteria, and merging the contents of multiple files with advanced filtering and transformation options.
@@ -31,7 +31,9 @@ To offer a robust and flexible toolkit for:
     *   **Encoding**: Specify character encoding for file reading.
     *   **Transformations**: Apply Vim-like substitutions to lines during merging.
 
-*   **`utils.py`**: A collection of general utility functions used across the module. Key functions include `calculate_file_hash` (which computes the SHA-256 hash of a file) and a basic `write_debug` function for logging messages.
+*   **`utils.py`**: A collection of general utility functions used across the module. Key functions include `calculate_file_hash` (which computes the SHA-256 hash of a file, with optional rate limiting) and a basic `write_debug` function for logging messages.
+
+*   **`io_throttle.py`**: Reusable, standard-library-only byte-rate limiting and throttled I/O helpers (`ByteRateLimiter`, `parse_byte_rate`, `throttled_chunk_size`, `throttled_read_chunks`, `throttled_copy_stream`) for pacing disk reads and writes across threads.
 
 ## Functionality Highlights
 

@@ -195,14 +195,14 @@ REGISTRY: dict = {
                         "path": "modules/file_utils",
                         "desc": "File utilities: path ops, disk space, WSL tools, interactive file lister",
                         "help_cmd": ["python", "-m", "file_utils", "--help"],
-                        "version": "1.4.0",
+                        "version": "1.7.0",
                     },
                     {
                         "name": "folder_mover (module)",
                         "path": "modules/folder_mover",
                         "desc": "Resumable, SHA-256 verified folder mover between drives; profiles for video, manga and more",
                         "help_cmd": ["psmover", "--help"],
-                        "version": "0.1.0",
+                        "version": "0.2.0",
                     },
                     {
                         "name": "url_file_tools (module)",

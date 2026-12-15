@@ -81,6 +81,13 @@ from collections import deque
 from datetime import datetime
 from pathlib import Path
 
+from file_utils.io_throttle import (
+    ByteRateLimiter,
+    parse_byte_rate,
+    throttled_copy_stream,
+    throttled_read_chunks,
+)
+
 VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v", ".wmv", ".ts", ".m2ts",
               ".flv", ".mpg", ".mpeg", ".vob"}
 IN_PROGRESS_RE = re.compile(r"(\.part|\.ytdl|\.tmp|\.crdownload|-frag\d+)$")  # yt-dlp partials and fragments
@@ -121,7 +128,7 @@ PROFILES_DIR = Path(__file__).resolve().parent / "profiles"  # one <name>.json p
 try:
     from . import __version__
 except ImportError:  # run as a plain script file
-    __version__ = "0.1.0"
+    __version__ = "0.2.0"
 PROFILE_KEYS = ("depth", "patterns", "conflict", "about")
 
 
@@ -354,7 +361,17 @@ def fmt_rate(r):
         return "calculating..."
     if r >= GB:
         return f"{r / GB:.2f} GB/s"
+    if 0 < r < MB / 10:
+        return f"{r / 1024:.1f} KB/s"
     return f"{r / MB:.1f} MB/s"
+
+
+def parse_rate_arg(value):
+    """Argparse type for -O/--write-limit and -I/--read-limit."""
+    try:
+        return parse_byte_rate(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def ext_of(filename):
@@ -414,15 +431,17 @@ def enable_ansi_console():
         kernel32.SetConsoleMode(handle, mode.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
 
 
-def file_hash(path, on_block=None):
+def file_hash(path, on_block=None, limiter=None, abort_check=None):
     """SHA-256 of a file. on_block(bytes_read_so_far) is called after each block."""
     h = hashlib.sha256()
     done = 0
     with open(lp(path), "rb") as f:
-        while True:
-            block = f.read(HASH_CHUNK)
-            if not block:
-                break
+        for block in throttled_read_chunks(
+            f,
+            chunk_size=HASH_CHUNK,
+            limiter=limiter,
+            abort_check=abort_check,
+        ):
             h.update(block)
             done += len(block)
             if on_block:
@@ -664,6 +683,12 @@ class Mover:
         if getattr(args, "auto_workers", False):
             self.auto = {"max": max(1, min(MAX_WORKERS, getattr(args, "auto_max", 4) or 4)), "state": "start"}
         self.pending_workers = None
+        w_lim = getattr(args, "write_limit", None)
+        r_lim = getattr(args, "read_limit", None)
+        self.write_limit = float(w_lim) if w_lim and w_lim > 0 else None
+        self.read_limit = float(r_lim) if r_lim and r_lim > 0 else None
+        self.write_limiter = ByteRateLimiter(self.write_limit) if self.write_limit else None
+        self.read_limiter = ByteRateLimiter(self.read_limit) if self.read_limit else None
         self.src = Path(args.source)
         self.dst = Path(args.dest)
         self.dry = args.dry_run
@@ -1680,6 +1705,16 @@ class Mover:
             [(DIM, "skips  "), (YELLOW if self.skipped else DIM, f"{self.skipped} skipped"),
              (DIM, "     list "), ("", str(self.work / "skipped_files.csv"))],
         ]
+        if self.write_limit or self.read_limit:
+            rows.append([
+                (DIM, "limits "),
+                (DIM, "write "),
+                (BOLD + YELLOW if self.write_limit else DIM,
+                 fmt_rate(self.write_limit) if self.write_limit else "unlimited"),
+                (DIM, "     read "),
+                (BOLD + YELLOW if self.read_limit else DIM,
+                 fmt_rate(self.read_limit) if self.read_limit else "unlimited"),
+            ])
         if self.scan_counts and (self.analyze_only or self.scanning):
             done, n, files, nbytes = self.scan_counts
             rows += [RULE, [(BOLD, "Analysed "), (CYAN, bar(done / n if n else 1.0)),
@@ -1784,8 +1819,10 @@ class Mover:
         ssz = os.path.getsize(lp(src))
         dsz = os.path.getsize(lp(dst))
         if ssz == dsz:
-            sh = file_hash(src, lambda n: self.show_progress(f"{src.name}: reading source to compare", n, ssz))
-            dh = file_hash(dst, lambda n: self.show_progress(f"{src.name}: reading destination to compare", n, dsz))
+            sh = file_hash(src, lambda n: self.show_progress(f"{src.name}: reading source to compare", n, ssz),
+                           limiter=self.read_limiter, abort_check=self._check_abort)
+            dh = file_hash(dst, lambda n: self.show_progress(f"{src.name}: reading destination to compare", n, dsz),
+                           limiter=self.read_limiter, abort_check=self._check_abort)
             if sh == dh:
                 return "dup_remove", "identical copy already on destination"
 
@@ -1830,6 +1867,11 @@ class Mover:
 
     # ----- copying ----------------------------------------------------------
 
+    def _check_abort(self):
+        self.drain_keys()
+        if self.quit_now or self.abort:
+            raise KeyboardInterrupt
+
     def copy_verified(self, src, final, label, before_commit=None):
         """Copy src to final via a resumable partial file. Verified before rename."""
         partial = final.with_name(final.name + PARTIAL_SUFFIX)
@@ -1845,27 +1887,31 @@ class Mover:
             self.event(f"  resuming {label} from {fmt_size(offset)} of {fmt_size(size)}",
                        short=f"resuming {label} from {fmt_size(offset)}")
 
-        done, since_sync = offset, 0
         with self.stats_lock:
             self.inflight_bytes = offset
+        sync_every = (FSYNC_EVERY if not self.write_limit
+                      else max(1024 * 1024, min(FSYNC_EVERY, int(self.write_limit * 2))))
+
+        def on_chunk(_n, copied_total):
+            done = offset + copied_total
+            with self.stats_lock:
+                self.inflight_bytes = done  # totals count these bytes while the file copies
+            self.current = (label, done, size)
+            self.track(label, done)
+            self.heartbeat()
+
         with open(lp(src), "rb") as fi, open(lp(partial), "ab") as fo:
             fi.seek(offset)
-            while True:
-                buf = fi.read(CHUNK)
-                if not buf:
-                    break
-                fo.write(buf)
-                done += len(buf)
-                since_sync += len(buf)
-                if since_sync >= FSYNC_EVERY:
-                    fo.flush()
-                    os.fsync(fo.fileno())
-                    since_sync = 0
-                with self.stats_lock:
-                    self.inflight_bytes = done  # totals count these bytes while the file copies
-                self.current = (label, done, size)
-                self.track(label, done)
-                self.heartbeat()
+            throttled_copy_stream(
+                fi,
+                fo,
+                chunk_size=CHUNK,
+                read_limiter=self.read_limiter,
+                write_limiter=self.write_limiter,
+                on_chunk=on_chunk,
+                fsync_every=sync_every,
+                abort_check=self._check_abort,
+            )
             fo.flush()
             os.fsync(fo.fileno())
 
@@ -1877,8 +1923,10 @@ class Mover:
         if os.path.getsize(lp(partial)) != size:
             os.remove(lp(partial))
             raise RuntimeError("hash mismatch after copy; partial discarded, will retry")
-        ph = file_hash(partial, lambda n: self.show_progress(f"{label} [copy]", n, size))
-        sh = file_hash(src, lambda n: self.show_progress(f"{label} [source]", n, size))
+        ph = file_hash(partial, lambda n: self.show_progress(f"{label} [copy]", n, size),
+                       limiter=self.read_limiter, abort_check=self._check_abort)
+        sh = file_hash(src, lambda n: self.show_progress(f"{label} [source]", n, size),
+                       limiter=self.read_limiter, abort_check=self._check_abort)
         if ph != sh:
             os.remove(lp(partial))
             raise RuntimeError("hash mismatch after copy; partial discarded, will retry")
@@ -2031,6 +2079,10 @@ class Mover:
         if self.from_saved:
             self.log(f"Using saved settings for {', '.join(self.from_saved)} "
                      "(from the last analyze/run; give them on the command line to change)")
+        if self.write_limit or self.read_limit:
+            w_txt = fmt_rate(self.write_limit) if self.write_limit else "unlimited"
+            r_txt = fmt_rate(self.read_limit) if self.read_limit else "unlimited"
+            self.log(f"speed limits: write {w_txt}, read {r_txt}")
 
         loose = [e.name for e in self.src.iterdir() if e.is_file()]
         if loose:
@@ -2779,6 +2831,13 @@ def build_parser():
                         "Pressing w, + or - turns it off.")
     g.add_argument("-M", "--auto-max", type=int, default=4, metavar="N",
                    help="most workers -A will try (default: 4)")
+    g = p_run.add_argument_group("speed limits")
+    g.add_argument("-O", "--write-limit", type=parse_rate_arg, default=None, metavar="RATE",
+                   help="max write speed to destination across all workers, to avoid stalling a disk "
+                        "(bare number = MB/s, or K/M/G e.g. 50, 50M, 50MB/s, 500K, 1.5G; 0 = unlimited)")
+    g.add_argument("-I", "--read-limit", type=parse_rate_arg, default=None, metavar="RATE",
+                   help="max disk read speed across all workers (copy source reads and SHA-256 checks; "
+                        "same format as -O; 0 = unlimited)")
 
     p_an = sub.add_parser(
         "analyze", help="scan and save analysis.csv; moves nothing",

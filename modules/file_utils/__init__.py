@@ -14,6 +14,13 @@ from .replacer_state import FileContent, FileState
 from .replacer_operations import Operation, OperationManager
 from . import lister
 from . import wsltool
+from .io_throttle import (
+    ByteRateLimiter,
+    parse_byte_rate,
+    throttled_chunk_size,
+    throttled_copy_stream,
+    throttled_read_chunks,
+)
 
 __all__ = [
     "find_duplicates",
@@ -35,4 +42,9 @@ __all__ = [
     "OperationManager",
     "lister",
     "wsltool",
+    "ByteRateLimiter",
+    "parse_byte_rate",
+    "throttled_chunk_size",
+    "throttled_copy_stream",
+    "throttled_read_chunks",
 ]
