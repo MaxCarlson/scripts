@@ -56,9 +56,9 @@ def test_validation_targets_do_not_install_retired_shared_source_paths() -> None
 def test_shared_package_registry_uses_qualified_compatible_ranges() -> None:
     assert SHARED_DISTRIBUTION_REQUIREMENTS == {
         "mxc-resource-metrics": "mxc-resource-metrics>=0.3.0,<0.4",
-        "mxc-script-logging": "mxc-script-logging>=0.1.1,<0.2",
+        "mxc-script-logging": "mxc-script-logging>=0.1.3,<0.2",
         "mxc-web-ui-tools": "mxc-web-ui-tools>=0.3.0,<0.4",
-        "mxc-termdash": "mxc-termdash>=0.10.0,<0.11",
+        "mxc-termdash": "mxc-termdash>=0.10.1,<0.11",
         "mxc-platform-utils": "mxc-platform-utils>=0.9.0,<0.10",
         "mxc-cmd-history": "mxc-cmd-history>=0.1.0,<0.2",
     }
@@ -323,9 +323,9 @@ def test_installer_does_not_fall_back_to_local_shared_package_when_index_lacks_d
     monkeypatch.setattr(shared_packages, "_legacy_editable_consumer_paths", lambda _root: [])
 
     assert not shared_packages.ensure_shared_distributions(python="isolated-python")
-    assert ["isolated-python", "-I", "-m", "pip", "install", "--no-input", "--disable-pip-version-check", "-q", "mxc-termdash>=0.10.0,<0.11"] in calls
+    assert ["isolated-python", "-I", "-m", "pip", "install", "--no-input", "--disable-pip-version-check", "-q", "mxc-termdash>=0.10.1,<0.11"] in calls
     assert not any(command[-1] == str(termdash_dir) for command in calls)
-    assert "Could not install shared distribution mxc-termdash>=0.10.0,<0.11" in capsys.readouterr().err
+    assert "Could not install shared distribution mxc-termdash>=0.10.1,<0.11" in capsys.readouterr().err
 
 
 def test_validation_targets_install_shared_distributions_from_the_package_index() -> None:
@@ -335,7 +335,7 @@ def test_validation_targets_install_shared_distributions_from_the_package_index(
     for requirement in (
         "mxc-termdash>=0.10.0,<0.11",
         "mxc-platform-utils>=0.9.0,<0.10",
-        "mxc-script-logging>=0.1.1,<0.2",
+        "mxc-script-logging>=0.1.3,<0.2",
     ):
         assert requirement in manifest
 
