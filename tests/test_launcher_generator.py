@@ -194,3 +194,32 @@ def test_scan_repository_programs_reads_poetry_and_literal_setup_py_entry_points
     assert commands["syncmux"].entry_point == "syncmux.__main__:main"
     assert commands["translations"].distribution == "translations"
     assert commands["translations"].entry_point == "translations.cli:main"
+
+
+def test_manifest_marks_shared_package_source_repo(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import scripts_setup.launcher_generator as gen
+
+    mod_dir = tmp_path / "modules" / "mymod"
+    mod_dir.mkdir(parents=True)
+    (mod_dir / "pyproject.toml").write_text(
+        '[project]\nname = "mymod"\nversion = "1.0.0"\n\n[project.scripts]\nmycmd = "mymod.cli:main"\n',
+        encoding="utf-8",
+    )
+    fake = SimpleNamespace(
+        metadata={"Name": "mxc-termdash"},
+        version="0.10.1",
+        entry_points=[SimpleNamespace(group="console_scripts", name="termdash", value="termdash.cli:main")],
+    )
+
+    def fake_distribution(name):
+        if name == "mxc-termdash":
+            return fake
+        raise gen.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(gen.metadata, "distribution", fake_distribution)
+    commands = scan_repository_programs(tmp_path)
+
+    assert commands["termdash"].to_dict()["source_repo"] == "MaxCarlson/shared-python-modules"
+    assert "source_repo" not in commands["mycmd"].to_dict()
