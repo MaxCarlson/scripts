@@ -1,4 +1,4 @@
-<!-- version: 0.1.0 -->
+<!-- version: 0.2.0 -->
 
 # SyncMux
 
@@ -25,7 +25,7 @@ pip install -e .
 ```
 
 ### Dependencies
-- Python 3.9+
+- Python 3.10+
 - textual >= 0.58.0
 - asyncssh >= 2.14.2
 - pyyaml >= 6.0.1
