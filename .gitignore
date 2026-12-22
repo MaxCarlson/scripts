@@ -236,6 +236,7 @@ bin/
 # Scheduler Stuff
 modules/scheduler/scheduler_data.json
 modules/scheduler/scheduler_history.sqlite3
+modules/scheduler/scheduler_data.monitored-state.json
 
 # Legacy media-tool runtime state retained outside public source control.
 /modules/video_dataset_tools/copy_state.json
