@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "windows-manager"
+version = "0.1.0"
+description = "Inspect and explicitly configure supported Windows settings"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+windows-manager = "windows_manager.cli:main"
+wmgr = "windows_manager.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["windows_manager*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

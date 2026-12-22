@@ -565,6 +565,13 @@ REGISTRY: dict = {
                 "version": "1.0.0",
             },
             {
+                "name": "windows_manager (module)",
+                "path": "modules/windows_manager",
+                "desc": "Inspect and explicitly configure supported Windows settings, starting with automatic logon",
+                "help_cmd": ["windows-manager", "--help"],
+                "version": "0.1.0",
+            },
+            {
                 "name": "system_tools (module)",
                 "path": "modules/system_tools",
                 "desc": "Display extensive hardware/software system info with OS detection",
