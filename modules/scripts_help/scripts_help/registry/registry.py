@@ -569,7 +569,7 @@ REGISTRY: dict = {
                 "path": "modules/windows_manager",
                 "desc": "Inspect and explicitly configure supported Windows settings, starting with automatic logon",
                 "help_cmd": ["windows-manager", "--help"],
-                "version": "0.1.0",
+                "version": "0.2.0",
             },
             {
                 "name": "system_tools (module)",

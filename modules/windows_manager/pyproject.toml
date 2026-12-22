@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "windows-manager"
-version = "0.1.0"
+version = "0.2.0"
 description = "Inspect and explicitly configure supported Windows settings"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -14,7 +14,14 @@ dependencies = []
 windows-manager = "windows_manager.cli:main"
 wmgr = "windows_manager.cli:main"
 
+[tool.setuptools]
+# Use a path-based editable install, not a late import finder. Otherwise a
+# PYTHONPATH entry for scripts/modules can shadow the real package with the
+# outer project directory as a namespace package.
+package-dir = {"" = "."}
+
 [tool.setuptools.packages.find]
+where = ["."]
 include = ["windows_manager*"]
 
 [tool.pytest.ini_options]

@@ -1,7 +1,7 @@
-<!-- version: 0.1.0 -->
+<!-- version: 0.2.0 -->
 # Windows Manager
 
-Native Windows settings inspection and explicit configuration CLI. Version 0.1.0 implements automatic console
+Native Windows settings inspection and explicit configuration CLI. Version 0.2.0 implements automatic console
 logon for local password-based accounts; future settings providers can be added independently. It has no runtime
 third-party dependencies. Python 3.9+; Windows only for actual settings operations (help works anywhere).
 
@@ -15,6 +15,10 @@ windows-manager status --json
 wmgr autologin status
 wmgr autologin enable -u mcarls -n
 ```
+
+If upgrading from 0.1.0, rerun the repository bootstrap or reinstall the module
+using the command above. Version 0.2.0 fixes editable import resolution when
+`scripts/modules` is on `PYTHONPATH`.
 
 `status` reports the registry configuration for **all supported settings**, not all of Windows. The first provider
 reports the enable flag, target account, legacy plaintext password presence (not its contents), countdown presence,
